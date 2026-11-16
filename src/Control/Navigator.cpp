@@ -80,9 +80,10 @@ void Navigator::start(quint32 taskId, double localX, double localY,
     _taskId = taskId;
     _targetX = localX;
     _targetY = localY;
-    // 速度/到达半径以终端配置为准，服务端下发的小值不覆盖
-    _maxSpeed = _params.maxLinearSpeed;
-    _arriveRadius = _params.arriveRadiusDefault;
+    // 速度/到达半径：采用调用方传入的服务端下发值；
+    // 传 0 表示服务端没给，回落终端配置默认值。
+    _maxSpeed = (maxSpeed > 0.0) ? maxSpeed : _params.maxLinearSpeed;
+    _arriveRadius = (arriveRadius > 0.0) ? arriveRadius : _params.arriveRadiusDefault;
     _timeoutMs = timeoutMs;
     _startMs = QDateTime::currentMSecsSinceEpoch();
     _remainingDist = 0;

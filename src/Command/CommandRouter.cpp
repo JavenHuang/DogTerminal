@@ -129,16 +129,14 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
                                 "建议先走两段 ≥1.2m 触发方向闭环后重发";
     }
 
-    double maxSpeed = cmd.maxSpeed;
-    if (maxSpeed <= 0)
-        maxSpeed = _cfg.navParams.maxLinearSpeed;
-    maxSpeed = qMin(maxSpeed, _cfg.navParams.maxLinearSpeed);
-
-    // 到达半径：服务器下发值优先，但终端配置的默认值作为最终兜底——
-    // 服务器下发了比默认值更小的值（例如 0.3）时也被提到默认值，
-    // 避免因为远端配置滞后导致到达判定过严（狗冲到脸上还不触发）。
-    // 若服务器明确下发比默认值更大的半径，仍听从服务器。
-    double arriveRadius = qMax(cmd.arriveRadius, _navigator.params().arriveRadiusDefault);
+    // 速度与到达半径：服务端下发值优先，下发 0（或负值）视为"用终端默认"。
+    // 不再对下发值做上限/下限截断——服务端要 1.0m/s、0.3m 到达，终端就照办，
+    // 终端只负责在服务端没给（0）时回落到配置文件。
+    const double maxSpeed = (cmd.maxSpeed > 0.0) ? cmd.maxSpeed
+                                                 : _cfg.navParams.maxLinearSpeed;
+    const double arriveRadius = (cmd.arriveRadius > 0.0)
+                                    ? cmd.arriveRadius
+                                    : _navigator.params().arriveRadiusDefault;
 
     // 停掉速度直控，切导航
     _host.exitVelocityMode(true);
