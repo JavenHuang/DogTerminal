@@ -803,7 +803,7 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 这里用 dist 的帧间变化率估接近速度，再乘 ArriveLeadSec 得到提前量：
     // 速度越快越早判到点；末段收油把速度降下来后，前瞻量自然收缩，不会欠冲。
     // ============================================================
-    const qint64 tLead = nowMs();
+    const qint64 tLead = QDateTime::currentMSecsSinceEpoch();
     if (_prevDistValid && _prevDistMs > 0)
     {
         const double dtL = static_cast<double>(tLead - _prevDistMs) / 1000.0;

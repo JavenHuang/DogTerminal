@@ -753,7 +753,7 @@ bool RtkFusion::trySolve(qint64 tMs)
     const double disc = std::sqrt(dd > 0.0 ? dd : 0.0);
     const double lam1 = (tr + disc) * 0.5;
     const double lam2 = (tr - disc) * 0.5;
-    const double elong = (tr > 1e-9) ? (lam2 / tr) : 0.0;   // = λ2/(λ1+λ2)
+    const double elong = (lam1 + lam2 > 1e-9) ? (lam2 / (lam1 + lam2)) : 0.0;
     // 这一条以前是静默 return：样本被"里程计重锚"污染时它就是唯一的拒绝点，
     // 现场只能看到面板说"里程不足"，永远等不到结果。必须报出数值。
     // 门槛 0.30m 不是放宽标准，而是差分格点的量化下限：
