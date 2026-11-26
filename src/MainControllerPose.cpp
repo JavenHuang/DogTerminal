@@ -975,8 +975,14 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                         if (dR > 0.25 && dO > 0.25)
                         {
                             const double sRatio = dR / dO;
-                            if (sRatio > 0.80 && sRatio < 1.30)
+                            // 实测 15:50 段差分 1.37m/s、里程计只积出 0.91m/s（0.66 倍），
+                            // 所以接受区间必须放到 0.70~1.50，收紧到 1.30 会一帧都采信不到。
+                            if (sRatio > 0.70 && sRatio < 1.50)
+                            {
                                 _odomScale = 0.98 * _odomScale + 0.02 * sRatio;
+                                if (_odomScale < 0.70) _odomScale = 0.70;
+                                if (_odomScale > 1.50) _odomScale = 1.50;
+                            }
                         }
                     }
                 }
