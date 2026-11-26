@@ -343,6 +343,10 @@ bool TerminalConfig::load(const QString &iniPath)
         navParams.yawLpfTau = 0.0;
     navParams.ppYawDamp      = s.value("Nav/PpYawDamp", 0.0).toDouble();
     if (navParams.ppYawDamp < 0.0) navParams.ppYawDamp = 0.0;
+
+    // 横向偏差项（Stanley）：0 = 关闭 Pure Pursuit 的横距纠偏
+    navParams.kCte           = qBound(0.0, s.value("Nav/KCte", 0.35).toDouble(), 3.0);
+    navParams.cteMaxM        = qBound(0.2, s.value("Nav/CteMaxM", 1.0).toDouble(), 5.0);
     // 换点停车转正阈值：两段路径夹角超过该值（接近掉头）才停一次转正再继续；
     // 低于该值不停车直接切。默认 120°——矩形直角 90° 不停车。
     navParams.pathTurnStopRad = s.value("Nav/PathTurnStopDeg", 45.0).toDouble()

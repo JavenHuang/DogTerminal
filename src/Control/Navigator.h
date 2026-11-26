@@ -163,6 +163,15 @@ public:
         double yawLpfTau;
         double ppLookaheadK;          // 前视距离 = K * 巡航速度（秒）
 
+        // ---- 横向偏差项（Stanley）----
+        // Pure Pursuit 只纠"朝向"，不纠"站在路径左边 0.5m 却航向正对路径"这种
+        // 平行偏移：这种情况曲率律算出的 α 可能是 0，狗会一直平行偏下去。
+        // 现场地图上"整条路径整体平移"的一半就是它（另一半是参考朝向错/串源）。
+        // Stanley 项：turnRate += -k * atan2(横距, v)，横距左侧为正。
+        // 加这一项后才真正"贴着航线走"，而不是"朝着航点走"。
+        double kCte;                  // 横向误差增益，默认 0.35（0=关闭）
+        double cteMaxM;               // 横距钳制，默认 1.0m（防止大偏差时猛打舵）
+
         // ---- 原地空转脱困 ----
         // 曲率律假设狗按指令速度前进；狗一旦原地打滑（真实 bodyVx≈0 而
         // turnRate 很大），方位角不变、指令不变，就会一直原地画圈。
@@ -250,6 +259,8 @@ public:
             , joyTurnRateLimit(0.10)
             , yawLpfTau(0.20)
             , ppLookaheadK(0.70)
+            , kCte(0.35)
+            , cteMaxM(1.0)
             , ppStuckSec(4.0)
             , ppStuckTurnMin(0.30)
             , ppStuckFwdMin(0.25)
@@ -380,6 +391,10 @@ private:
     // 位姿本身是连续推进的（DrPose 每拍增量），所以 dist 的变化率可用。
     double _closeV = 0.0;          // m/s，靠近为正（dist 帧间差估出的接近速度）
     double _leadSpeed = 0.0;       // m/s，本拍用于前瞻的速度源（优先 odomSpeed）
+    // 横向偏差（Stanley 项入参）：当前位置到「上一航点→当前目标」这段的有符号
+    // 垂距，路径左侧为正。每拍在 update 里刷新，computePurePursuit 直接读。
+    double _cteM = 0.0;
+    bool   _cteValid = false;
     qint64 _alignKickMs = 0;       // 对准段"起转脉冲"计时（纯原地转模式下用）
     double _prevDistRaw = 0.0;
     qint64 _prevDistMs = 0;

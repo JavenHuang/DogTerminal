@@ -89,8 +89,9 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     // 地图系下机头单位向量 = (cos, sin)，机左单位向量 = (sin, -cos)（y 轴指南）
     const double ax = _cfg.rtkAntennaX;
     const double ay = _cfg.rtkAntennaY;
-    const double cx = cmd.x - ax * std::cos(yawMap) - ay * std::sin(yawMap);
-    const double cy = cmd.y - ax * std::sin(yawMap) + ay * std::cos(yawMap);
+    // 不是 const：位置门控在超门限时会把 cx/cy 钳制后再放行（见 RtkJumpGate）
+    double cx = cmd.x - ax * std::cos(yawMap) - ay * std::sin(yawMap);
+    double cy = cmd.y - ax * std::sin(yawMap) + ay * std::cos(yawMap);
 
     // 同一帧的里程计地图 yaw：判"狗是不是真在转"的唯一佐证
     double omyawNow = 0.0;

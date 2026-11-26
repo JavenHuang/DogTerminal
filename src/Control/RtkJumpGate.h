@@ -22,7 +22,8 @@ public:
     RtkJumpGate(const TerminalConfig &cfg, RtkFusion &fusion);
 
     // 返回 false 表示本帧应丢弃（调用方直接 return）
-    bool accept(double cx, double cy, double yawRad, qint64 recvMs,
+    // cx/cy 传引用：位置超门限时会在函数内被钳制后再返回 true（不丢帧）
+    bool accept(double &cx, double &cy, double yawRad, qint64 recvMs,
                 double baseX, double baseY, double baseYawRad,
                 bool hasOdom, double omyawRad);
 
@@ -49,6 +50,13 @@ private:
 
     double _odomYawRad = 0.0;        // 最近一次被接受帧的里程计地图 yaw
     bool   _odomYawValid = false;
+
+    // 位置跳变分级钳制
+    enum { kPosJumpConfirmN = 3 };  // 连续同向超限帧数才确认是真位移
+    int    _posJumpRun = 0;          // 连续同向超限已有多少帧（0=未超限）
+    double _posJumpAngRad = 0.0;     // 上一次超限的位移方向
+    qint64 _posJumpLogMs = 0;        // 日志节流
+    qint64 _yawJumpLogMs = 0;        // 航向诊断日志节流
 };
 
 #endif  // RTK_JUMP_GATE_H

@@ -551,19 +551,31 @@ void Navigator::finishSoft(DogProtocol::MoveResult result, const QString &messag
 // ============================================================
 void Navigator::applyArriveDecay(double &vDes, double dist) const
 {
-    // 前瞻量同样计入收油：位姿滞后 1~1.5s，等到 dist 真的进收油段，
-    // 狗其实已经更近，减速窗口就错过了 → 只能一路踩到圆边再急停。
-    // 速度源与到点判定一致（_leadSpeed：优先里程计，其次 dist 差分估计）
-    const double lead = (_params.arriveLeadSec > 0.0 && _leadSpeed > 0.0)
-                            ? _params.arriveLeadSec * _leadSpeed : 0.0;
-    const double distEff = dist - lead;
+    // ============================================================
+    // 【收油段的起点必须由刹车距离决定，不能由"到点半径 × 系数"决定】
+    //
+    // 原写法 decayStart = StopArriveRadiusMul × arriveRadius = 0.25 × 0.4 = 0.1m，
+    // 比 arriveRadius（0.4m）本身还小 → denom 被兜底到 0.01 → decay 恒 = 0 →
+    // mag 落到 minCreepSpeed。也就是说：**收油从来没有真正生效过**，
+    // 狗一路踩着满速冲到圆边再急停 —— 这是"每次冲过终点"的机械原因之一。
+    //
+    // 现在：起点 = 到点半径 + 刹车距离( v·t响应 + v²/(2a) )，
+    // 在 [arriveRadius, decayStart] 之间把速度从当前值线性压到 minCreepSpeed。
+    // 1.4m/s、a=2.4 时：刹车距离 ≈ 0.83m，收油从 1.23m 开始 —— 1.4m/s 的狗
+    // 从 1.23m 开始线性降到 0.25m/s，最后 0.4m 用 creep 收尾，停得住。
+    // ============================================================
+    const double vNow = qMax(_leadSpeed, qMin(_params.minCreepSpeed, _maxSpeed));
+    const double aDec = qMax(0.5, _params.maxDecel * 0.8);
+    const double brakeDist = vNow * _params.arriveLeadSec
+                           + vNow * vNow / (2.0 * aDec);
 
-    const double decayStart = _params.stopArriveRadiusMul * _arriveRadius;
-    if (distEff >= decayStart || distEff <= 0.0)
+    const double distEff = dist - brakeDist;
+    const double decayStart = _arriveRadius + brakeDist;
+    if (dist >= decayStart || distEff <= 0.0)
         return;
 
     const double denom = qMax(decayStart - _arriveRadius, 0.01);
-    const double decay = clamp((distEff - _arriveRadius) / denom, 0.0, 1.0);
+    const double decay = clamp((dist - _arriveRadius) / denom, 0.0, 1.0);
     const double sign  = (vDes >= 0.0) ? 1.0 : -1.0;
     double mag = std::fabs(vDes) * decay;
     if (mag < _params.minCreepSpeed)
@@ -589,6 +601,26 @@ void Navigator::computePurePursuit(double dx, double dy, double yaw,
                                    double &vDesRaw, double &turnRate,
                                    double yawRate)
 {
+    // ============================================================
+    // 【横向偏差项 Stanley 预计算】
+    //
+    // Pure Pursuit 的几何缺陷：它只把"当前朝向"对准"目标方位"，不关心狗站在
+    // 路径的哪一侧。狗若平行偏在路径左侧 0.5m 且航向正对路径，α 可能≈0，
+    // 曲率律输出 ω≈0 —— 狗会一路平行偏下去，永远纠不回来。现场地图上
+    // "整条路径整体平移"的一半是这个结构缺陷（另一半是参考朝向错 15° 与串源）。
+    //
+    // Stanley 项 turnRate += -k·atan2(e, v)：e 为横距（路径左侧为正），
+    // 用 atan2 而不是线性，小偏差近似线性、大偏差自然饱和（≤90°），
+    // 不会因为 1m 横距就甩出一个荒唐的舵量。
+    // ============================================================
+    double cteTurn = 0.0;
+    if ((_params.kCte > 0.0) && _cteValid)
+    {
+        const double e = clamp(_cteM, -_params.cteMaxM, _params.cteMaxM);
+        const double vFor = qMax(std::fabs(bodyVx), 0.30);
+        cteTurn = -_params.kCte * std::atan2(e, vFor);
+    }
+
     // --- 前视距离：按"实测速度"自适应，不能用限速 ---
     // 之前用的是 _maxSpeed（服务端下发的限速）。限速 2.0 而实际只跑 0.75 时，
     // ld 会算成 K·2.0+min=2.2 再被钳到 1.4，于是每拍都在瞄 1.4m 以外；
@@ -614,6 +646,9 @@ void Navigator::computePurePursuit(double dx, double dy, double yaw,
         const bool revEnd = _params.allowBackward && std::fabs(alpha) > (PI / 2.0);
         vDesRaw = revEnd ? -vEnd : vEnd;
         turnRate = clamp(_params.kpHoldYaw * alpha - _params.kdAlign * yawRate,
+                         -_params.ppTurnRateMax, _params.ppTurnRateMax);
+        // 末段更要纠横距：否则最后 1m 平行偏着过去，停在终点旁边 0.5m
+        turnRate = clamp(turnRate + cteTurn,
                          -_params.ppTurnRateMax, _params.ppTurnRateMax);
         return;
     }
@@ -678,7 +713,17 @@ void Navigator::computePurePursuit(double dx, double dy, double yaw,
     // --- 航向死区：±2° 内的残余误差是定位噪声 ---
     // 差分 3~4Hz 钉入 + 里程计推进，直线上每 267ms 会有一小段"假偏航"。
     // 死区里不再让转向轴跟着抖，避免"一帧往左一帧往右"的微摆。
-    if (std::fabs(alpha) < (2.0 * PI / 180.0) && std::fabs(yawRate) < 0.20)
+    //
+    // 【必须给 Stanley 项留出口】横距还偏着的时候不能因为 α≈0 就把舵清零，
+    // 否则"平行着偏"永远纠不回来 —— 这恰恰是 Pure Pursuit 最大的盲区。
+    // 折中：横距修正项本身小于 1°（≈ 横距 <0.15m，已属噪声级）才允许归零。
+    const bool headingInDeadzone = (std::fabs(alpha) < (2.0 * PI / 180.0))
+                                   && (std::fabs(yawRate) < 0.20)
+                                   && (std::fabs(cteTurn) < (1.0 * PI / 180.0));
+
+    turnRate += cteTurn;
+    turnRate = clamp(turnRate, -_params.ppTurnRateMax, _params.ppTurnRateMax);
+    if (headingInDeadzone)
         turnRate = 0.0;
 
     // 大偏差额外收油已由上面的 brakeScale 连续处理，不再单独叠一层，
@@ -805,6 +850,34 @@ void Navigator::update(double localX, double localY, double localYaw,
     if (_pathMode)
         advancePath(localX, localY, yaw, turnedAtWaypoint);
 
+    // ============================================================
+    // 【横向偏差 e（Stanley 项入参）】当前位置到「上一航点 A → 当前目标 B」
+    // 这条段的**有符号垂距**，路径左侧为正（局部系 x 前 y 左，右手系）。
+    // 只在该段投影参数 t∈[0.05, 1.05] 时有效：段外（尚未进入这一段、
+    // 或已越过 B）不算 —— 否则起点处算出来的是"到整条航线的距离"，
+    // 会把狗横着拽向第一段，反而制造侧向摆动。
+    // ============================================================
+    _cteValid = false;
+    _cteM = 0.0;
+    if (_pathMode && _pathIdx >= 1 && _path.size() >= 2)
+    {
+        const QPointF &a = _path.at(_pathIdx - 1);
+        const double bx = _targetX - a.x();
+        const double by = _targetY - a.y();
+        const double segLen = std::hypot(bx, by);
+        if (segLen > 0.30)
+        {
+            const double t = ((localX - a.x()) * bx + (localY - a.y()) * by)
+                             / (segLen * segLen);
+            if (t > 0.05 && t < 1.05)
+            {
+                // 左法向 = (-by, bx)/L
+                _cteM = ((localX - a.x()) * (-by) + (localY - a.y()) * bx) / segLen;
+                _cteValid = true;
+            }
+        }
+    }
+
     const double dx = _targetX - localX;
     const double dy = _targetY - localY;
     const double dist = std::sqrt(dx * dx + dy * dy);
@@ -847,8 +920,19 @@ void Navigator::update(double localX, double localY, double localYaw,
         _leadSpeed = vLead;
         if (_params.arriveLeadSec > 0.0 && vLead > 0.0)
         {
-            leadM = _params.arriveLeadSec * vLead;
-            const double leadCap = qMin(1.0, 0.80 * dist);   // 兜底，避免前瞻吃掉整段
+            // 【按速度算前瞻，不再固定 1 秒】
+            // 原来 lead = 1.0 × v，两头都不对：
+            //   2m/s 时提前 2.0m 就判"到达"，狗实际停在终点前 1.5~2m（欠冲）；
+            //   0.6m/s 时只有 0.6m，但刹车距离与响应延迟合起来要 0.5~0.8m，
+            //   于是又冲过头。现场"每笔提前 0.47m 停"（剩余 1.47 − 前瞻 1.00）
+            //   和"高速冲过 2~4m"同时存在，就是这么来的。
+            //
+            // 物理量：lead = v·t_响应 + v²/(2a)
+            //   arriveLeadSec 现在表示"指令到狗体真正开始减速的响应时间"（默认 0.30s）
+            //   a 取 0.8×maxDecel（腿足实际减速能力低于标称值）
+            const double aDec = qMax(0.5, _params.maxDecel * 0.8);
+            leadM = vLead * _params.arriveLeadSec + vLead * vLead / (2.0 * aDec);
+            const double leadCap = qMin(1.2, 0.80 * dist);   // 兜底，避免前瞻吃掉整段
             if (leadM > leadCap)
                 leadM = leadCap;
         }
