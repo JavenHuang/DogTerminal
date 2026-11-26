@@ -281,7 +281,12 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
         const double dxm = cx - mapX;
         const double dym = cy - mapY;
         const double dpos = std::sqrt(dxm * dxm + dym * dym);
-        const double dyawDeg = DogProtocol::radStd(yawMap - mapYaw) * kRadToDeg;
+        // 【必须扣零位再比】yawMap 是差分原始航向，mapYaw 是里程计 map 系航向
+        // （参考朝向处为 0）。直接相减得到的恒是"航向零位"本身（现场 75~80°），
+        // 于是只要做过一次 mapreset，α 松动监视就必然误报：
+        // 16:20 段 "当前=52.1° 累计均值=79.9°"、16:06 段 "46.6°/72.7°" 全是这个。
+        // 扣掉零位后两者都在同一参考系，差值才是真正的安装角/漂移偏差。
+        const double dyawDeg = DogProtocol::radStd(yawZeroed - mapYaw) * kRadToDeg;
         _rtkBiasSumDeg += dyawDeg;
         ++_rtkBiasCount;
         const double biasAvg = _rtkBiasSumDeg / _rtkBiasCount;
