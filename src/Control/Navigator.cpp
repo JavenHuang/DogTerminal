@@ -751,19 +751,31 @@ void Navigator::update(double localX, double localY, double localYaw,
         // 否则服务端首点落在狗身后或前方 1~2m 时，狗要先折回去、或先绕到首点，
         // 观感就是"上个任务走过头了，新任务还得回到刚才的终点再起步"。
         // 单点任务（纯目标点）不替换，仍按原目标导航。
-        if (_path.size() >= 2)
-            _path[0] = QPointF(localX, localY);
-
         int skip = 0;
+        if (_path.size() >= 2)
+        {
+            _path[0] = QPointF(localX, localY);
+            // 首点已经就是狗位置，不需要再判"是否越过"——原来从 0 开始判，
+            // dA=0 必然命中 passRadius，无条件裁掉 1 点，把下面的判据一起带偏。
+            skip = 1;
+        }
         while (skip + 1 < _path.size())
         {
             const QPointF &a = _path.at(skip);
             const QPointF &b = _path.at(skip + 1);
             const double dA = std::hypot(a.x() - localX, a.y() - localY);
+            const double segLen = std::hypot(b.x() - a.x(), b.y() - a.y());
             // 狗相对该点在“该点→下一点”方向上的投影为正 ⇒ 已经越过该点
             const double proj = (localX - a.x()) * (b.x() - a.x())
                               + (localY - a.y()) * (b.y() - a.y());
-            if (dA <= _passRadius || proj > 0.0)
+            // 【必须带上距离约束】只看"投影为正"会把 10m 外的远端点也判成越过：
+            // 只要狗站在这条射线的正向前方，点积就是正的。16:06:35 实例：
+            // 3 点路径（首点 10m 外）被裁掉 2 点、只剩脚下 0.63m 的那个点，
+            // 任务 0.36 秒就报"进入到达半径"，狗一步没走。
+            // 只有在"狗就在这一段附近"时，越过才是真的越过。
+            const bool nearSeg = (dA <= _passRadius)
+                                 || (dA <= qMax(1.5, segLen * 0.5));
+            if (nearSeg && (dA <= _passRadius || proj > 0.0))
             {
                 ++skip;
                 continue;
