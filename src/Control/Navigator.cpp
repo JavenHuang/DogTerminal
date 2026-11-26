@@ -1104,8 +1104,35 @@ void Navigator::update(double localX, double localY, double localYaw,
                         .arg(headingErr * kRad2Deg, 0, 'f', 1)
                         .arg(_params.alignStartToleranceDeg, 0, 'f', 1);
                 }
-                vDesRaw = _params.rotateCreepFwd;
+                // 【纯原地转】Nav/AlignPureRotate=1 时不再恒定给 creep。
+                // 现场 16:07 段实测：转向真正起来后（gyro_z 45°/s、1 秒转 43°）
+                // 前进量已经掉到 0.2，转速仍有 33°/s —— 说明转起来之后不需要
+                // 一直推着走。而完全 fwd=0 时腿足不执行转向（16:06:40 段
+                // forward=0 + 满舵 8 秒，位置与 yaw 一动不动）。所以这里分两档：
+                //   已转起来（>20°/s）→ forward 归零，纯原地；
+                //   还没起来 → 每 1.2s 给 0.3s 的 creep 脉冲破摩擦。
                 _alignCreepActive = true;
+                if (_params.alignPureRotate)
+                {
+                    const double yawDeg = std::fabs(yawRate) * kRad2Deg;
+                    if (yawDeg > 20.0)
+                    {
+                        vDesRaw = 0.0;
+                        _alignKickMs = 0;
+                    }
+                    else
+                    {
+                        const qint64 nowK = QDateTime::currentMSecsSinceEpoch();
+                        if (_alignKickMs == 0)
+                            _alignKickMs = nowK;
+                        vDesRaw = (((nowK - _alignKickMs) % 1200) < 300)
+                                       ? _params.rotateCreepFwd : 0.0;
+                    }
+                }
+                else
+                {
+                    vDesRaw = _params.rotateCreepFwd;
+                }
                 turnRate = clamp(_params.kpAlign * headingErrCont - _params.kdAlign * yawRate,
                                  -_params.maxTurnRate, _params.maxTurnRate);
                 // 起转补偿：和原地旋转同一个物理原因——腿足静止摩擦大，P 律算出来的
@@ -1145,39 +1172,9 @@ void Navigator::update(double localX, double localY, double localYaw,
     }
     else if (_phase == Phase_Align && std::fabs(headingErr) > _params.headingToleranceRad)
     {
-        // 对准阶段：MATRiX walk 需 forward≠0 才执行转向，历史上一直带一个恒定
-        // creep（0.25）"边走边转"。但现场 11-26 反馈：132° 的转向走出半径 0.35m
-        // 的圆弧（位移 0.8m），观感就是"不是原地转"。
-        //
-        // 现在按 alignPureRotate 分两种：
-        //   转起来了（|yawRate| > 2°/s）→ forward 归零，真原地转；
-        //   转不动（贴着摩擦起不来）→ 每 1.2s 打 0.3s 的 creep 脉冲破摩擦，
-        //     脉冲结束立刻归零，不会把整段对准走成圆弧。
-        if (_params.alignPureRotate)
-        {
-            // 走硬切通道：Profile 模式从 0 爬坡会把 0.3s 的起转脉冲吃掉
-            // （0.3s × MaxAccel 1.5 只爬到 0.45，到不了 alignCreepSpeed 的门限）
-            _alignCreepActive = true;
-            const double yawRateDeg = std::fabs(yawRate) * (180.0 / 3.14159265358979323846);
-            if (yawRateDeg > 2.0)
-            {
-                vDesRaw = 0.0;
-                _alignKickMs = 0;
-            }
-            else
-            {
-                const qint64 nowK = QDateTime::currentMSecsSinceEpoch();
-                if (_alignKickMs == 0)
-                    _alignKickMs = nowK;
-                const qint64 el = nowK - _alignKickMs;
-                const bool pulse = ((el % 1200) < 300);
-                vDesRaw = pulse ? _params.alignCreepSpeed : 0.0;
-            }
-        }
-        else
-        {
-            vDesRaw = _params.alignCreepSpeed;
-        }
+        // 对准阶段：MATRiX walk 需 forward≠0 才执行转向，
+        // 带一个最小 creep 速度，实现"边走边转"
+        vDesRaw = _params.alignCreepSpeed;
         // P + D：yawRate 阻尼抑制真狗约 38° 的停转惯性过冲；
         // 误差用连续展开值，掉头时不会在 ±180° 处反向
         turnRate = clamp(_params.kpAlign * headingErrCont - _params.kdAlign * yawRate,
