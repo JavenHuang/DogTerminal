@@ -720,12 +720,21 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
     //
     // 现在的口径：
     //   <0.15m         格点量化噪声，不动
-    //   0.15m ~ 3.0m   一阶趋近（τ=0.8s）+ 速率上限 0.35m/s，平滑收敛
-    //   ≥3.0m          里程计已彻底不可信（实测出现过 613m 差），只能硬对齐
+    //   0.15m ~ 3.0m   一阶趋近（τ=0.8s）+ 速率上限 1.5m/s
+    //   ≥3.0m          里程计已彻底不可信（实测出现过 613m 差），硬对齐（同为 1.5m/s）
+    //
+    // 速率上限为什么从 0.35 提到 1.5：0.35 是按"慢速走、差分稳定"定的，
+    // 现在狗跑到 1.4~1.7m/s，差分相对里程计的漂移以同样的量级累积，
+    // 0.35m/s 的修正速度永远追不上 —— 位姿就在原地"卡住"（实测 15:36:16.7
+    // → 17.8 一秒内 local 只从 13.53 挪到 13.50，而 vx=1.38、差分已经走出去
+    // 1.5m）。导航拿着这个卡住的位姿判定"还剩 5.4m"，forwardJoy 一直给 2，
+    // 狗一路满速冲过终点 —— 这就是"走错且超出终点很多"。
+    // 1.5m/s ≈ 狗的实际最高速，保证修正不会落后于漂移；它仍不构成瞬移
+    // （0.26s 帧周期 = 0.39m/帧，小于差分格点 0.61m），一阶项负责平滑。
     const double kSoftBase    = 0.15;
     const double kHardFollowM = 3.0;
     const double kTauSec      = 0.8;
-    const double kMaxCorrRate = 0.35;
+    const double kMaxCorrRate = 1.50;
 
     if (err < kSoftBase)
     {
@@ -780,7 +789,7 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
     {
         qWarning().noquote()
             << QStringLiteral("[Anchor] 差分偏差 %1m ≥ %2m（里程计已彻底不可信），"
-                              "一次性对齐：地图(%3, %4) → 差分(%5, %6)")
+                              "按 1.5m/s 追平：地图(%3, %4) → 差分(%5, %6)")
                    .arg(err, 0, 'f', 2).arg(kHardFollowM, 0, 'f', 2)
                    .arg(mx, 0, 'f', 2).arg(my, 0, 'f', 2)
                    .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2);
