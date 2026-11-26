@@ -122,6 +122,12 @@ public:
         // feedback 但继续走，给服务器留出无缝下发下一个航点的时间窗；
         // 真走到 arriveRadius 则硬到达停车。mul <= 1 表示关闭软到达。
         double softArriveRadiusMul;
+        // 【到点前瞻】按"接近速度 × 该秒数"提前判到点。
+        // 的原因：位姿来自 1~1.5s 前的差分（实测最大帧间隔 1558ms），直接
+        // 按 dist 判"进 0.5m 圆"，终端以为还差 0.5m 时狗已经又走了 0.5~0.8m，
+        // 现场就是"每次任务都超过终点"。速度越快越早停，速度降下来前瞻量
+        // 自然收缩，不会造成欠冲。0 = 关闭（退回旧行为）。
+        double arriveLeadSec;
 
         // Profile 模式专用（Cruise 模式忽略）
         double maxAccel;              // 最大加速度 m/s²（默认 1.0，起步 2m/s 需 2s）
@@ -221,6 +227,7 @@ public:
             , arriveRadiusDefault(0.40)
             , arriveRadiusMax(0.50)
             , softArriveRadiusMul(0.25)
+        , arriveLeadSec(1.0)
             , maxAccel(1.0)
             , maxDecel(2.0)
             , steeringMode(Steering_PurePursuit)
@@ -351,6 +358,14 @@ private:
     qint64 _timeoutMs;
     qint64 _startMs;
     double _remainingDist;
+
+    // ---- 到点前瞻用的接近速度（由 dist 的帧间变化率估计，20Hz 平滑）----
+    // 不用 bodyVx：状态包 1Hz + 300ms 时效后大部分时间是 0，前瞻会失效。
+    // 位姿本身是连续推进的（DrPose 每拍增量），所以 dist 的变化率可用。
+    double _closeV = 0.0;          // m/s，靠近为正
+    double _prevDistRaw = 0.0;
+    qint64 _prevDistMs = 0;
+    bool   _prevDistValid = false;
 
     // ---- 整段路径模式 ----
     // _pathMode=false 时行为与原来的点对点导航完全一致。

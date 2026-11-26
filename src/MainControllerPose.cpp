@@ -669,6 +669,7 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
         _rkFollowValid = true;
         _rkFollowX = ax;
         _rkFollowY = ay;
+        _rkReanchorPending = false;   // 刚建基准，之前积的断流标记已无意义
         qWarning().noquote()
             << QStringLiteral("[Anchor] 差分跟随基准：差分(%1, %2) ↔ 地图(%3, %4)"
                               "——以此为原点按差分增量跟随，钉回来仍是差分真值")
@@ -679,6 +680,23 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
 
     const double drx = ax - _rkBaseRtkX;
     const double dry = ay - _rkBaseRtkY;
+
+    // 【断流重锚】把基准前移到"当前差分 ↔ 当前地图"，位姿保持不动、误差归零。
+    // 这一步替代了"把 1.5s 累积的 1.82~2.85m 当成漂移硬拉"——那才是现场
+    // "冲过终点又转回来"的直接来源。重锚后这段位移由 odom 继续承担。
+    if (_rkReanchorPending)
+    {
+        _rkReanchorPending = false;
+        _rkBaseRtkX = ax;
+        _rkBaseRtkY = ay;
+        _rkBaseMapX = mx;
+        _rkBaseMapY = my;
+        _rkFollowValid = true;
+        _rkFollowX = ax;
+        _rkFollowY = ay;
+        return false;
+    }
+
     // 差分帧描述的是 t-τ 时刻（τ 由 updateRtkDelay 在线估）。目标位置必须
     // 加上"从 t-τ 到现在走掉的 odomDx/odomDy"，否则位姿永久落后 v·τ：
     // 2m/s × 1.3s ≈ 2.6m，导航据此以为"还没到"，于是一路冲过终点再转头回来。
@@ -720,7 +738,20 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
     double corr = 0.0;
     if (err >= kHardFollowM)
     {
-        corr = err;                       // 不钳位，一次对齐
+        // 不再"一次跳完"：实测 err 出现过 3.52m / 3.27m（断流补发 + 野值），
+        // 一次对齐会让位姿瞬移 2.5m，导航剩余距离直接反向。
+        // 这里改用 1.5m/s 追平：3.5m 约 2.3s 收敛，方向正确且不突跳。
+        const qint64 tHard = nowMs();
+        double dtHard = 0.26;
+        if (_rkCorrMs > 0 && tHard > _rkCorrMs)
+            dtHard = static_cast<double>(tHard - _rkCorrMs) / 1000.0;
+        if (dtHard > 0.5)
+            dtHard = 0.5;
+        _rkCorrMs = tHard;
+        corr = err;
+        const double capHard = 1.5 * dtHard;
+        if (corr > capHard)
+            corr = capHard;
     }
     else
     {
@@ -829,6 +860,9 @@ void MainController::syncRtkFollow()
 
     const qint64 nowFix = fixMs > 0 ? fixMs : nowMs();
 
+    // 差分帧到达间隔必须在 updateRtkDelay 之前取（它末尾会把 _rkPrevFixMs 刷成当前值）
+    const qint64 fixGapMs = (_rkPrevFixMs > 0) ? (nowFix - _rkPrevFixMs) : 0;
+
     // τ 在线估计：差分帧描述的是 t-τ，先把 τ 估出来才能把"过去的真值"接回此刻
     updateRtkDelay(ax, ay, nowFix);
 
@@ -843,6 +877,18 @@ void MainController::syncRtkFollow()
     _rkGuardLastX = ax;
     _rkGuardLastY = ay;
     _rkGuardLastChangeMs = nowFix;
+
+    // 【断流重锚】gap > 1.2s 说明差分流丢了 1~1.5s，这一帧数值是"累积位移"。
+    // 此时绝不能当成漂移去拉（见 MainController.h 里 _rkReanchorPending 的注释）。
+    if (fixGapMs > 1200)
+    {
+        _rkReanchorPending = true;
+        qWarning().noquote()
+            << QStringLiteral("[Rtk] 差分断流 %1ms 后恢复（差分(%2, %3)）：本次按"
+                              "重锚处理，位移由里程计承担，不做跨段拉位姿")
+                   .arg(fixGapMs)
+                   .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2);
+    }
 
     // 把"t-τ 的真值"接回此刻：pose(t) = RTK(t-τ) + [odom(t) - odom(t-τ)]
     // τ≈0 时两项为 0，退化成旧行为，所以这一改动在 τ 未估出来前是安全的。
@@ -883,7 +929,9 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
     if (_rkPrevFixMs > 0 && fixMs > _rkPrevFixMs)
     {
         const double dtFix = static_cast<double>(fixMs - _rkPrevFixMs) / 1000.0;
-        if (dtFix >= 0.05 && dtFix <= 2.5)
+        // 上限 1.2s：超过就是断流（实测最大间隔 1558ms），这一帧带回来的是
+        // 整段累积位移，拿它去对齐 τ 只会得到一个大残差，估不出真值。
+        if (dtFix >= 0.05 && dtFix <= 1.2)
         {
             const double dxR = ax - _rkPrevFixX;
             const double dyR = ay - _rkPrevFixY;
@@ -926,11 +974,21 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                     }
                 }
 
-                if (bestRes < res0 * 0.6)
+                // 采信条件（两条都要满足）：
+                // 1) 相对改善：最优残差必须明显优于 τ=0（<60%）；
+                // 2) 绝对残差：最优残差必须 <0.15m，才算"真的对齐上了"。
+                //    只看相对改善是这轮实测的坑：odom 与差分位移本身就差
+                //    0.8~1.4m（本机日志 15:03 段），此时 τ 完全不可辨识，
+                //    偶发一帧蹭到 3~7% 的改善就把 τ 往前推一格，结果 τ 从
+                //    0.32 一路漂到 2.02，补偿量越推越大、反而把位姿往前带偏。
+                const bool accept = (bestRes < res0 * 0.6)
+                                    && (std::sqrt(bestRes) < 0.15);
+                if (accept)
                 {
                     // 指数平滑（0.85/0.15）：单帧估计算受格点锯齿影响很大，
                     // 下标取太激进会让 τ 逐帧跳，补偿量跟着抖，位姿反而更晃。
                     _rtkDelaySec = 0.85 * _rtkDelaySec + 0.15 * bestTau;
+                    _rtkDelayLastAcceptMs = nowMs();
                 }
 
                 const qint64 now = nowMs();
@@ -953,6 +1011,18 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
     _rkPrevFixMs = fixMs;
     _rkPrevFixX = ax;
     _rkPrevFixY = ay;
+
+    // 长期估不出来就慢慢忘掉：20s 内一次都没采信，说明当前 odom 质量根本
+    // 支撑不了 τ 辨识，让 τ 缓慢回落到 0，比留着一个虚高值（2.0s）安全。
+    const qint64 nowTail = nowMs();
+    if (_rtkDelaySec > 1e-3
+        && (_rtkDelayLastAcceptMs == 0
+            || (nowTail - _rtkDelayLastAcceptMs) > 20000))
+    {
+        _rtkDelaySec *= 0.98;
+        if (_rtkDelaySec < 0.05)
+            _rtkDelaySec = 0.0;
+    }
 }
 
 // ============================================================

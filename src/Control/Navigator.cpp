@@ -111,6 +111,10 @@ void Navigator::startPath(quint32 taskId, const QVector<QPointF> &localPoints,
     // 首帧 update() 拿到真实位姿后裁掉“已经走过的前导点”
     _pathTrimPending = true;
     _remainingDist = pathRemainingDist(_path.first().x(), _path.first().y());
+    // 到点前瞻的状态不能从段与段之间漏下来（见 start() 里的说明）
+    _closeV = 0.0;
+    _prevDistValid = false;
+    _prevDistMs = 0;
 
     qInfo().noquote() << QStringLiteral(
         "[Navigator] 启动路径任务 %1：%2 点 首点(%3, %4) 末点(%5, %6) "
@@ -180,6 +184,10 @@ bool Navigator::advancePath(double localX, double localY, double localYaw, bool 
         _targetX = nxt.x();
         _targetY = nxt.y();
         _softArrivedReported = false;
+        // 换点后 dist 会突跳（从"到上个点"变成"到下个点"），
+        // 不清掉接近速度就会算出假前瞻，下一个点可能一开局就被判"到了"。
+        _closeV = 0.0;
+        _prevDistValid = false;
 
         // 转正判据：用"两段路径的夹角"，不是"当前朝向 vs 下一点方位角"。
         // 后者会被走偏污染——狗被推到一侧时方位角凭空变大，现场出现过
@@ -255,6 +263,11 @@ void Navigator::start(quint32 taskId, double localX, double localY,
     _startDist = 0.0;
     _escapeSinceMs = 0;
     _softArrivedReported = false;
+    // 新任务不许继承上一段的接近速度/前瞻量：跨任务时 dist 会突然变大，
+    // 残留的 _closeV 会算出一个假前瞻，让新任务一开局就判到点。
+    _closeV = 0.0;
+    _prevDistValid = false;
+    _prevDistMs = 0;
     // 状态机收敛：新任务抢占时统一重置平滑器缓存，避免上一任务的
     // 加减速状态残留到新方向上（典型 bug：反向大转向瞬间速度仍沿旧方向）
     _vDesPrev = 0.0;
@@ -535,12 +548,18 @@ void Navigator::finishSoft(DogProtocol::MoveResult result, const QString &messag
 // ============================================================
 void Navigator::applyArriveDecay(double &vDes, double dist) const
 {
+    // 前瞻量同样计入收油：位姿滞后 1~1.5s，等到 dist 真的进收油段，
+    // 狗其实已经更近，减速窗口就错过了 → 只能一路踩到圆边再急停。
+    const double lead = (_params.arriveLeadSec > 0.0 && _closeV > 0.0)
+                            ? _params.arriveLeadSec * _closeV : 0.0;
+    const double distEff = dist - lead;
+
     const double decayStart = _params.stopArriveRadiusMul * _arriveRadius;
-    if (dist >= decayStart || dist <= 0.0)
+    if (distEff >= decayStart || distEff <= 0.0)
         return;
 
     const double denom = qMax(decayStart - _arriveRadius, 0.01);
-    const double decay = clamp((dist - _arriveRadius) / denom, 0.0, 1.0);
+    const double decay = clamp((distEff - _arriveRadius) / denom, 0.0, 1.0);
     const double sign  = (vDes >= 0.0) ? 1.0 : -1.0;
     double mag = std::fabs(vDes) * decay;
     if (mag < _params.minCreepSpeed)
@@ -776,6 +795,40 @@ void Navigator::update(double localX, double localY, double localYaw,
     const bool isFinalPoint = !_pathMode || (_pathIdx + 1 >= _path.size());
     _remainingDist = _pathMode ? pathRemainingDist(localX, localY) : dist;
 
+    // ============================================================
+    // 【到点前瞻】位姿来自 1~1.5s 前的差分（本机实测最大帧间隔 1558ms，
+    // 断流后单帧补 1.8~2.9m）。直接用 dist 判"进 0.5m 圆"，终端以为还差
+    // 0.5m 时狗已经又走了 0.5~0.8m —— 现场就是"每次任务都超过终点"。
+    //
+    // 这里用 dist 的帧间变化率估接近速度，再乘 ArriveLeadSec 得到提前量：
+    // 速度越快越早判到点；末段收油把速度降下来后，前瞻量自然收缩，不会欠冲。
+    // ============================================================
+    const qint64 tLead = nowMs();
+    if (_prevDistValid && _prevDistMs > 0)
+    {
+        const double dtL = static_cast<double>(tLead - _prevDistMs) / 1000.0;
+        if (dtL > 0.01 && dtL < 0.5)
+        {
+            double rawV = (_prevDistRaw - dist) / dtL;
+            if (rawV > 3.0) rawV = 3.0;
+            if (rawV < -1.0) rawV = -1.0;
+            _closeV = 0.70 * _closeV + 0.30 * rawV;
+        }
+    }
+    _prevDistRaw = dist;
+    _prevDistMs = tLead;
+    _prevDistValid = true;
+
+    double leadM = 0.0;
+    if (_params.arriveLeadSec > 0.0 && _closeV > 0.0)
+    {
+        leadM = _params.arriveLeadSec * _closeV;
+        const double leadCap = qMin(1.0, 0.80 * dist);   // 兜底，避免前瞻吃掉整段
+        if (leadM > leadCap)
+            leadM = leadCap;
+    }
+    const double distJudge = dist - leadM;
+
     // 收油衰减的距离：整段路径必须按“到终点”的距离算。
     // 若沿用 dist（到当前航点），每过一个中间点都会触发减速到 minCreep，
     // 现场表现就是"走一格慢一下"。
@@ -827,14 +880,15 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 时间窗，一旦真的走到 arriveRadius（例如 0.5m）就必须停下来，
     // 否则目标点跑到脚下后方位角病态，狗会在原地反复转圈直到超时。
     // ============================================================
-    if (isFinalPoint && (dist <= _arriveRadius || crossedTarget))
+    if (isFinalPoint && (distJudge <= _arriveRadius || crossedTarget))
     {
         finishHard(DogProtocol::MR_ARRIVED,
                    crossedTarget
                        ? QStringLiteral("线段穿过到达半径(%1m)，剩余 %2m，已停车")
                              .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
-                       : QStringLiteral("进入到达半径(%1m)，剩余 %2m，已停车")
-                             .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3));
+                       : QStringLiteral("进入到达半径(%1m)，剩余 %2m（前瞻 %3m），已停车")
+                             .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
+                             .arg(leadM, 0, 'f', 2));
         return;
     }
 
@@ -846,12 +900,13 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 若始终没有新任务，则走到上面的硬到达半径时停车。
     // ============================================================
     const double softRadius = _params.softArriveRadiusMul * _arriveRadius;
-    if (isFinalPoint && dist <= softRadius && !_softArrivedReported)
+    if (isFinalPoint && distJudge <= softRadius && !_softArrivedReported)
     {
         _softArrivedReported = true;
         finishSoft(DogProtocol::MR_ARRIVED,
-                   QStringLiteral("进入软到达半径(%1m)，剩余 %2m")
-                       .arg(softRadius, 0, 'f', 2).arg(dist, 0, 'f', 3));
+                   QStringLiteral("进入软到达半径(%1m)，剩余 %2m（前瞻 %3m）")
+                       .arg(softRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
+                       .arg(leadM, 0, 'f', 2));
         // 注意：不 return，继续往下算 fwdCmd/turnCmd，让狗自然收油往前走
     }
 

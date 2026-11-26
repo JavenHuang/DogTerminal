@@ -317,6 +317,9 @@ bool TerminalConfig::load(const QString &iniPath)
         && navParams.arriveRadiusMax < navParams.arriveRadiusDefault)
         navParams.arriveRadiusMax = navParams.arriveRadiusDefault;
     navParams.softArriveRadiusMul  = s.value("Nav/SoftArriveRadiusMul", 0.25).toDouble();
+    navParams.arriveLeadSec        = s.value("Nav/ArriveLeadSec", 1.0).toDouble();
+    if (navParams.arriveLeadSec < 0.0)
+        navParams.arriveLeadSec = 0.0;
     navParams.holdYawOutDeadzoneRad = s.value("Nav/HoldYawOutDeadzoneDeg", 5.0).toDouble()
                                         * 3.14159265358979323846 / 180.0;
     // Profile 模式专用（Cruise 模式忽略这两个参数）

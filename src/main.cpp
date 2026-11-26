@@ -289,13 +289,14 @@ int main(int argc, char *argv[])
 
     // 关键导航参数无条件回显：现场反复出现"改了 ini 却没生效"，一条日志即可定位
     alwaysMessage(QStringLiteral(
-        "[Nav] 前视 K=%1 min=%2 max=%3 | 收油×%4 到达=%5m | 准直容差=%6° 超时=%7ms"
-        " | 摇杆上限=%8 速度单位=%9 最大转向=%10rad/s")
+        "[Nav] 前视 K=%1 min=%2 max=%3 | 收油×%4 到达=%5m 前瞻=%6s | 准直容差=%7° 超时=%8ms"
+        " | 摇杆上限=%9 速度单位=%10 最大转向=%11rad/s")
         .arg(cfg.navParams.ppLookaheadK, 0, 'f', 2)
         .arg(cfg.navParams.ppLookaheadMin, 0, 'f', 2)
         .arg(cfg.navParams.ppLookaheadMax, 0, 'f', 2)
         .arg(cfg.navParams.stopArriveRadiusMul, 0, 'f', 2)
         .arg(cfg.navParams.arriveRadiusDefault, 0, 'f', 2)
+        .arg(cfg.navParams.arriveLeadSec, 0, 'f', 2)
         .arg(cfg.navParams.alignStartToleranceDeg, 0, 'f', 1)
         .arg(cfg.navParams.alignStartTimeoutMs)
         .arg(cfg.navParams.joyMaxOut, 0, 'f', 2)
