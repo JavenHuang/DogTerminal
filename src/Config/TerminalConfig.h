@@ -218,6 +218,12 @@ struct TerminalConfig
     int    rtkGuardStaleMs = 8000;    // 多久没新差分帧算断流（默认 8000ms；对准阶段×3）
     double rtkGuardJumpM = 0.8;       // 单帧差分跳多少米算"坐标跳动"（默认 0.8m）
     int    rtkGuardRecoverFrames = 3; // 连续多少拍值不变算恢复（默认 3）
+    // 【主动停车等差分】走几米 → "差分真值 vs 导航位姿"偏差攒到 rtkHoldOnLagM
+    // → 停车，等差分连续稳定 N 帧后原地钉一次、接着走。0 = 关闭（默认）。
+    // 现场 11-26 提议：差分滞后 1~2s，运动中永远追不平，不如分段停车把位姿摆正。
+    // 代价：每停一次约 1.5~3s（等 GuardRecoverFrames 帧稳定）。
+    double rtkHoldOnLagM = 0.0;       // [Rtk] HoldOnLagM（默认 0，建议现场试 1.2~1.5）
+    int    rtkHoldOnLagGapMs = 5000;  // [Rtk] HoldOnLagGapMs 两次主动停车的最小间隔
 
     // ---- 到点复核修正段 ----
     // 到点先等一次差分结算把位姿钉准，再按残差决定补一小段。

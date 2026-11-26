@@ -314,14 +314,15 @@ int main(int argc, char *argv[])
                                             : QStringLiteral("关")));
     // 原地转向三件套：前进量够才进 walk 步态；舵量太低腿足推不动
     alwaysMessage(QStringLiteral(
-        "[Nav] 原地转向 前进量=%1m/s 维持=%2m/s 起转舵量=%3 作用带=%4° 对准超时=%5ms 旋转换算=%6 容差上限=%7°")
+        "[Nav] 原地转向 前进量=%1m/s 维持=%2m/s 起转舵量=%3 作用带=%4° 对准超时=%5ms 旋转换算=%6 容差上限=%7° 纯原地=%8")
         .arg(cfg.navParams.rotateCreepFwd, 0, 'f', 2)
         .arg(cfg.navParams.rotateCreepHoldFwd, 0, 'f', 2)
         .arg(cfg.navParams.rotateKickJoy, 0, 'f', 2)
         .arg(cfg.navParams.rotateKickBandDeg, 0, 'f', 1)
         .arg(cfg.navParams.alignStartTimeoutMs)
         .arg(cfg.navParams.rotateTurnScale, 0, 'f', 2)
-        .arg(cfg.navParams.rotateToleranceMaxDeg, 0, 'f', 1));
+        .arg(cfg.navParams.rotateToleranceMaxDeg, 0, 'f', 1)
+        .arg(cfg.navParams.alignPureRotate ? QStringLiteral("是") : QStringLiteral("否")));
     alwaysMessage(QStringLiteral("[Nav] 换点转角阈值=%1°（超过就先原地转正，再走下一段）")
         .arg(cfg.navParams.pathTurnStopRad * 57.29577951308232, 0, 'f', 1));
     // 启动自动标定：告诉现场"不用再发 mapreset 了"，以及它的判据

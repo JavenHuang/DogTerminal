@@ -707,6 +707,35 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
     const double ey = ty - my;
     const double err = std::sqrt(ex * ex + ey * ey);
 
+    // ============================================================
+    // 【主动停车等差分】（Rtk/HoldOnLagM > 0 才启用，默认关）
+    //
+    // 现场 11-26 的提议：差分滞后 1~2s，狗全速跑的时候位姿永远追不平
+    // （实测 [Anchor] 偏差 0.45m 一路爬到 6.07m），不如走几米就停一下。
+    //
+    // 这里就用现成的守门通道：置 _rtkHold → NavBridge 只发零速、不推进导航；
+    // 差分连续稳定 N 帧（GuardRecoverFrames）后 updateRtkGuard 会在没有位移
+    // 的情况下把位姿钉到差分，再清 _rtkHold 继续任务。停车期间不走路，
+    // 钉位姿不会变成实位移，速度尺度也就此校准一次。
+    //
+    // 闸门：只在导航推进段触发（对准段位置本来就不累积，停了反而把一次对准
+    // 切成几段）、两次间隔不少于 HoldOnLagGapMs。
+    // ============================================================
+    if (_cfg.rtkHoldOnLagM > 0.0 && !_rtkHold && _navigator
+        && _navigator->isActive() && !_navigator->isAligning()
+        && (nowMs() - _rkLagHoldMs) > _cfg.rtkHoldOnLagGapMs
+        && err > _cfg.rtkHoldOnLagM)
+    {
+        _rtkHold = true;
+        _rkLagHoldMs = nowMs();
+        _rtkHoldWhy = QStringLiteral("偏差 %1m 超阈值 %2m，停车等差分")
+                          .arg(err, 0, 'f', 2).arg(_cfg.rtkHoldOnLagM, 0, 'f', 2);
+        qWarning().noquote()
+            << QStringLiteral("[Rtk] 主动停车等差分：位姿与差分偏差 %1m（阈值 %2m）→ "
+                              "停车，差分稳定后原地钉位姿再继续")
+                   .arg(err, 0, 'f', 2).arg(_cfg.rtkHoldOnLagM, 0, 'f', 2);
+    }
+
     // 差分是绝对真值，但不能"重置基准"：基准一前移（_rkBaseMapX/Y 改到当前
     // 地图），地图坐标就整体偏离差分绝对值一个常量，之后每帧 err 又只有
     // 0.x m、照样"钉得动"，偏移永远不会被发现（实测固化 5.3m，导航按偏移

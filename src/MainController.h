@@ -203,6 +203,7 @@ private:
     double _rkGuardLastY = 0.0;
     qint64 _rkGuardLastChangeMs = 0; // 差分值上次变化的时刻（算物理允许步长）
     int    _rkGuardGoodN = 0;        // 恢复判据：连续稳定帧数
+    qint64 _rkLagHoldMs = 0;         // 上次"偏差主动停车"的时刻（防连环停）
     qint64 _rkHoldLogMs = 0;         // 停车/恢复日志限流
     bool   _rkGuardSeen = false;
     // 每拍调用（20Hz）：断流 / 单帧跳格 → 停车；连续稳定 → 恢复

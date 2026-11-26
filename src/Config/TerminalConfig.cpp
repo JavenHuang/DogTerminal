@@ -272,6 +272,8 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.allowBackward        = s.value("Nav/AllowBackward", false).toBool();
     // MATRiX 下 walk 需 forward≠0 才执行转向，对准阶段的最小前进速度
     navParams.alignCreepSpeed      = s.value("Nav/AlignCreepSpeed", 0.25).toDouble();
+    // 对准段是否走"纯原地转"（转起来后 forward 归零，只留起转脉冲）
+    navParams.alignPureRotate       = s.value("Nav/AlignPureRotate", true).toBool();
     // MATRiX/UE 摇杆轴死区补偿：|axis| < 0.2 的输入会被仿真器丢弃
     navParams.minAxisOut           = s.value("Nav/MinAxisOut", 0.22).toDouble();
     navParams.minAxisOutTurn       = s.value("Nav/MinAxisOutTurn", 0.06).toDouble();
@@ -464,6 +466,9 @@ bool TerminalConfig::load(const QString &iniPath)
         rtkGuardStaleMs = qBound(300, s.value("Rtk/GuardStaleMs", 8000).toInt(), 20000);
         rtkGuardJumpM = qBound(0.2, s.value("Rtk/GuardJumpM", 0.80).toDouble(), 10.0);
         rtkGuardRecoverFrames = qBound(1, s.value("Rtk/GuardRecoverFrames", 3).toInt(), 50);
+        // 主动停车等差分（0 = 关）
+        rtkHoldOnLagM = qBound(0.0, s.value("Rtk/HoldOnLagM", 0.0).toDouble(), 10.0);
+        rtkHoldOnLagGapMs = qBound(1000, s.value("Rtk/HoldOnLagGapMs", 5000).toInt(), 60000);
         // 没有收到差分就谈不上锚定
         if (!rtkEnabled)
             rtkAnchorRest = false;

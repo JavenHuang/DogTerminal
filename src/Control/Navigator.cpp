@@ -115,6 +115,7 @@ void Navigator::startPath(quint32 taskId, const QVector<QPointF> &localPoints,
     _closeV = 0.0;
     _prevDistValid = false;
     _prevDistMs = 0;
+    _alignKickMs = 0;
 
     qInfo().noquote() << QStringLiteral(
         "[Navigator] 启动路径任务 %1：%2 点 首点(%3, %4) 末点(%5, %6) "
@@ -188,6 +189,7 @@ bool Navigator::advancePath(double localX, double localY, double localYaw, bool 
         // 不清掉接近速度就会算出假前瞻，下一个点可能一开局就被判"到了"。
         _closeV = 0.0;
         _prevDistValid = false;
+        _alignKickMs = 0;   // 换点会进对准段，起转脉冲计时重来
 
         // 转正判据：用"两段路径的夹角"，不是"当前朝向 vs 下一点方位角"。
         // 后者会被走偏污染——狗被推到一侧时方位角凭空变大，现场出现过
@@ -268,6 +270,7 @@ void Navigator::start(quint32 taskId, double localX, double localY,
     _closeV = 0.0;
     _prevDistValid = false;
     _prevDistMs = 0;
+    _alignKickMs = 0;
     // 状态机收敛：新任务抢占时统一重置平滑器缓存，避免上一任务的
     // 加减速状态残留到新方向上（典型 bug：反向大转向瞬间速度仍沿旧方向）
     _vDesPrev = 0.0;
@@ -1142,9 +1145,39 @@ void Navigator::update(double localX, double localY, double localYaw,
     }
     else if (_phase == Phase_Align && std::fabs(headingErr) > _params.headingToleranceRad)
     {
-        // 对准阶段：MATRiX walk 需 forward≠0 才执行转向，
-        // 带一个最小 creep 速度，实现"边走边转"
-        vDesRaw = _params.alignCreepSpeed;
+        // 对准阶段：MATRiX walk 需 forward≠0 才执行转向，历史上一直带一个恒定
+        // creep（0.25）"边走边转"。但现场 11-26 反馈：132° 的转向走出半径 0.35m
+        // 的圆弧（位移 0.8m），观感就是"不是原地转"。
+        //
+        // 现在按 alignPureRotate 分两种：
+        //   转起来了（|yawRate| > 2°/s）→ forward 归零，真原地转；
+        //   转不动（贴着摩擦起不来）→ 每 1.2s 打 0.3s 的 creep 脉冲破摩擦，
+        //     脉冲结束立刻归零，不会把整段对准走成圆弧。
+        if (_params.alignPureRotate)
+        {
+            // 走硬切通道：Profile 模式从 0 爬坡会把 0.3s 的起转脉冲吃掉
+            // （0.3s × MaxAccel 1.5 只爬到 0.45，到不了 alignCreepSpeed 的门限）
+            _alignCreepActive = true;
+            const double yawRateDeg = std::fabs(yawRate) * (180.0 / 3.14159265358979323846);
+            if (yawRateDeg > 2.0)
+            {
+                vDesRaw = 0.0;
+                _alignKickMs = 0;
+            }
+            else
+            {
+                const qint64 nowK = QDateTime::currentMSecsSinceEpoch();
+                if (_alignKickMs == 0)
+                    _alignKickMs = nowK;
+                const qint64 el = nowK - _alignKickMs;
+                const bool pulse = ((el % 1200) < 300);
+                vDesRaw = pulse ? _params.alignCreepSpeed : 0.0;
+            }
+        }
+        else
+        {
+            vDesRaw = _params.alignCreepSpeed;
+        }
         // P + D：yawRate 阻尼抑制真狗约 38° 的停转惯性过冲；
         // 误差用连续展开值，掉头时不会在 ±180° 处反向
         turnRate = clamp(_params.kpAlign * headingErrCont - _params.kdAlign * yawRate,

@@ -73,6 +73,12 @@ public:
         bool allowBackward;           // 允许倒退接近
         // MATRiX walk 需 forward≠0 才执行转向，对准阶段的最小前进速度
         double alignCreepSpeed;       // 对准阶段最小前进速度 m/s（默认 0.25）
+        // 对准阶段是否走"纯原地转"：转起来之后 forward 归零，只在起转不出来时
+        // 打短脉冲补 alignCreepSpeed 破摩擦。
+        // 现场反馈（11-26）：对准段一直给 0.25 前进，132° 的转向走出半径 0.35m
+        // 的圆弧（位移 0.8m），观感是"边走边转、不是原地转"。
+        // 1 = 纯原地（转起来后 fwd=0），0 = 旧行为（恒定 creep 边走边转）
+        bool alignPureRotate;         // 默认 true
         // MATRiX/UE 摇杆轴死区：|axis|<0.2 的输入被仿真器直接丢弃
         double minAxisOut;            // 最小有效摇杆量（默认 0.22）
         // 转向轴单独的死区下限：转向指令远比前进灵敏，用 0.22 会把正常的小修正
@@ -209,6 +215,7 @@ public:
             , joyTurnScale(1.5)
             , allowBackward(true)
             , alignCreepSpeed(0.25)
+            , alignPureRotate(true)
             , minAxisOut(0.22)
                     , minAxisOutTurn(0.06)
             , rotateCreepFwd(0.25)
@@ -368,6 +375,7 @@ private:
     // 位姿本身是连续推进的（DrPose 每拍增量），所以 dist 的变化率可用。
     double _closeV = 0.0;          // m/s，靠近为正（dist 帧间差估出的接近速度）
     double _leadSpeed = 0.0;       // m/s，本拍用于前瞻的速度源（优先 odomSpeed）
+    qint64 _alignKickMs = 0;       // 对准段"起转脉冲"计时（纯原地转模式下用）
     double _prevDistRaw = 0.0;
     qint64 _prevDistMs = 0;
     bool   _prevDistValid = false;
