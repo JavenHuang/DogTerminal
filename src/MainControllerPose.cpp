@@ -787,12 +787,18 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
 
     if (err >= kHardFollowM)
     {
-        qWarning().noquote()
-            << QStringLiteral("[Anchor] 差分偏差 %1m ≥ %2m（里程计已彻底不可信），"
-                              "按 1.5m/s 追平：地图(%3, %4) → 差分(%5, %6)")
-                   .arg(err, 0, 'f', 2).arg(kHardFollowM, 0, 'f', 2)
-                   .arg(mx, 0, 'f', 2).arg(my, 0, 'f', 2)
-                   .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2);
+        const qint64 tLog = nowMs();
+        if (_rkHardLogMs == 0 || (tLog - _rkHardLogMs) >= 2000)
+        {
+            _rkHardLogMs = tLog;
+            qWarning().noquote()
+                << QStringLiteral("[Anchor] 差分偏差 %1m ≥ %2m（里程计已彻底不可信），"
+                                  "按 1.5m/s 追平：地图(%3, %4) → 差分(%5, %6) 速度尺度=%7")
+                       .arg(err, 0, 'f', 2).arg(kHardFollowM, 0, 'f', 2)
+                       .arg(mx, 0, 'f', 2).arg(my, 0, 'f', 2)
+                       .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2)
+                       .arg(_odomScale, 0, 'f', 2);
+        }
     }
 
     double lx = 0.0;
@@ -909,8 +915,10 @@ void MainController::syncRtkFollow()
         double ox0 = 0.0, oy0 = 0.0, ox1 = 0.0, oy1 = 0.0;
         if (_nav->odomAt(tDelay, &ox0, &oy0) && _nav->odomAt(nowFix, &ox1, &oy1))
         {
-            odomDx = ox1 - ox0;
-            odomDy = oy1 - oy0;
+            // 缩放到差分尺度：里程计和差分不是同一把尺子（实测差 20%~30%），
+            // 直接拿 odom 增量补时间对齐，每秒就会少/多走 0.4m，误差越积越大。
+            odomDx = (ox1 - ox0) * _odomScale;
+            odomDy = (oy1 - oy0) * _odomScale;
         }
     }
 
@@ -959,6 +967,17 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                         const double rx = (x1 - x0) - dxR;
                         const double ry = (y1 - y0) - dyR;
                         res0 = rx * rx + ry * ry;
+
+                        // 顺带估里程计尺度：同一帧间隔内，差分走了 dR，里程计走了 dO。
+                        // 只有两段都够长（>0.25m，压过差分格点量化）才采信，慢平滑。
+                        const double dO = std::sqrt((x1 - x0) * (x1 - x0)
+                                                    + (y1 - y0) * (y1 - y0));
+                        if (dR > 0.25 && dO > 0.25)
+                        {
+                            const double sRatio = dR / dO;
+                            if (sRatio > 0.80 && sRatio < 1.30)
+                                _odomScale = 0.98 * _odomScale + 0.02 * sRatio;
+                        }
                     }
                 }
 
