@@ -4,6 +4,7 @@
 #include <QtGlobal>
 #include <QDataStream>
 #include <QString>
+#include <QVector>
 
 // ============================================================
 // 机器狗终端 <-> 服务器 通信协议定义
@@ -35,7 +36,8 @@ enum MessageType
     MSG_ROTATE_REL_CMD= 0x17,  // 服务器→终端 相对当前朝向旋转
     MSG_ROTATE_ABS_CMD= 0x18,  // 服务器→终端 转到绝对局部 yaw
     MSG_MAP_CALIB_CMD = 0x19,  // 服务器→终端 地图参考重置 / 直线标定结束
-    MSG_ABS_POSE_CMD  = 0x1A   // 服务器→终端 差分(RTK)绝对位姿（约 200ms 周期）
+    MSG_ABS_POSE_CMD  = 0x1A,  // 服务器→终端 差分(RTK)绝对位姿（约 200ms 周期）
+    MSG_MOVE_PATH_CMD = 0x1B   // 服务器→终端 机动控制（整段路径，终端自己逐点推进）
 };
 
 // 终端工作状态
@@ -187,6 +189,29 @@ struct MoveCmd
         : taskId(0), x(0), y(0), maxSpeed(0.0), arriveRadius(0.0), timeoutMs(0) {}
 };
 
+// 机动控制命令（整段路径）：一次下发一条完整路径，终端自己按点推进。
+// 与 MoveCmd 并存：MoveCmd 仍表示"只走这一个点"，MovePathCmd 表示"走完这条线"。
+// 坐标口径与 MoveCmd 的 x/y 完全一致（地图启用时为本地地图坐标）。
+// 语义：
+//   - 中间航点用 passRadius 判"已过点"，过点不停车，直接切下一个点；
+//   - 最后一个航点用 arriveRadius 判到达，到达即停车并回 MR_ARRIVED；
+//   - 换点时若转角过大，终端会停一次、原地转正再走（阈值见 Nav/PathTurnStopDeg）。
+struct MovePathCmd
+{
+    quint32 taskId;        // 任务ID（用于反馈关联）
+    quint32 pointCount;    // 航点个数（与 xs/ys 长度一致）
+    QVector<double> xs;    // 航点 x 序列 m
+    QVector<double> ys;    // 航点 y 序列 m
+    double maxSpeed;       // 最大线速度 m/s（<=0用默认）
+    double arriveRadius;   // 末点到达半径 m（<=0用默认）
+    double passRadius;     // 中间航点过点判据 m（<=0用终端默认 0.40）
+    qint64 timeoutMs;      // 整条路径的超时 ms（<=0 不限）
+
+    MovePathCmd()
+        : taskId(0), pointCount(0), maxSpeed(0.0), arriveRadius(0.0)
+        , passRadius(0.0), timeoutMs(0) {}
+};
+
 // 旋转命令：MSG_ROTATE_REL_CMD 时 angleRad 为相对增量（正左负右），与坐标系无关；
 // MSG_ROTATE_ABS_CMD 时 angleRad 为目标 yaw（地图坐标启用时为地图 yaw，
 // 否则为狗局部 yaw）。
@@ -296,6 +321,8 @@ QDataStream &operator<<(QDataStream &s, const AttitudeCmd &m);
 QDataStream &operator>>(QDataStream &s, AttitudeCmd &m);
 QDataStream &operator<<(QDataStream &s, const MoveCmd &m);
 QDataStream &operator>>(QDataStream &s, MoveCmd &m);
+QDataStream &operator<<(QDataStream &s, const MovePathCmd &m);
+QDataStream &operator>>(QDataStream &s, MovePathCmd &m);
 QDataStream &operator<<(QDataStream &s, const RotateCmd &m);
 QDataStream &operator>>(QDataStream &s, RotateCmd &m);
 QDataStream &operator<<(QDataStream &s, const MapCalibCmd &m);

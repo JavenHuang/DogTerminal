@@ -8,10 +8,11 @@
 // ============================================================
 // 指令处理侧对主控制器的回调契约
 //
-// 这六项都属于只由 MainController 持有的运行状态机操作：控制权申请、
-// 任务取消、速度直控的进入与退出、地图参考重建、地图标定回填融合。
+// 下列几项都属于只由 MainController 持有的运行状态机操作：控制权申请、
+// 任务取消、速度直控的进入与退出、地图参考重建、地图标定回填融合、
+// 直线标定行程监控、到点复核结果作废。
 // 指令处理器不拥有这些状态，只通过本接口请求，因此不必把整个
-// MainController 反向包含进来。接口刻意只留这六项：一旦继续膨胀，
+// MainController 反向包含进来。接口刻意只留这些：一旦继续膨胀，
 // 说明该把状态本身挪出来了。
 // ============================================================
 class CommandHost
@@ -23,7 +24,15 @@ public:
     virtual void cancelActiveTask(DogProtocol::MoveResult result, const QString &reason) = 0;
     virtual void enterVelocityMode() = 0;
     virtual void exitVelocityMode(bool sendZero) = 0;
-    virtual void resetMapReference(double localX, double localY, double localYaw) = 0;
+    // 建参考必须"差分就绪"才能成功（差分启用时）。返回 false 表示这次没建成：
+    // 调用方要么等下一帧重试（自动建参考），要么回拒收（人工 mapreset）。
+    // 现场口径：朝东 → 等差分报几帧 → mapreset（差分坐标给狗、差分角度记 0°）。
+    // 差分没到就建参考，origin/零位只能暂记 0，之后整张地图偏一个常量，改不回来。
+    virtual bool resetMapReference(double localX, double localY, double localYaw) = 0;
+
+    // 差分帧是否新鲜（差分未启用时恒 true，判据不适用）。
+    // ageMs 出参给"已多少 ms 没更新"的提示用，可为 nullptr。
+    virtual bool rtkFixFresh(qint64 *ageMs) const = 0;
     // 地图标定（mapreset / mapline）成功后，把 Scale 与 refYaw 直接写给融合，
     // 现场不再依赖"4 个停点解 k/α"。由 Router 在标定成功分支里调用。
     virtual void applyMapCalibToFusion() = 0;
@@ -42,15 +51,11 @@ public:
     // 返回 false 表示当前没有可用的行程数据（未标定或数据不足）。
     virtual bool lineTraceDisplacement(double *vLocalX, double *vLocalY) const = 0;
 
-    // 终端地图的朝向是否已经对齐到"差分坐标（= 服务器地图）"。
-    // 为什么需要：mapreset 把"当时狗体朝向"定义成 0°(正东)，狗没摆正朝东时
-    // 整张终端地图相对服务器地图转了一个角（日志实测这个角常是几十度，
-    // 差分与地图 yaw 差中位 −99°）。此时服务器下发的 (Bx,By) 反变换到局部
-    // 坐标会指向完全错误的方向——现场表现就是"兜圈找不到去向"。
-    // 差分可用且死推算位姿生效时，靠两段 ≥1.2m 的位移方向自动闭环；
-    // 闭环前返回 false，由 Router 决定是告警还是拒收（见 Rtk/RequireAlignBeforeTask）。
-    // 无差分 / 非 dr 位姿时恒返回 true（该判据不适用）。
-    virtual bool mapDirectionAligned() const = 0;
+    // 取消某任务"待发布的到点复核结果"。
+    // 现场口径：任何新任务都要立刻接管，旧任务直接作废。旧任务若正卡在
+    // "等静置锚点再决定报 ARRIVED / 补一段"的窗口里，新任务一来它就不该再
+    // 冒出迟到的到达结果——这里把它按取消处理并落一条结束事件。
+    virtual bool cancelPendingArrive(quint32 taskId, const QString &why) = 0;
 };
 
 #endif  // COMMAND_HOST_H

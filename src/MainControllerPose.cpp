@@ -20,6 +20,10 @@
 #include <QCoreApplication>
 #include <cmath>
 #include "Common/DogText.h"
+
+// 建参考时"差分帧算新鲜"的门限：差分周期实测 262ms、断流最长见过 1.5~3s，
+// 取 2s 与 Rtk/GuardStaleMs 同量级。超过就说明当下差分不可信，先别建参考。
+static constexpr qint64 kRtkRefFreshMs = 2000;
 #include "DogLink/ZsibotDefs.h"
 #include "DogLink/UdpDogClient.h"
 #ifdef DOGTERMINAL_HAS_SDK
@@ -132,17 +136,19 @@ void MainController::onDogStateData()
     pose.position[0] = static_cast<float>(poseX);
     pose.position[1] = static_cast<float>(poseY);
     _yaw->update(pose, imu);
-    compensateYawReset(odom, imu);
     // 位移方向校核：用直线前进的里程计位移方向独立验证/重建航向基准
     _yaw->updateMotionHeading(pose, imu);
 
-    // 参考建立：终端启动后首个有效位姿自动建立（当前点=O点 朝向=0°正东），
-    // 与狗开机时刻无关——狗可以先开机、先被遥控移动
+    // 参考建立：终端启动后等差分稳定再自动建立（当前点=O点 朝向=0°正东），
+    // 与狗开机时刻无关——狗可以先开机、先被遥控移动。
+    // 差分启用时改成"停稳窗口"判据：开机头几帧 yaw 还在漂，用首帧记零位会把
+    // 整张地图转一个常量（现场 refYaw -120.6° → -171.2°）。窗口不满足就等，
+    // 绝不建 origin=(0,0)/零位=0 的假参考。
     if (_map.params().enabled && _map.params().autoReference
         && !_map.hasReference() && odom.valid && imu.valid)
     {
-        resetMapReference(poseX, poseY, _yaw->yaw());
-        qInfo().noquote() << "[Map] 参考已建立（终端启动时狗位姿=O点/0°正东）:" << _map.describe();
+        if (tryAutoMapReset(poseX, poseY))
+            qInfo().noquote() << "[Map] 参考已建立（终端启动时狗位姿=O点/0°正东）:" << _map.describe();
     }
 
     // ---- 差分静置锚定：只在停稳时把位置钉到差分上，段内由死推算推进 ----
@@ -241,8 +247,194 @@ void MainController::onDogStateData()
     _nav->stepFromCache();
 }
 
-void MainController::resetMapReference(double localX, double localY, double localYaw)
+bool MainController::rtkFixFresh(qint64 *ageMs) const
 {
+    if (!_cfg.rtkEnabled)
+    {
+        if (ageMs) *ageMs = -1;
+        return true;                       // 差分未启用，判据不适用
+    }
+    if (!_rtk)
+    {
+        if (ageMs) *ageMs = -1;
+        return false;
+    }
+    double rx = 0.0, ry = 0.0, ryaw = 0.0;
+    qint64 rms = 0;
+    if (!_rtk->lastFix(&rx, &ry, &rms, &ryaw))
+    {
+        if (ageMs) *ageMs = -1;            // 还没收到过任何差分帧
+        return false;
+    }
+    const qint64 age = (rms > 0) ? (nowMs() - rms) : 0;
+    if (ageMs) *ageMs = age;
+    return age <= kRtkRefFreshMs;
+}
+
+// ============================================================
+// 启动自动标定：等差分"停稳且不漂"再建参考（替代人工 mapreset）
+//
+// 人工流程是"终端启动 → 摆好 → 等差分报几帧 → 下发 mapreset"，
+// 其中"等差分报几帧"就是要自动化掉的判据。原来代码是"首个有效位姿
+// 立刻建参考"，等于把开机头几帧还在漂的 yaw 记成零位 —— 日志里
+// refYaw 从 -120.6° 一路漂到 -171.2°，整张地图跟着转 50°，这也是
+// 用户为发一条 mapreset 专门去开仿真器的原因（然后两路下发互相抢占）。
+//
+// 判据（全部满足才建，任一不满足就清窗重来）：
+//   · 差分帧新鲜（最近一帧 < 1000ms，断流即作废）
+//   · 窗口样本 ≥ 18 帧（差分约 3.7Hz → 约 5s）
+//   · 窗口内航向极差 ≤ 2.0°（±180 跨越用相对首帧的 remainder 处理）
+//   · 窗口内差分位置极差 ≤ 0.15m（狗没被遥控拖着走）
+// 90s 仍不满足只告警，**绝不建 origin=(0,0)/零位=0 的假参考**；
+// 此路不通仍可手工 mapreset，两条路互不影响。
+// ============================================================
+bool MainController::tryAutoMapReset(double localX, double localY)
+{
+    if (_autoCalibDone)
+        return false;
+
+    // 差分没启用：没有"开机漂移"问题，维持原来的即时建参考
+    if (!_rtk || !_cfg.rtkEnabled)
+    {
+        if (resetMapReference(localX, localY, _yaw->yaw()))
+        {
+            _autoCalibDone = true;
+            return true;
+        }
+        return false;
+    }
+
+    double rx = 0.0;
+    double ry = 0.0;
+    double ryaw = 0.0;
+    qint64 rms = 0;
+    if (!_rtk->lastFix(&rx, &ry, &rms, &ryaw))
+        return false;              // 一帧都还没到（resetMapReference 里另有节流告警）
+
+    const qint64 now = nowMs();
+    if (rms <= 0 || (now - rms) > 1000)
+    {
+        _autoCalibN = 0;           // 断流：窗口作废，等恢复后重新累计
+        return false;
+    }
+
+    const quint32 frames = _rtk->frames();
+    if (frames == _autoCalibLastFrames)
+        return false;              // 没有新帧，不重复采样
+    _autoCalibLastFrames = frames;
+
+    static const int    kWinFrames    = 18;
+    static const double kYawRangeRad  = 2.0 * M_PI / 180.0;
+    static const double kPosRangeM    = 0.15;
+
+    if (_autoCalibN <= 0)          // 开窗
+    {
+        _autoCalibStartMs = now;
+        _autoCalibYawBase = ryaw;
+        _autoCalibYawMin = 0.0;
+        _autoCalibYawMax = 0.0;
+        _autoCalibXMin = rx;
+        _autoCalibXMax = rx;
+        _autoCalibYMin = ry;
+        _autoCalibYMax = ry;
+        _autoCalibN = 1;
+        return false;
+    }
+
+    const double dYaw = std::remainder(ryaw - _autoCalibYawBase, 2.0 * M_PI);
+    const bool jumped =
+        (std::fabs(dYaw) > kYawRangeRad)
+        || (std::fabs(rx - _autoCalibXMin) > kPosRangeM)
+        || (std::fabs(rx - _autoCalibXMax) > kPosRangeM)
+        || (std::fabs(ry - _autoCalibYMin) > kPosRangeM)
+        || (std::fabs(ry - _autoCalibYMax) > kPosRangeM);
+    if (jumped)
+    {
+        // 这一窗里狗动过/被拽过：从当前帧重新开窗，别把两段拼一起
+        _autoCalibStartMs = now;
+        _autoCalibYawBase = ryaw;
+        _autoCalibYawMin = 0.0;
+        _autoCalibYawMax = 0.0;
+        _autoCalibXMin = rx;
+        _autoCalibXMax = rx;
+        _autoCalibYMin = ry;
+        _autoCalibYMax = ry;
+        _autoCalibN = 1;
+        return false;
+    }
+
+    _autoCalibYawMin = qMin(_autoCalibYawMin, dYaw);
+    _autoCalibYawMax = qMax(_autoCalibYawMax, dYaw);
+    _autoCalibXMin = qMin(_autoCalibXMin, rx);
+    _autoCalibXMax = qMax(_autoCalibXMax, rx);
+    _autoCalibYMin = qMin(_autoCalibYMin, ry);
+    _autoCalibYMax = qMax(_autoCalibYMax, ry);
+    ++_autoCalibN;
+
+    const double yawRange = (_autoCalibYawMax - _autoCalibYawMin) * 180.0 / M_PI;
+    const double posRangeX = _autoCalibXMax - _autoCalibXMin;
+    const double posRangeY = _autoCalibYMax - _autoCalibYMin;
+    const bool stable =
+        (_autoCalibN >= kWinFrames)
+        && (std::fabs(_autoCalibYawMax - _autoCalibYawMin) <= kYawRangeRad)
+        && (posRangeX <= kPosRangeM) && (posRangeY <= kPosRangeM);
+
+    if (stable)
+    {
+        if (!resetMapReference(localX, localY, _yaw->yaw()))
+            return false;
+        _autoCalibDone = true;
+        qWarning().noquote() << QStringLiteral(
+            "[Map] 差分稳定自动标定：%1 帧 · 航向极差 %2° · 位置极差 %3/%4m · 用时 %5s"
+            " —— 已建参考（原点=差分绝对坐标，零位=当前差分 yaw），无需再下发 mapreset")
+            .arg(_autoCalibN)
+            .arg(yawRange, 0, 'f', 2)
+            .arg(posRangeX, 0, 'f', 3).arg(posRangeY, 0, 'f', 3)
+            .arg((now - _autoCalibStartMs) / 1000.0, 0, 'f', 1);
+        return true;
+    }
+
+    // 长时间等不到稳定：只在超过 90s 且 5s 节流时告警一次，不改任何状态
+    if ((now - _autoCalibStartMs) > 90000 && (now - _autoCalibWarnMs) > 5000)
+    {
+        _autoCalibWarnMs = now;
+        qWarning().noquote() << QStringLiteral(
+            "[Map] 等差分稳定中 %1s：样本 %2/%3 帧 · 航向极差 %4°（需 ≤2.0°）"
+            " 位置极差 %5/%6m（需 ≤0.15m） —— 狗被遥控拖着走会一直等；也可手动下发 mapreset")
+            .arg((now - _autoCalibStartMs) / 1000)
+            .arg(_autoCalibN).arg(kWinFrames)
+            .arg(yawRange, 0, 'f', 2)
+            .arg(posRangeX, 0, 'f', 3).arg(posRangeY, 0, 'f', 3);
+    }
+    return false;
+}
+
+bool MainController::resetMapReference(double localX, double localY, double localYaw)
+{
+    // 现场流程：终端启动 → 朝东 → 差分上报几帧 → mapreset（差分坐标给狗、差分角度记 0°）。
+    // 所以差分启用时，建参考必须有新鲜差分帧。拿不到就**不建**，绝不再建
+    // origin=(0,0)/零位=0 的假参考：那种参考会让地图整体偏一个常量，之后每帧
+    // err 只有 0.x m 照样"钉得动"，偏移永远暴露不出来（实测固化 5.3m，表现就是总跑过头）。
+    qint64 rtkAge = -1;
+    if (!rtkFixFresh(&rtkAge))
+    {
+        // 限流 5s：UIEDC 会连续下发 mapreset，差分断链时这条会每 20ms 刷一行，
+        // 几分钟就把日志冲成几十 MB 的同一句话，真正的错误反而被埋掉。
+        static qint64 s_lastRejectMs = 0;
+        const qint64 tNow = nowMs();
+        if ((tNow - s_lastRejectMs) > 5000)
+        {
+            s_lastRejectMs = tNow;
+            qWarning().noquote()
+                << (rtkAge < 0
+                        ? QStringLiteral("[Map] 建参考被拒绝：差分帧一帧都还没收到——检查 LA 差分源是否在线、"
+                                         "MQ 主题 la 是否真的有数据（本条每 5s 最多一次）")
+                        : QStringLiteral("[Map] 建参考被拒绝：差分帧已 %1ms 未更新——先停车等差分恢复再 mapreset")
+                              .arg(rtkAge));
+        }
+        return false;
+    }
+
     _map.resetReference(localX, localY, localYaw);
     // 尺度固定 1.0：差分每帧直接钉位置，不再用旧直线标定系数
     _map.setScale(1.0);
@@ -254,6 +446,9 @@ void MainController::resetMapReference(double localX, double localY, double loca
     if (_rtk && _rtk->lastFix(&rx, &ry, &rms, &ryaw))
     {
         _rtkYawZero = ryaw;
+        // 面板/上报只认这个真正生效的零位（融合那套 b/α 在 UseForPose=false 时不参与位姿）
+        if (_rtk)
+            _rtk->setMapYawZero(ryaw, true);
         // 地图原点 = 当前差分绝对坐标：之后 toMap/toLocal 换算都以差分为绝对基准
         MapTransform::Params p = _map.params();
         p.originX = rx;
@@ -267,18 +462,23 @@ void MainController::resetMapReference(double localX, double localY, double loca
     }
     else
     {
+        // 差分未启用（rtkFixFresh 已放行）→ 纯里程计模式，显式把原点一起归零，
+        // 保证 origin 与参考同批、自洽
         _rtkYawZero = 0.0;
+        if (_rtk)
+            _rtk->setMapYawZero(0.0, false);
+        MapTransform::Params p = _map.params();
+        p.originX = 0.0;
+        p.originY = 0.0;
+        _map.setParams(p);
         qWarning().noquote() << QStringLiteral(
-            "[Map] 建参考时差分帧未就绪，原点/航向零位暂记 0；下一帧差分来后自动补标定");
+            "[Map] 建参考：差分未启用，原点=(0, 0)、航向零位=0°（纯里程计模式）");
     }
 
     // 融合偏移与重启判据基准都绑在旧参考点上，交给跟踪器统一作废（尺度/转角继续沿用）
     _rtk->onMapRefReset();
     // 参考朝向变了 → 地图系被整体旋转，差分系到地图系的转角估计与相对基准同时作废
     _rkBaseValid = false;
-    _rkRotSamples = 0;
-    _rkRotRad = 0.0;
-    _rkRotApplied = 0;
     _rkAnchorN = 0;
     // 差分跟随也要重新认基准：旧基准的平移是旧原点下的，继续用会把位姿拽偏
     _rkFollowValid = false;
@@ -297,28 +497,21 @@ void MainController::resetMapReference(double localX, double localY, double loca
                 "建议先停稳再下发 mapreset").arg(_st.speed, 0, 'f', 2);
         }
     }
+    return true;
 }
 
 
 
-// 差分静置锚点 → 位姿修正 / 方向校准
+// 差分结算 → 位姿修正
 //
 // 现场口径（用户确认 + 日志复核）：差分输出已经是地图坐标——正东 0°、顺时针
 // 0~360、x 轴东正西负、y 轴南正北负，与 MapTransform 的地图系同向同号。
-// 所以差分与本地图之间只可能剩两个未知量：
-//   ① 平移：差分原点 ≠ mapreset 原点（复位点就是地图 O），量级 1~3m 且每次
-//     mapreset 都变（日志：同一段会话 offset_x 中位 1.68m、前 1/3 与后 1/3 差 2.8m）；
-//   ② 旋转：mapreset 把"此刻狗体朝向"定义成 0°，若狗当时不是朝正东，
-//     整张终端地图相对服务器地图就转了这一个角（日志：差分与地图 yaw 差
-//     中位 -99°、p10/p90 -142/+161°，说明这个角常常是几十度而不是 0）。
-// 处理方式：平移用"一次基准 + 位移差"吸收，基准不再逐站前移——前移会让每站
-// 0.61×0.42m 格点的量化误差累积成随机游走；旋转则由两段 ≥1.2m 的
-// "差分位移方向 vs 地图位移方向"估出来，够一致时直接 shiftRefYaw 把整个
-// 地图系转正（一次性闭环），之后位置与航向同时对上差分。
-//
-// 注意：差分 yaw 本身不能用（日志实测 3.8Hz 输出、位置格点未变时 Δyaw 中位
-// 0.2°、位置一动与位移方向夹角中位 68.6°、2 分钟窗口跨度 359.9°），
-// 所以航向一律走 IMU + refYaw，差分只提供"位移方向"这一个方向信息。
+// 差分与本地图之间只剩一个未知量：
+//   平移：差分原点 ≠ mapreset 原点，量级 1~3m，每次 mapreset 都变。
+// 处理方式：平移用"一次基准 + 位移差"吸收，基准不逐站前移——前移会让每站
+// 0.61×0.42m 格点的量化误差累积成随机游走。
+// 旋转不在这里估计：mapreset 时差分角度被记成 0°（_rtkYawZero），之后
+// 地图角 = 差分角 − 零位，运行期不再旋转地图系。
 void MainController::applyRtkAnchor(double ax, double ay, double mapX, double mapY,
                                     int frames, double spread)
 {
@@ -374,113 +567,24 @@ void MainController::applyRtkAnchor(double ax, double ay, double mapX, double ma
                        .arg(devPct, 0, 'f', 1);
     }
 
-    // ---- 方向校准：估计 δ = 地图位移方向 − 差分位移方向，够一致就闭环进 refYaw ----
-    // 现场口径（2026-11-16）：差分标定后角度即绝对真值，运行期不再闭环改 refYaw——
-    // 那等于运行期重标定角度。rtkYawFollow 开启时此段整体关闭，绝对朝向由每帧钉入。
-    const double boot = _cfg.rtkAnchorBootMoveM;
-    if (!_cfg.rtkYawFollow && _rkRotApplied < 2 && lenR >= boot && lenM >= boot)
-    {
-        const double delta = DogProtocol::radStd(std::atan2(dmy, dmx) - std::atan2(dry, drx));
-        const double kConsist = 12.0 * M_PI / 180.0;
-        if (std::fabs(delta) <= 60.0 * M_PI / 180.0)
-        {
-            bool accept = false;
-            if (_rkRotSamples == 0)
-            {
-                _rkRotRad = delta;
-                accept = true;
-            }
-            else if (std::fabs(DogProtocol::radStd(delta - _rkRotRad)) <= kConsist)
-            {
-                // 圆周均值（两段幅值差已经被一致性门槛限制，这里只做平均）
-                _rkRotRad = std::atan2(std::sin(_rkRotRad) + std::sin(delta),
-                                       std::cos(_rkRotRad) + std::cos(delta));
-                accept = true;
-            }
-            else
-            {
-                // 与已有估计差太多：以新样本重新起算，不叠加
-                _rkRotRad = delta;
-                _rkRotSamples = 0;
-                accept = true;
-                qWarning().noquote()
-                    << QStringLiteral("[Anchor] 方向样本突变 %1°，重新起算（本段差分 %2m / 地图 %3m）")
-                           .arg(delta * 180.0 / M_PI, 0, 'f', 1)
-                           .arg(lenR, 0, 'f', 2).arg(lenM, 0, 'f', 2);
-            }
-            if (accept)
-            {
-                ++_rkRotSamples;
-                qInfo().noquote()
-                    << QStringLiteral("[Anchor] 方向观测 %1°（已采 %2 段，当前估计 %3°）")
-                           .arg(delta * 180.0 / M_PI, 0, 'f', 1)
-                           .arg(_rkRotSamples)
-                           .arg(_rkRotRad * 180.0 / M_PI, 0, 'f', 1);
-            }
-            if (_rkRotSamples >= 2 && _rkRotApplied < 2)
-            {
-                const double applied = _rkRotRad;
-                // 闭环＝绕地图原点整体旋转，当前点会跟着跳 d·sinδ。跳到 1m 以上就别硬转：
-                // 这说明 mapreset 时狗横得太歪，重来一次比"把地图转飞"便宜。
-                const double ox = _map.params().originX;
-                const double oy = _map.params().originY;
-                const double dFromO = std::sqrt((mapX - ox) * (mapX - ox) + (mapY - oy) * (mapY - oy));
-                const double jumpM = dFromO * std::fabs(std::sin(applied));
-                if (jumpM > 1.0)
-                {
-                    _rkRotRad = 0.0;
-                    _rkRotSamples = 0;
-                    qWarning().noquote()
-                        << QStringLiteral("[Anchor] 方向闭环被拒绝：需转 %1°、当前点会跳 %2m（距原点 %3m）。"
-                                          "请就地停稳 → mapreset 重新定原点 → 再走两段 ≥%4m 直线")
-                               .arg(applied * 180.0 / M_PI, 0, 'f', 1)
-                               .arg(jumpM, 0, 'f', 2)
-                               .arg(dFromO, 0, 'f', 2)
-                               .arg(boot, 0, 'f', 1);
-                    return;
-                }
-                _map.shiftRefYaw(-applied);
-                ++_rkRotApplied;
-                _rkRotRad = 0.0;
-                _rkRotSamples = 0;
-                // 地图系刚被整体旋转：位移基准随之作废，下一次停稳重建
-                _rkBaseValid = false;
-                qWarning().noquote()
-                    << QStringLiteral("[Anchor] 方向校准闭环：地图系旋转 %1°，refYaw → %2°"
-                                      "（差分位移 %3m 与地图位移 %4m 同向；当前点因此移动 ≈%5m，"
-                                      "地图上所有已画点同步旋转过去，不是狗真跳了）")
-                           .arg((-applied) * 180.0 / M_PI, 0, 'f', 1)
-                           .arg(_map.refYaw() * 180.0 / M_PI, 0, 'f', 1)
-                           .arg(lenR, 0, 'f', 2).arg(lenM, 0, 'f', 2)
-                           .arg(jumpM, 0, 'f', 2);
-                return;
-            }
-        }
-    }
-
-    // 目标地图位姿 = 固定基准 + R(δ) × 差分位移（δ 未闭环时才有非零值）
-    const double c = std::cos(_rkRotRad);
-    const double s = std::sin(_rkRotRad);
-    const double tx = _rkBaseMapX + (c * drx - s * dry);
-    const double ty = _rkBaseMapY + (s * drx + c * dry);
+    // 地图位姿 = 固定基准 + 差分位移。
+    // 不再有"转角闭环 δ"这一步：航向由 mapreset 零位 + 每帧钉入决定，
+    // 运行期不允许再旋转地图系（那等于重标定角度）。
+    const double tx = _rkBaseMapX + drx;
+    const double ty = _rkBaseMapY + dry;
     const double ex = tx - mapX;
     const double ey = ty - mapY;
     const double err = std::sqrt(ex * ex + ey * ey);
 
-    // 超过 3m 的"修正"不可能是正常漂移：差分跳格 / 基准记错，本次不采纳并重置基准
-    if (err > 3.0)
+    // 差分只会上报慢、不会出错：修正量大也照常采纳，不重置基准、不丢帧
+    if (err > 2.0)
     {
         qWarning().noquote()
-            << QStringLiteral("[Anchor] 修正量 %1m 异常，本次不采纳（疑似差分跳格或基准错位）；"
-                              "基准重置到当前：差分(%2, %3) ↔ 地图(%4, %5)")
+            << QStringLiteral("[Anchor] 差分修正量 %1m 偏大（断流期间里程计漂），按差分为准直接钉："
+                              "地图(%2, %3) → 差分(%4, %5)")
                    .arg(err, 0, 'f', 2)
-                   .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2)
-                   .arg(mapX, 0, 'f', 2).arg(mapY, 0, 'f', 2);
-        _rkBaseRtkX = ax;
-        _rkBaseRtkY = ay;
-        _rkBaseMapX = mapX;
-        _rkBaseMapY = mapY;
-        return;
+                   .arg(mapX, 0, 'f', 2).arg(mapY, 0, 'f', 2)
+                   .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2);
     }
 
     if (err >= _cfg.rtkAnchorMinApplyM)
@@ -526,18 +630,12 @@ void MainController::applyRtkAnchor(double ax, double ay, double mapX, double ma
 // ============================================================
 // 差分位置跟随（[Rtk] PosFollow=true）
 //
-// 与静置锚点的区别：锚点只在"停稳 1.2s + 攒满 12 帧"后给一次点（一次行走
-// 往往只有一两站）；跟随则在**每一个差分数值更新**时都对一次位置，位姿全程
-// 被差分约束，里程计只在格点内推进。两者共用同一套基准/转角换算，不打架。
-//
-// 三条现场约束写进实现：
-//   1) 差分值没变（同格冻结）→ 不跟随。若每帧都钉，格点内的里程计推进会被
-//      一遍遍抹掉，位姿停着不动直到跨格（实测冻结最长 17.6s），导航必崩。
-//   2) 修正量 >3m 不采纳（差分跳格/基准错位），基准重置到当前，只告警。
-//   3) 跟随推进 _anchorSeq：到点复核据此判"差分结算过"，不必再等停稳锚点。
+// 现场口径：差分坐标是绝对真值，只是上报间隔不确定（慢），不会出错。
+// 所以差分每来一个新值就把地图位姿钉到"基准 + 差分位移"上，里程计只在
+// 差分没更新时于格点内推进；差分落后期间不停车、不重建基准、不重标定。
 // ============================================================
 // ============================================================
-// 把位姿钉到差分推算位置：基准（平移）+ 转角（_rkRotRad）一次换算
+// 把位姿钉到差分推算位置：基准（平移）+ 差分位移
 // 返回 true 表示位姿真的被修正了（_st/_dr 已同步）
 // ============================================================
 bool MainController::applyRtkFollowTo(double ax, double ay)
@@ -551,58 +649,58 @@ bool MainController::applyRtkFollowTo(double ax, double ay)
         _rkBaseValid = true;
         _rkBaseRtkX = ax;
         _rkBaseRtkY = ay;
-        // 地图坐标 = 差分绝对坐标（不再是相对 (0,0)）：之后 tx = ax, ty = ay
-        _rkBaseMapX = ax;
-        _rkBaseMapY = ay;
-        // mapreset 时差分帧未就绪的情况：补设地图原点
+        // mapreset 时差分帧未就绪的情况：先补设地图原点，地图坐标才等于差分绝对值
         MapTransform::Params p = _map.params();
         if (std::fabs(p.originX) < 1e-6 && std::fabs(p.originY) < 1e-6)
         {
             p.originX = ax;
             p.originY = ay;
             _map.setParams(p);
+            // 原点刚改过，旧的 mx/my 作废，按新原点重算
+            _map.toMap(_st.x, _st.y, _st.yaw, &mx, &my, nullptr);
         }
-        _rkFollowValid = true;
-        _rkFollowX = ax;
-        _rkFollowY = ay;
-        qWarning().noquote()
-            << QStringLiteral("[Anchor] 差分跟随基准：差分(%1, %2) ↔ 地图(%3, %4)"
-                              "——地图坐标=差分绝对坐标，之后差分每跳一格就把位姿钉回它")
-                   .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2)
-                   .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2);
-        return false;
-    }
-
-    const double drx = ax - _rkBaseRtkX;
-    const double dry = ay - _rkBaseRtkY;
-    const double c = std::cos(_rkRotRad);
-    const double s = std::sin(_rkRotRad);
-    const double tx = _rkBaseMapX + (c * drx - s * dry);
-    const double ty = _rkBaseMapY + (s * drx + c * dry);
-    const double ex = tx - mx;
-    const double ey = ty - my;
-    const double err = std::sqrt(ex * ex + ey * ey);
-
-    if (err > 3.0)
-    {
-        qWarning().noquote()
-            << QStringLiteral("[Anchor] 差分跟随修正量 %1m 异常，本次不采纳（疑似跳格/基准错位）；"
-                              "基准重置到当前：差分(%2, %3) ↔ 地图(%4, %5)")
-                   .arg(err, 0, 'f', 2)
-                   .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2)
-                   .arg(mx, 0, 'f', 2).arg(my, 0, 'f', 2);
-        _rkBaseRtkX = ax;
-        _rkBaseRtkY = ay;
+        // 基准的"地图值"必须取**当前真实地图位置**，不能拍成差分值：
+        // origin 未补标定 / 建参考时差分未就绪时，两者并不相等，一旦拍成差分
+        // 值，之后每帧算出的目标就整体偏一个常量（实测固化 5.3m），
+        // 地图位移也就对不上差分位移，导航按偏移后的位置算剩余距离 → 总跑过头。
+        // 取当前地图 = 建基准这一刻零跳变，之后严格按差分增量走。
         _rkBaseMapX = mx;
         _rkBaseMapY = my;
         _rkFollowValid = true;
         _rkFollowX = ax;
         _rkFollowY = ay;
+        qWarning().noquote()
+            << QStringLiteral("[Anchor] 差分跟随基准：差分(%1, %2) ↔ 地图(%3, %4)"
+                              "——以此为原点按差分增量跟随，钉回来仍是差分真值")
+                   .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2)
+                   .arg(mx, 0, 'f', 2).arg(my, 0, 'f', 2);
         return false;
     }
 
-    // 格点量化本身就有 0.1~0.3m 的台阶：小于 0.03m 视为"同格重复"，不折腾位姿
-    if (err < 0.03)
+    const double drx = ax - _rkBaseRtkX;
+    const double dry = ay - _rkBaseRtkY;
+    const double tx = _rkBaseMapX + drx;
+    const double ty = _rkBaseMapY + dry;
+    const double ex = tx - mx;
+    const double ey = ty - my;
+    const double err = std::sqrt(ex * ex + ey * ey);
+
+    // 差分是绝对真值，但不能"重置基准"：基准一前移（_rkBaseMapX/Y 改到当前
+    // 地图），地图坐标就整体偏离差分绝对值一个常量，之后每帧 err 又只有
+    // 0.x m、照样"钉得动"，偏移永远不会被发现（实测固化 5.3m，导航按偏移
+    // 后的位置算剩余距离，一直以为没到点，就是现场"总跑过头"）。
+    //
+    // 跟随策略（顺畅优先，不做"死区 + 突跳"）：
+    //   <0.15m        → 格点量化噪声，不动位姿
+    //   0.15m ~ 1.5m  → 按比例连续软纠：每帧往差分拉一部分，位姿平滑收敛，
+    //                   打滑漂移被持续抑制，不会"漂到门限再跳一次"
+    //   ≥1.5m         → 里程计已彻底不可信，直接把差分位置给狗，
+    //                   不停车、不取消任务、不重置基准
+    const double kHardFollowM = 1.5;
+    const double kSoftBase    = 0.15;
+    const double kSoftGain    = 0.45;
+
+    if (err < 0.15)
     {
         _rkFollowValid = true;
         _rkFollowX = ax;
@@ -610,9 +708,39 @@ bool MainController::applyRtkFollowTo(double ax, double ay)
         return false;
     }
 
+    double kFix = 1.0;
+    if (err < kHardFollowM)
+    {
+        kFix = kSoftBase + kSoftGain * (err - 0.15);
+        if (kFix < 0.15) kFix = 0.15;
+        if (kFix > 0.85) kFix = 0.85;
+    }
+
+    // 单次修正量限幅：DrPose 把 odom 跳变帧整帧丢弃（实测 3 分钟丢 5 帧共 3.69m），
+    // 位姿会落后好几米；若一次性拉回，位姿瞬移、导航方向突变，现场表现为轨迹上
+    // 突然一条斜穿直线。这里每次最多补 0.60m，剩余误差下一帧继续，1s 内平滑追平。
+    const double kMaxCorrectionM = 0.60;
+    double corr = err * kFix;
+    if (corr > kMaxCorrectionM)
+        corr = kMaxCorrectionM;
+    const double ux = (err > 1e-9) ? (ex / err) : 0.0;
+    const double uy = (err > 1e-9) ? (ey / err) : 0.0;
+    const double kx = mx + ux * corr;
+    const double ky = my + uy * corr;
+
+    if (err >= kHardFollowM)
+    {
+        qWarning().noquote()
+            << QStringLiteral("[Anchor] 差分偏差 %1m ≥ %2m（里程计已不可信），"
+                              "直接把差分位置给狗：地图(%3, %4) → 差分(%5, %6)")
+                   .arg(err, 0, 'f', 2).arg(kHardFollowM, 0, 'f', 2)
+                   .arg(mx, 0, 'f', 2).arg(my, 0, 'f', 2)
+                   .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2);
+    }
+
     double lx = 0.0;
     double ly = 0.0;
-    _map.toLocal(tx, ty, 0.0, &lx, &ly, nullptr);
+    _map.toLocal(kx, ky, 0.0, &lx, &ly, nullptr);
     _dr.reset(lx, ly);          // 下一个状态包起，_st 就从这里继续积分
     _st.x = lx;                 // 控制节拍读的是 _st，当场同步，不等下一包
     _st.y = ly;
@@ -630,7 +758,7 @@ bool MainController::applyRtkFollowTo(double ax, double ay)
                               "（差分(%6, %7) · 第%8次结算）")
                    .arg(err, 0, 'f', 2)
                    .arg(mx, 0, 'f', 2).arg(my, 0, 'f', 2)
-                   .arg(tx, 0, 'f', 2).arg(ty, 0, 'f', 2)
+                   .arg(kx, 0, 'f', 2).arg(ky, 0, 'f', 2)
                    .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2)
                    .arg(_anchorSeq);
     }
@@ -673,25 +801,13 @@ void MainController::syncRtkFollow()
         && std::fabs(ax - _rkGuardLastX) < 1e-6 && std::fabs(ay - _rkGuardLastY) < 1e-6)
         return;
 
-    const double stepM = _rkGuardSeen
-        ? std::sqrt((ax - _rkGuardLastX) * (ax - _rkGuardLastX)
-                    + (ay - _rkGuardLastY) * (ay - _rkGuardLastY))
-        : 0.0;
-    const double dtChg = (_rkGuardSeen && _rkGuardLastChangeMs > 0 && nowFix > _rkGuardLastChangeMs)
-        ? static_cast<double>(nowFix - _rkGuardLastChangeMs) / 1000.0
-        : 0.26;   // 未记录时刻时按实测差分周期 262ms 估
-    // 物理允许步长：狗最快 2.0m/s，差分周期 262ms → 单帧真实位移 ≤0.53m；
-    // 一格 0.61×0.42m。所以"一步超过 0.8m（或 2m/s 在断流期间该走的距离）"只能是
-    // 跳格/模块重启：此时把位姿钉过去等于把狗瞬移，改为停车等它稳定。
-    const double allowM = qMax(_cfg.rtkGuardJumpM, 2.0 * dtChg);
-
+    // 现场口径：差分不会跳变，只会上报慢。单帧步长再大也只是延迟上报积累的
+    // 真实位移，不是跳格——直接跟随，不停车、不做步长门限。
     _rkGuardSeen = true;
     _rkGuardLastX = ax;
     _rkGuardLastY = ay;
     _rkGuardLastChangeMs = nowFix;
 
-    // 现场口径：差分不会跳变，只会上报慢。单帧步长大于"物理允许"是延迟上报
-    // 积累的真实位移，不是跳格——直接跟随，不停车。只保留断流停车（updateRtkGuard）。
     applyRtkFollowTo(ax, ay);
 }
 
@@ -720,7 +836,14 @@ void MainController::updateRtkGuard()
         return;
 
     // 断流：差分长时间没上报
-    const bool stale = (now - fixMs) > static_cast<qint64>(_cfg.rtkGuardStaleMs);
+    // 对准/原地旋转阶段单独放宽：这时狗几乎不前进，位置误差不累积，
+    // 停车的收益很小、代价却是把一次对准切成几段——现场表现就是
+    // "原地转一下 → 断流 2s 停车 → 恢复后重新对准 → 再断 → 再停"。
+    const bool aligning = (_navigator && _navigator->isAligning());
+    const qint64 staleLimit = aligning
+        ? static_cast<qint64>(_cfg.rtkGuardStaleMs) * 3
+        : static_cast<qint64>(_cfg.rtkGuardStaleMs);
+    const bool stale = (now - fixMs) > staleLimit;
     if (stale)
     {
         _rkGuardGoodN = 0;
@@ -731,7 +854,7 @@ void MainController::updateRtkGuard()
             qWarning().noquote()
                 << QStringLiteral("[Rtk] 差分断流 %1ms（阈值 %2ms）→ 先停车等数据，"
                                   "恢复后自动继续当前任务")
-                       .arg(now - fixMs).arg(_cfg.rtkGuardStaleMs);
+                       .arg(now - fixMs).arg(staleLimit);
             _rkHoldLogMs = now;
         }
         return;
@@ -785,6 +908,7 @@ void MainController::beginLineTrace()
     _tracePkts     = 0;
     _traceStartMs  = nowMs();
     _tracePrintMs  = 0;
+    _traceLastPrintDisp = 0.0;
 
     // 只在这一小段时间用 warn 打，保证 LogConsole=warn 的现场也能直接看见
     qWarning().noquote()
@@ -842,18 +966,26 @@ void MainController::traceTick(const DogOdom &odom)
     _traceLastY = odom.position[1];
     ++_tracePkts;
 
-    const qint64 t = tNow;
-    if (_tracePrintMs != 0 && (t - _tracePrintMs) < 1000)
-        return;
-    _tracePrintMs = t;
-
     const double disp = std::sqrt(_traceAccX * _traceAccX + _traceAccY * _traceAccY);
     const double dx = _traceAccX;
     const double dy = _traceAccY;
 
-    // 方位角按地图约定换算：0=东、顺时针为正
+    // 打印节奏：走动中每秒一条；几乎没动（本秒增量 <0.03m）时每 5s 一条心跳。
+    // 现场原地等了 118s，每秒一条把控制台刷了 100 多条，全是误报。
+    const qint64 t = tNow;
+    const qint64 printGapMs =
+        (_tracePrintMs != 0 && (disp - _traceLastPrintDisp) < 0.03) ? 5000 : 1000;
+    if (_tracePrintMs != 0 && (t - _tracePrintMs) < printGapMs)
+        return;
+    _tracePrintMs = t;
+    _traceLastPrintDisp = disp;
+
+    // 方位角按地图约定换算：0=东、顺时针为正。
+    // 只有在真走出一段后才有意义：6~14cm 的位移全是里程计"成块刷新"的抖动，
+    // 硬算会得出 -17.7° 这种完全错误的方位（现场那条就是这么来的）。
     double headingDeg = 0.0;
-    if (disp > 0.05)
+    const bool headingValid = (disp >= 0.50);
+    if (headingValid)
     {
         const double a = _map.refYaw() - std::atan2(dy, dx);
         headingDeg = std::atan2(std::sin(a), std::cos(a)) * (180.0 / 3.14159265358979323846);
@@ -868,6 +1000,13 @@ void MainController::traceTick(const DogOdom &odom)
         straight = 1.0;
     const double mapDisp  = disp * _map.scale();
 
+    const QString straightText = (disp >= 0.30)
+        ? QString::number(straight * 100.0, 'f', 0)
+        : QStringLiteral("--");
+    const QString headingText  = headingValid
+        ? QString::number(headingDeg, 'f', 1)
+        : QStringLiteral("--");
+
     double mapX = 0.0, mapY = 0.0, mapYaw = 0.0;
     // 与位姿流同源：优先用过滤后的 _st（DrPose 已剔除跳变、与导航/上报一致）。
     // 原来这里拿原始 odom 换地图坐标，k 的逐秒行与"收尾"那行口径不同，
@@ -881,16 +1020,20 @@ void MainController::traceTick(const DogOdom &odom)
                                   "· 地图位移 %5m（k=%6）· 地图(%7, %8) · 用时 %9s")
                        .arg(disp, 0, 'f', 2)
                        .arg(_tracePath, 0, 'f', 2)
-                       .arg(straight * 100.0, 0, 'f', 0)
-                       .arg(headingDeg, 0, 'f', 1)
+                       .arg(straightText)
+                       .arg(headingText)
                        .arg(mapDisp, 0, 'f', 2)
                        .arg(_map.scale(), 0, 'f', 3)
                        .arg(mapX, 0, 'f', 2)
                        .arg(mapY, 0, 'f', 2)
                        .arg((t - _traceStartMs) / 1000.0, 0, 'f', 1);
-    if (straight < 0.90)
+    // 判直线度必须有最小行程门槛：路径是逐帧 |step| 之和，噪声不互相抵消，
+    // 只走 6cm 也能算出 46%。行程不到 0.30m 一律不判，只提示"继续走"。
+    if (disp >= 0.30 && straight < 0.90)
         line += QStringLiteral("  ← 走得不直（位移/路径 %1%），按这个落点标定会把朝向算歪，建议重走")
                     .arg(straight * 100.0, 0, 'f', 0);
+    else if (disp < 0.30)
+        line += QStringLiteral("  · 行程不足 0.30m，暂不判直线度（还没起步或刚起步，继续走）");
     if (_traceJumpN > 0)
         line += QStringLiteral(" · 期间剔除里程计跳变 %1 帧（共 %2m）")
                     .arg(_traceJumpN)
@@ -948,6 +1091,12 @@ void MainController::endLineTrace(double targetMapX, double targetMapY)
                    .arg(k, 0, 'f', 3)
                    .arg(k < 1.0 ? QStringLiteral("偏大") : QStringLiteral("偏小"))
                    .arg(std::fabs(1.0 - k) * 100.0, 0, 'f', 1);
+    }
+    else
+    {
+        // 行程和报数都不到 0.2m：分母太小，算出来的 k 没有意义，直接判"本次不算"，
+        // 避免现场把 0.06m 的抖动当成一次标定。
+        msg += QStringLiteral(" · 行程不足 0.20m，本次不计算 k（请走足 1~2m 再发 mapline）");
     }
     if (_traceJumpN > 0)
         msg += QStringLiteral(" · 已剔除里程计跳变 %1 帧（共 %2m，未计入读数）")
@@ -1027,95 +1176,6 @@ void MainController::compensateOdomJump(const DogOdom &odom)
         << QStringLiteral("[Map] 里程计跳变 %1m (dt=%2ms, vBody=%3m/s)，已平移地图参考保持连续: %4")
                .arg(dist, 0, 'f', 2)
                .arg(static_cast<int>(dt * 1000.0))
-               .arg(vBody, 0, 'f', 2)
-               .arg(_map.describe());
-}
-
-// 狗端局部 yaw 基准的整体跳变补偿。
-//
-// 现场实测（2026-11-14 13:01:47）：状态包中断 3~5s 恢复后，狗自报 raw yaw 从
-// 118° 直接跳到 -174°（60° 台阶），位置却只变了 0.09m。原因不是狗真转了，而是
-// SDK 会话被重置后局部坐标系重新起算（遥控器接管、控制权重新申请都会触发）。
-// 不补偿的后果：地图 yaw 从 11° 跳到 311°，随后的"相对旋转 90°"任务立刻判
-// "到位"（剩余 7.79°），其实是把跳变后的错朝向当成了目标——假到位。
-// 处理办法与位置跳变一致：让参考朝向跟着跳，地图 yaw 保持连续。
-//
-// 2026-11-15 增强：run8 原始模式取证发现 yaw 单帧跳 >30° 共 271 次，而旧判据
-// （必须"断链 >=2s"）只抓到 2 次，其余全部原样进地图——这是"兜圈找不到去向"的
-// 主因之一（目标方位随 yaw 一起乱跳）。新判据改用陀螺做独立证据：
-//   本帧 yaw 变化 与 陀螺 z 轴积分 之差 > 阈值 → 一定是基准跳了，不是真转。
-// 这样 1Hz 帧、不断链的跳变也能被识别；真实转向由陀螺积分保留下来。
-void MainController::compensateYawReset(const DogOdom &odom, const DogImu &imu)
-{
-    const double kRadToDeg = 180.0 / M_PI;
-
-    // 原始模式：yaw 台阶原样进地图
-    if (_cfg.poseRawOdom)
-    {
-        _lastYawValid = false;
-        return;
-    }
-
-    if (!odom.valid || !_yaw)
-        return;
-
-    const double yawNow = _yaw->yaw();
-    const qint64 now = nowMs();
-    if (!_lastYawValid)
-    {
-        _lastYawValid = true;
-        _lastYawRad = yawNow;
-        _lastYawMs = now;
-        return;
-    }
-
-    const double dYawRad = DogProtocol::radStd(yawNow - _lastYawRad);
-    const double gapSec = static_cast<double>(now - _lastYawMs) / 1000.0;
-    const double vBody = std::sqrt(static_cast<double>(odom.vBody[0]) * odom.vBody[0]
-                                   + static_cast<double>(odom.vBody[1]) * odom.vBody[1]);
-
-    _lastYawRad = yawNow;
-    _lastYawMs = now;
-
-    if (!_map.isActive() || !_map.params().yawJumpCompensate)
-        return;
-
-    const double threshDeg = _cfg.yawJumpDeg > 1.0 ? _cfg.yawJumpDeg : 15.0;
-    if (std::fabs(dYawRad) * kRadToDeg < threshDeg)
-        return;                                  // 正常小步，无跳变
-
-    // ---- 判据 A：陀螺独立证据（帧间隔正常、报文带 gyro）----
-    // 真实转 Δyaw ≈ gyro_z*dt；两者悬殊说明是基准跳变而非真转。
-    if (imu.valid && imu.gyroField && gapSec > 0.05 && gapSec < 1.6)
-    {
-        const double expectRad = static_cast<double>(imu.gyro[2]) * gapSec;
-        const double diffRad   = DogProtocol::radStd(dYawRad - expectRad);
-        if (std::fabs(diffRad) * kRadToDeg < threshDeg)
-            return;                              // 与陀螺一致 → 真转，不动参考
-
-        _map.shiftRefYaw(diffRad);               // 只抹掉"基准"部分，保留真实转动
-        qWarning().noquote()
-            << QStringLiteral("[Map] 狗端 yaw 基准跳变 %1°（陀螺证据：本帧实转 %2°，"
-                              "差 %3°；vBody=%4m/s、间隔 %5ms），已同步平移参考朝向保持航向连续: %6")
-                   .arg(dYawRad * kRadToDeg, 0, 'f', 1)
-                   .arg(expectRad * kRadToDeg, 0, 'f', 1)
-                   .arg(diffRad * kRadToDeg, 0, 'f', 1)
-                   .arg(vBody, 0, 'f', 2)
-                   .arg(static_cast<int>(gapSec * 1000.0))
-                   .arg(_map.describe());
-        return;
-    }
-
-    // ---- 判据 B：无陀螺可用时退回旧规则（断链 >=2s 且狗没动）----
-    if (gapSec < 2.0 || vBody > 0.15)
-        return;
-
-    _map.shiftRefYaw(dYawRad);
-    qWarning().noquote()
-        << QStringLiteral("[Map] 狗端 yaw 基准跳变 %1°（断链 %2ms、vBody=%3m/s，狗未移动），"
-                          "已同步平移参考朝向保持航向连续: %4")
-               .arg(dYawRad * kRadToDeg, 0, 'f', 1)
-               .arg(static_cast<int>(gapSec * 1000.0))
                .arg(vBody, 0, 'f', 2)
                .arg(_map.describe());
 }

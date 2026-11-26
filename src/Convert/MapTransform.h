@@ -42,11 +42,18 @@ public:
     struct Params
     {
         bool enabled;             // 是否启用地图坐标
+        // 服务端下发的坐标用哪套系：
+        //   false（默认）服务端发的是"地图坐标"（差分系，= 终端上报给 UIEDC 的那套），
+        //               必须 toLocal 反变换成狗局部坐标再给导航；
+        //   true         服务端发的是"局部坐标"，直接给导航、不做反变换。
+        // 2026-11-23 现场实测：标定原点 (-3.06,-2.44)、狗原始局部 (-18.05,-3.88)、
+        // 狗地图坐标 (-3.06,-2.44)，而 UIEDC 下发的首点正是 (-3.06,-2.44)
+        // —— 服务端就是地图坐标。误设成 true 会让目标偏 15m，剩余距离一直报 19m。
+        bool serverLocalCoord;
         double originX;           // 参考点对应的地图 x m
         double originY;           // 参考点对应的地图 y m
         bool autoReference;       // 终端启动后首个有效位姿是否自动建立参考
         bool jumpCompensate;      // 里程计坐标系跳变时平移参考，保持地图输出连续
-        bool yawJumpCompensate;   // 狗端局部 yaw 基准整体跳变时平移参考朝向（断链/控制权重置）
         double scaleMin;          // 直线标定尺度下限
         double scaleMax;          // 直线标定尺度上限
         double maxHeadingErrRad;  // 直线标定允许的最大残余朝向误差（精确档）
@@ -55,11 +62,11 @@ public:
 
         Params()
             : enabled(false)
+            , serverLocalCoord(false)
             , originX(0.0)
             , originY(0.0)
             , autoReference(true)
             , jumpCompensate(false)
-            , yawJumpCompensate(true)
             , scaleMin(0.7)
             , scaleMax(1.3)
             , maxHeadingErrRad(15.0 * 3.14159265358979323846 / 180.0)
@@ -98,14 +105,6 @@ public:
     {
         _refX += dLocalX;
         _refY += dLocalY;
-    }
-
-    // 参考朝向补偿：狗端局部的 yaw 基准整体跳变（断链重连、SDK 坐标系重置后
-    // 常见 30~70° 的单帧台阶）时调用，refYaw 同步跟着跳，
-    // 地图 yaw 因此保持连续，狗的"相对旋转 90°"不会把台阶算成真实转向。
-    void shiftRefYaw(double dLocalYaw)
-    {
-        _refYaw = std::atan2(std::sin(_refYaw + dLocalYaw), std::cos(_refYaw + dLocalYaw));
     }
 
     // 直线标定：局部位移 vs 目标地图位移，拟合尺度与残余朝向。

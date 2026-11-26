@@ -26,6 +26,10 @@ public:
     // 用于避免周期心跳以 sdk 身份持续抢占控制权。
     virtual void setHeartbeatRole(const QString &role) { Q_UNUSED(role); }
 
+    // 上行降载：控制流在跑时，周期心跳降到"最小间隔 ms"（0=不改，回到旧行为）。
+    // 仅 UDP 实现需要；SDK / Matrix 实现按空实现忽略（各自库内自己维持会话）。
+    virtual void setHeartbeatYieldMs(int ms) { Q_UNUSED(ms); }
+
     virtual void start() = 0;
     virtual void stop() = 0;
 

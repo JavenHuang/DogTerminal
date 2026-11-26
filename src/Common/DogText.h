@@ -13,6 +13,7 @@
 
 #include <QtGlobal>
 #include <QDateTime>
+#include <QDebug>
 #include <QString>
 #include <cmath>
 
@@ -80,6 +81,23 @@ inline QString speedLevelText(int v)
 inline QString routingKeyState(quint32 id)     { return QStringLiteral("state.%1").arg(id); }
 inline QString routingKeyHeartbeat(quint32 id) { return QStringLiteral("heartbeat.%1").arg(id); }
 inline QString routingKeyFeedback(quint32 id)  { return QStringLiteral("feedback.%1").arg(id); }
+
+// ============================================================
+// 只写日志文件、不上控制台的诊断行
+//
+// 现场用 SSH 跑终端时，1Hz 的差分统计/锚点统计会把真正有用的告警刷走。
+// 这类行用 qFileOnlyInfo 打印：main.cpp 的消息处理器识别 0x01 前缀，
+// 落盘时剥掉前缀，控制台直接跳过。
+// ============================================================
+namespace DogLog
+{
+const QChar kFileOnlyMark(0x01);
+
+inline void qFileOnlyInfo(const QString &msg)
+{
+    qInfo().noquote() << QString(kFileOnlyMark) + msg;
+}
+}  // namespace DogLog
 
 // 角度归一化到 [0, 360)（地图角约定：0=正东、顺时针为正）
 inline double degNorm360(double deg)

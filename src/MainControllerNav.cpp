@@ -20,22 +20,33 @@ void MainController::onDogConnectedChanged(bool connected)
 {
     if (connected)
     {
-        qInfo() << "[Main] 机器狗连接状态: 已连接";
-        _controlAcquired = false;
-        if (_cfg.autoAcquireControl)
-            _nav->beginAcquire();
+        const bool wasLost = (_linkLostSinceMs != 0);
+        _linkLostSinceMs = 0;
+        if (wasLost && _navigator->isActive() && _controlAcquired)
+        {
+            // 停推期间任务一直在跑、控制权也没丢：只报一声，别把控制权清零，
+            // 否则下一拍 NavBridge 直接 return，狗就在半路停住了。
+            qInfo() << "[Main] 机器狗连接状态: 已连接（状态包恢复，任务继续执行）";
+        }
+        else
+        {
+            qInfo() << "[Main] 机器狗连接状态: 已连接";
+            _controlAcquired = false;
+            if (_cfg.autoAcquireControl)
+                _nav->beginAcquire();
+        }
     }
     else
     {
+        // 只是"状态包停推"，不等于"狗没了"：差分（MQ）仍在供位姿，
+        // 先保持任务与控制权继续走，硬失联判定放在 20Hz 控制节拍里。
+        if (_linkLostSinceMs == 0)
+            _linkLostSinceMs = nowMs();
         qWarning().noquote()
-            << QStringLiteral("[Main] 机器狗连接状态: 断开（超过 %1ms 未收到狗状态包；"
-                              "常见原因：遥控器接管期间狗停发状态 / 网络中断 / HeartbeatRole 身份冲突）")
-                   .arg(_cfg.dogTimeoutMs);
-        _acquireTimer->stop();
-        _controlAcquired = false;
-        if (_navigator->isActive())
-            cancelActiveTask(DogProtocol::MR_FAILED, QStringLiteral("机器狗断连"));
-        _nav->exitVelocityMode(false);
+            << QStringLiteral("[Main] 机器狗连接状态: 状态包停推（超过 %1ms 未收到狗状态包）"
+                              "· 差分仍在则任务继续，超过 %2ms 或差分也断流才判失联")
+                   .arg(_cfg.dogTimeoutMs)
+                   .arg(_cfg.navDogSilenceLostMs <= 0 ? -1 : _cfg.navDogSilenceLostMs);
     }
     _report->update();
 }
@@ -228,16 +239,20 @@ void MainController::publishHeldArrive()
     _report->publishTaskResult(_avTaskId, _avResult, _avRemain, _avMsg);
 }
 
-// 方向是否已闭环：只在"差分可用 + 位置走死推算"时有意义，
-// 其它组合恒 true（该判据不适用，不能因此拦任务）。
-bool MainController::mapDirectionAligned() const
+// 取消旧任务"待发布的到点复核结果"。
+// 现场口径：新任务必须立刻接管，旧任务直接作废。若不取消，旧任务会在新任务
+// 已经开始跑之后才冒出一条迟到的 ARRIVED，服务端看到的就是"任务乱序完成"。
+bool MainController::cancelPendingArrive(quint32 taskId, const QString &why)
 {
-    // YawFollow=true 时差分航向每帧直接钉入，方向已绝对正确，不再走位移方向闭环
-    if (_cfg.rtkYawFollow)
-        return true;
-    if (!_cfg.rtkEnabled || !_cfg.posePosSourceDr || !_cfg.rtkAnchorRest)
-        return true;
-    return _rkRotApplied > 0;
+    if (!_avHold || _avTaskId != taskId)
+        return false;
+    _avHold = false;
+    _avFixLeft = 0;
+    qWarning().noquote()
+        << QStringLiteral("[Arrive] task%1 的到点复核被取消：%2")
+               .arg(taskId).arg(why);
+    _report->publishTaskResult(taskId, DogProtocol::MR_CANCELLED, _avRemain, why);
+    return true;
 }
 
 void MainController::onVelocityTimeout()
@@ -253,6 +268,30 @@ void MainController::onControlTick()
 {
     // 差分异常守门先跑：断流/坐标跳动时先停车，20Hz 节拍里判，不依赖差分帧到达
     updateRtkGuard();
+
+    // 硬失联判定：只有"狗状态包停推超过 Nav/DogSilenceLostMs"才取消任务。
+    // 差分断流不算失联——那种情况只是暂时没有可信位姿，NavBridge 会停输出，
+    // 等差分回来同一个任务从原地继续（取消任务等于把整条路径报废）。
+    if (_linkLostSinceMs != 0 && !_dog->isConnected())
+    {
+        const qint64 now = nowMs();
+        if (_nav->dogReallyLost(now))
+        {
+            const qint64 silence = (_st.ms > 0) ? (now - _st.ms) : (now - _linkLostSinceMs);
+            _linkLostSinceMs = 0;
+            _acquireTimer->stop();
+            _controlAcquired = false;
+            qWarning().noquote()
+                << QStringLiteral("[Main] 机器狗确认失联：状态包中断 %1ms（超过硬失联容差），"
+                                  "取消在跑任务并零速")
+                       .arg(silence);
+            if (_navigator->isActive())
+                cancelActiveTask(DogProtocol::MR_FAILED, QStringLiteral("机器狗断连"));
+            _nav->exitVelocityMode(false);
+            _report->update();
+        }
+    }
+
     _nav->tick();
 }
 

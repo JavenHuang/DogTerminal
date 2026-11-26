@@ -31,6 +31,7 @@ public:
                    const QString &role, int heartbeatMs, int timeoutMs) override;
 
     void setHeartbeatRole(const QString &role) override { _heartbeatRole = role; }
+    void setHeartbeatYieldMs(int ms) override { _heartbeatYieldMs = ms; }
 
     void start() override;   // 绑定接收端口并启动心跳
     void stop() override;
@@ -80,6 +81,17 @@ private:
     bool _connected;
     bool _everRecv;
     qint64 _lastRecvMs;
+
+    // 上行降载：控制流在跑时把周期心跳压到最小间隔（0=不干预，40pps 旧行为）
+    int _heartbeatYieldMs = 200;
+    qint64 _lastRemoteMs = 0;
+    qint64 _lastHbMs = 0;
+    // 上行速率诊断（1Hz）：静止态看 heartbeat≈20、运动态看 remote≈20
+    quint32 _txHb = 0;
+    quint32 _txRemote = 0;
+    quint32 _txPrevHb = 0;
+    quint32 _txPrevRemote = 0;
+    int _txTick = 0;
 
     DogImu _imu;
     DogOdom _odom;

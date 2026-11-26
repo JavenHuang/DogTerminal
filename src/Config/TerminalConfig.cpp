@@ -6,6 +6,7 @@
 
 TerminalConfig::TerminalConfig()
     : terminalId(0)
+    , dogSpeedLevel(2)
     , logMaxMb(20)
     , logKeep(3)
     , logLevel(QStringLiteral("debug"))
@@ -22,6 +23,7 @@ TerminalConfig::TerminalConfig()
     , acquireRetryMs(500)
     , dogHeartbeatMs(50)
     , dogTimeoutMs(5000)
+    , dogHeartbeatYieldMs(200)
     , autoAcquireControl(true)
     , dogStatePrintHz(1)
     , matrixZenohEndpoint(QStringLiteral("tcp/127.0.0.1:7447"))
@@ -31,6 +33,8 @@ TerminalConfig::TerminalConfig()
     , matrixOdomTopic(QStringLiteral("/odom"))
     , navCtrlTickMs(50)
     , navCtrlStaleStopMs(3000)
+    , navDogSilenceLostMs(8000)
+    , navDegradedSpeedScale(0.4)
     , rtkEnabled(false)
     , rtkRoutingKey(QStringLiteral("la"))
     , rtkDiffId(0)
@@ -88,6 +92,22 @@ bool TerminalConfig::load(const QString &iniPath)
 
     terminalId = static_cast<quint32>(s.value("Terminal/Id", 0).toUInt());
 
+    // 速度档位：取得 SDK 控制权后自动下发。遥控器三档，SDK 默认停在慢速。
+    {
+        const QString lv = s.value("Dog/SpeedLevel", "fast").toString().trimmed().toLower();
+        if (lv == QStringLiteral("slow"))
+            dogSpeedLevel = 0;
+        else if (lv == QStringLiteral("normal") || lv == QStringLiteral("mid"))
+            dogSpeedLevel = 1;
+        else if (lv == QStringLiteral("fast"))
+            dogSpeedLevel = 2;
+        else
+        {
+            const int n = lv.toInt();
+            dogSpeedLevel = (n < 0) ? 0 : (n > 2 ? 2 : n);
+        }
+    }
+
     logFile    = s.value("Terminal/LogFile").toString().trimmed();
     // 多终端共用同一部署目录时，日志必须按终端号分开写：ini 里写 %id% 占位，
     // 这里替换成 Terminal/Id，避免多个进程写同一文件、滚动时互相 rename/remove。
@@ -127,6 +147,7 @@ bool TerminalConfig::load(const QString &iniPath)
     dogHeartbeatRole   = s.value("Dog/HeartbeatRole", "").toString().trimmed();
     dogHeartbeatMs     = s.value("Dog/HeartbeatMs", 50).toInt();
     dogTimeoutMs       = s.value("Dog/TimeoutMs", 5000).toInt();
+    dogHeartbeatYieldMs = qBound(0, s.value("Dog/HeartbeatYieldMs", 200).toInt(), 2000);
     autoAcquireControl = s.value("Dog/AutoAcquireControl", true).toBool();
     // 启动时申请一次控制权；RetryCount=0 表示之后不再重复申请
     acquireRetryCount  = qBound(0, s.value("Dog/AcquireRetryCount", 0).toInt(), 1000);
@@ -149,11 +170,17 @@ bool TerminalConfig::load(const QString &iniPath)
     // ---- 地图坐标：局部坐标 ↔ 本地地图坐标 ----
     // 地图约定：+x 正东 +y 正南，朝向角 0=正东、顺时针为正
     mapParams.enabled       = s.value("Map/Enabled", false).toBool();
+    // 服务端下发坐标口径：map（默认）= 地图坐标（差分系），需要 toLocal 反变换后再给导航；
+    //   local = 与狗 odom 同系，直接给导航、不反变换（仅当 UIEDC 改用局部位姿下发时才设）。
+    mapParams.serverLocalCoord =
+        (s.value("Map/ServerCoord", QStringLiteral("map")).toString()
+             .compare(QStringLiteral("local"), Qt::CaseInsensitive) == 0);
     mapParams.originX       = s.value("Map/OriginX", 0.0).toDouble();
     mapParams.originY       = s.value("Map/OriginY", 0.0).toDouble();
     mapParams.autoReference = s.value("Map/AutoReference", true).toBool();
     mapParams.jumpCompensate = s.value("Map/JumpCompensate", false).toBool();
-    mapParams.yawJumpCompensate = s.value("Map/YawJumpCompensate", true).toBool();
+    // 参考未建立时是否拒绝任务（默认 true）。见 TerminalConfig.h 的说明。
+    mapRequireReference = s.value("Map/RequireReference", true).toBool();
     mapParams.scaleMin      = s.value("Map/ScaleMin", 0.7).toDouble();
     mapParams.scaleMax      = s.value("Map/ScaleMax", 1.3).toDouble();
     mapParams.maxHeadingErrRad = s.value("Map/MaxHeadingErrDeg", 15.0).toDouble()
@@ -231,8 +258,15 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.kpDist               = s.value("Nav/KpDist", 0.6).toDouble();
     navParams.kpVel                = s.value("Nav/KpVel", 0.2).toDouble();
     navParams.maxTurnRate          = s.value("Nav/MaxTurnRate", 1.2).toDouble();
+    // PP 专用转向角速度上限：与 MaxTurnRate 分开。MaxTurnRate 供原地对准/旋转
+    // （需要大转向），PP 直线段只要小修正；用大限速会与腿足惯性形成极限环。
+    navParams.ppTurnRateMax        = qBound(0.05, s.value("Nav/PpTurnRateMax", 0.35).toDouble(), 2.0);
+    // 转向指令每帧最大增量（0=关闭）
+    navParams.joyTurnRateLimit     = qBound(0.0, s.value("Nav/JoyTurnRateLimit", 0.10).toDouble(), 1.0);
     navParams.maxLinearSpeed       = s.value("Nav/MaxLinearSpeed", 0.8).toDouble();
     navParams.joyLinearScale       = s.value("Nav/JoyLinearScale", 1.0).toDouble();
+    // 下发线速度轴的单位语义：true=m/s（狗端 SetRemote 直接吃速度），false=归一化摇杆
+    navParams.joyCmdIsMps          = s.value("Nav/JoyCmdIsMps", true).toBool();
     navParams.joyTurnScale         = s.value("Nav/JoyTurnScale", 1.5).toDouble();
     // 默认禁止倒退：目标在侧后方时先转向再前进（不允许倒车接近）
     navParams.allowBackward        = s.value("Nav/AllowBackward", false).toBool();
@@ -240,12 +274,49 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.alignCreepSpeed      = s.value("Nav/AlignCreepSpeed", 0.25).toDouble();
     // MATRiX/UE 摇杆轴死区补偿：|axis| < 0.2 的输入会被仿真器丢弃
     navParams.minAxisOut           = s.value("Nav/MinAxisOut", 0.22).toDouble();
+    navParams.minAxisOutTurn       = s.value("Nav/MinAxisOutTurn", 0.06).toDouble();
+    if (navParams.minAxisOutTurn > navParams.minAxisOut)
+        navParams.minAxisOutTurn = navParams.minAxisOut;
+    navParams.rotateCreepFwd       = s.value("Nav/RotateCreepFwd", 0.25).toDouble();
+    if (navParams.rotateCreepFwd < 0.0)
+        navParams.rotateCreepFwd = 0.0;
+    navParams.rotateToleranceMaxDeg = s.value("Nav/RotateToleranceMaxDeg", 3.0).toDouble();
+    if (navParams.rotateToleranceMaxDeg <= 0.0)
+        navParams.rotateToleranceMaxDeg = 0.0;
+    // 原地转向"起转舵量下限"：腿足静止摩擦大，0.06 舵量实测原地不动，
+    // 剩余角还大、狗又没转起来时抬到这个量级（0=关闭该补偿）
+    navParams.rotateKickJoy = qBound(0.0,
+        s.value("Nav/RotateKickJoy", 0.55).toDouble(), 1.0);
+    navParams.rotateKickBandDeg = qBound(0.0,
+        s.value("Nav/RotateKickBandDeg", 4.0).toDouble(), 30.0);
+    // 旋转专用换算系数：服务端 RotateCmd 常给 maxTurnRate=0.8，用全局 joyTurnScale
+    // 换算只有 0.727 舵量，比遥控器满舵小一档 → 现场"原地不动只有狗头扭动"
+    navParams.rotateTurnScale = qBound(0.3,
+        s.value("Nav/RotateTurnScale", 0.80).toDouble(), 2.0);
+    // 转起来之后的维持前进量，必须高于 SetRemote 的 0.2 丢弃门限
+    navParams.rotateCreepHoldFwd = qBound(0.0,
+        s.value("Nav/RotateCreepHoldFwd", 0.22).toDouble(), 1.0);
+    // 起步转正：任务开始时朝向偏差超过该角度先原地转正，再交给 Pure Pursuit。
+    // 服务端逐点下发（每段 2 点），不转正就会每段斜着冲出去，整条路线画弓。
+    navParams.alignStartToleranceDeg = s.value("Nav/AlignStartToleranceDeg", 8.0).toDouble();
+    if (navParams.alignStartToleranceDeg < 0.0)
+        navParams.alignStartToleranceDeg = 0.0;
+    navParams.alignStartTimeoutMs = s.value("Nav/AlignStartTimeoutMs", 6000).toLongLong();
+    if (navParams.alignStartTimeoutMs < 0)
+        navParams.alignStartTimeoutMs = 0;
+    navParams.startupIgnoreMs      = s.value("Nav/StartupIgnoreMs", 5000).toLongLong();
+    if (navParams.startupIgnoreMs < 0)
+        navParams.startupIgnoreMs = 0;
     // 收油段 + 抗振荡（两种速度模式都强制启用收油衰减，防快速巡航过冲）
-    navParams.stopArriveRadiusMul  = s.value("Nav/StopArriveRadiusMul", 6.0).toDouble();
+    navParams.stopArriveRadiusMul  = s.value("Nav/StopArriveRadiusMul", 1.5).toDouble();
     navParams.minCreepSpeed        = s.value("Nav/MinCreepSpeed", 0.25).toDouble();
     navParams.stopBodyVxDeadzone   = s.value("Nav/StopBodyVxDeadzone", 0.05).toDouble();
-    navParams.arriveRadiusDefault  = s.value("Nav/ArriveRadiusDefault", 1.5).toDouble();
-    navParams.softArriveRadiusMul  = s.value("Nav/SoftArriveRadiusMul", 2.0).toDouble();
+    navParams.arriveRadiusDefault  = s.value("Nav/ArriveRadiusDefault", 0.40).toDouble();
+    navParams.arriveRadiusMax      = s.value("Nav/ArriveRadiusMax", 0.50).toDouble();
+    if (navParams.arriveRadiusMax > 0.0
+        && navParams.arriveRadiusMax < navParams.arriveRadiusDefault)
+        navParams.arriveRadiusMax = navParams.arriveRadiusDefault;
+    navParams.softArriveRadiusMul  = s.value("Nav/SoftArriveRadiusMul", 0.25).toDouble();
     navParams.holdYawOutDeadzoneRad = s.value("Nav/HoldYawOutDeadzoneDeg", 5.0).toDouble()
                                         * 3.14159265358979323846 / 180.0;
     // Profile 模式专用（Cruise 模式忽略这两个参数）
@@ -256,9 +327,20 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.steeringMode = (s.value("Nav/SteeringMode", 1).toInt() == 1)
                                  ? Navigator::Steering_PurePursuit
                                  : Navigator::Steering_AlignThenGo;
-    navParams.ppLookaheadMin = s.value("Nav/PpLookaheadMin", 0.6).toDouble();
-    navParams.ppLookaheadMax = s.value("Nav/PpLookaheadMax", 1.5).toDouble();
-    navParams.ppLookaheadK   = s.value("Nav/PpLookaheadK", 0.5).toDouble();
+    navParams.ppLookaheadMin = s.value("Nav/PpLookaheadMin", 1.5).toDouble();
+    navParams.ppLookaheadMax = s.value("Nav/PpLookaheadMax", 2.4).toDouble();
+    navParams.ppLookaheadK   = s.value("Nav/PpLookaheadK", 0.70).toDouble();
+    navParams.yawLpfTau      = s.value("Nav/YawLpfTau", 0.20).toDouble();
+    if (navParams.yawLpfTau < 0.0)
+        navParams.yawLpfTau = 0.0;
+    navParams.ppYawDamp      = s.value("Nav/PpYawDamp", 0.0).toDouble();
+    if (navParams.ppYawDamp < 0.0) navParams.ppYawDamp = 0.0;
+    // 换点停车转正阈值：两段路径夹角超过该值（接近掉头）才停一次转正再继续；
+    // 低于该值不停车直接切。默认 120°——矩形直角 90° 不停车。
+    navParams.pathTurnStopRad = s.value("Nav/PathTurnStopDeg", 45.0).toDouble()
+                                  * 3.14159265358979323846 / 180.0;
+    if (navParams.pathTurnStopRad < 0.0)
+        navParams.pathTurnStopRad = 0.0;
     // 原地空转脱困（Pure Pursuit 专用）：检测到"在转但在走"却没有实际位移时，
     // 前进量归零、先原地把朝向拧过来，避免原地画圈
     navParams.ppStuckSec     = s.value("Nav/PpStuckSec", 4.0).toDouble();
@@ -279,14 +361,25 @@ bool TerminalConfig::load(const QString &iniPath)
     if (navParams.joyGainMax < navParams.joyGainMin)
         navParams.joyGainMax = navParams.joyGainMin;
 
+    // 输出限幅 / 单一控制（默认关闭：允许前后与转向同时输出）
+    // JoyMaxOut=0.75 单轴输出上限（默认）；1.00 → 不限幅
+    navParams.joyMaxOut        = s.value("Nav/JoyMaxOut", 0.75).toDouble();
+    navParams.joySingleControl = s.value("Nav/JoySingleControl", false).toBool();
+    if (navParams.joyMaxOut < 0.10) navParams.joyMaxOut = 0.10;
+    if (navParams.joyMaxOut > 1.00) navParams.joyMaxOut = 1.00;
+
     // 诊断日志：5Hz 的 [NvDbg]/[NvRot] 行，默认关闭（排查航向时置 true）
     navParams.debugLog = s.value("Nav/DebugLog", false).toBool();
 
     // ---- 控制节拍：与状态包到达率解耦（默认 20 Hz）----
     // 下限 10ms(100Hz) 防止误配拖垮 UDP 下发；上限 200ms 仍远快于狗端死手
     navCtrlTickMs      = qBound(10, s.value("Nav/CtrlTickMs", 50).toInt(), 200);
-    // 状态包中断超过该值即暂停盲发（0=不限制，始终续发上一拍遥控量）
+    // 状态包中断超过该值即判"降级"：不再采信狗端速度量，但导航本身继续（0=不限制）
     navCtrlStaleStopMs = qBound(0, s.value("Nav/CtrlStaleStopMs", 3000).toInt(), 30000);
+    // 降级后还允许盲走多久才算硬失联（0=只要差分还在就一直走）
+    navDogSilenceLostMs = qBound(0, s.value("Nav/DogSilenceLostMs", 8000).toInt(), 60000);
+    // 降级窗口里的前进量缩放：0.1~1.0，1.0=不降速（差分格点 0.6m 已足够细）
+    navDegradedSpeedScale = qBound(0.1, s.value("Nav/DegradedSpeedScale", 0.4).toDouble(), 1.0);
 
     // ---- 差分(RTK)绝对位姿：第一阶段只观测，不接管控制 ----
     // 服务器约 200ms 下发一帧本地 ENU 位置与真航向，终端只做换算与比对。
@@ -360,13 +453,12 @@ bool TerminalConfig::load(const QString &iniPath)
         rtkAnchorMaxSpreadM  = qBound(0.0, s.value("Rtk/AnchorMaxSpreadM", 0.30).toDouble(), 5.0);
         rtkAnchorMinStillMs  = qBound(200, s.value("Rtk/AnchorMinStillMs", 1200).toInt(), 20000);
         rtkAnchorMinApplyM   = qBound(0.0, s.value("Rtk/AnchorMinApplyM", 0.12).toDouble(), 5.0);
-        rtkAnchorBootMoveM   = qBound(0.3, s.value("Rtk/AnchorBootMoveM", 1.20).toDouble(), 20.0);
         // 位置跟随差分：和锚点一样，要不没有差分、要不位置必须走死推算
         rtkPosFollow = s.value("Rtk/PosFollow", true).toBool();
         rtkYawFollow = s.value("Rtk/YawFollow", true).toBool();
         // 差分异常先停车：断流/坐标跳动时零速等数据，恢复后继续同一个任务
         rtkGuardStop = s.value("Rtk/GuardStop", true).toBool();
-        rtkGuardStaleMs = qBound(300, s.value("Rtk/GuardStaleMs", 2000).toInt(), 20000);
+        rtkGuardStaleMs = qBound(300, s.value("Rtk/GuardStaleMs", 8000).toInt(), 20000);
         rtkGuardJumpM = qBound(0.2, s.value("Rtk/GuardJumpM", 0.80).toDouble(), 10.0);
         rtkGuardRecoverFrames = qBound(1, s.value("Rtk/GuardRecoverFrames", 3).toInt(), 50);
         // 没有收到差分就谈不上锚定
@@ -385,19 +477,15 @@ bool TerminalConfig::load(const QString &iniPath)
             rtkGuardStop = false;
     }
 
-    // ---- 任务前方向门控 + 到点复核修正段 ----
-    // 方向门控：mapreset 把"当时狗体朝向"当 0°(正东)，狗没摆正就是整帧转了；
-    // 方向闭环（两段 ≥1.2m 位移方向比对）完成前，服务器 (Bx,By) 反变换会整体偏角。
-    rtkRequireAlign = s.value("Rtk/RequireAlignBeforeTask", false).toBool();
+    // ---- 到点复核修正段 ----
     navArriveVerify     = s.value("Nav/ArriveVerify", false).toBool();
     navArriveResidualM  = qBound(0.03, s.value("Nav/ArriveResidualM", 0.15).toDouble(), 1.0);
     navArriveMaxFix     = qBound(0, s.value("Nav/ArriveMaxFix", 2).toInt(), 5);
     navArriveWaitMs     = qBound(500, s.value("Nav/ArriveVerifyWaitMs", 4000).toInt(), 20000);
     navArriveFixRadiusM = qBound(0.03, s.value("Nav/ArriveFixRadiusM", 0.10).toDouble(), 2.0);
-    // 这两项都依赖"差分静置锚点"：没有差分或位置不走死推算时直接关掉
+    // 到点复核依赖"差分结算"：没有差分或位置不走死推算时直接关掉
     if (!rtkEnabled || !posePosSourceDr)
     {
-        rtkRequireAlign = false;
         navArriveVerify = false;
     }
 
@@ -488,8 +576,11 @@ bool TerminalConfig::validate(QString *errMsg) const
 QString TerminalConfig::summaryText() const
 {
     const QString mapState = mapParams.enabled
-        ? QStringLiteral("on(%1,%2)").arg(mapParams.originX, 0, 'f', 2)
+        ? QStringLiteral("on(%1,%2,%3)").arg(mapParams.originX, 0, 'f', 2)
                                        .arg(mapParams.originY, 0, 'f', 2)
+                                       .arg(mapParams.serverLocalCoord
+                                                ? QStringLiteral("srv=local")
+                                                : QStringLiteral("srv=map"))
         : QStringLiteral("off");
     const QString rtkState = rtkEnabled
         ? QStringLiteral("on(yaw=%1)").arg(rtkYawFromRtk ? QStringLiteral("rtk")
@@ -532,12 +623,13 @@ QStringList TerminalConfig::dumpParams() const
            .arg(mqHost).arg(mqPort).arg(mqVhost).arg(mqUser).arg(mqExchange).arg(mqRetryMs);
     out << QStringLiteral("[Report] stateratehz=%1 heartbeatsec=%2 serverlinktimeoutsec=%3 velocitytimeoutms=%4")
            .arg(stateRateHz).arg(heartbeatSec).arg(serverLinkTimeoutSec).arg(velocityTimeoutMs);
-    out << QStringLiteral("[Dog] driver=%1 ip=%2 sendport=%3 recvport=%4 role=%5 heartbeatrole=%6 heartbeatms=%7 timeoutms=%8 autoacquirecontrol=%9 acquireretrycount=%10 acquireretryms=%11 printstatehz=%12")
+    out << QStringLiteral("[Dog] driver=%1 ip=%2 sendport=%3 recvport=%4 role=%5 heartbeatrole=%6 heartbeatms=%7 timeoutms=%8 autoacquirecontrol=%9 acquireretrycount=%10 acquireretryms=%11 printstatehz=%12 heartbeatyieldms=%13")
            .arg(dogDriver).arg(dogIp).arg(dogSendPort).arg(dogRecvPort)
            .arg(dogRole).arg(dogHeartbeatRole)
            .arg(dogHeartbeatMs).arg(dogTimeoutMs)
            .arg(autoAcquireControl ? QStringLiteral("true") : QStringLiteral("false"))
-           .arg(acquireRetryCount).arg(acquireRetryMs).arg(dogStatePrintHz);
+           .arg(acquireRetryCount).arg(acquireRetryMs).arg(dogStatePrintHz)
+           .arg(dogHeartbeatYieldMs);
     out << QStringLiteral("[Map] enabled=%1 originx=%2 originy=%3 autoreference=%4 jumpcompensate=%5 scalemin=%6 scalemax=%7 maxheadingerrdeg=%8 coarseheadingerrdeg=%9 minlinedist=%10")
            .arg(mapParams.enabled ? QStringLiteral("true") : QStringLiteral("false"))
            .arg(mapParams.originX, 0, 'f', 3).arg(mapParams.originY, 0, 'f', 3)
@@ -555,7 +647,7 @@ QStringList TerminalConfig::dumpParams() const
            .arg(posePosSourceDr ? QStringLiteral("dr") : QStringLiteral("odom"))
            .arg(poseDrJumpK, 0, 'f', 1)
            .arg(poseDrJumpMinM, 0, 'f', 2);
-    out << QStringLiteral("[Nav] speedmode=%1 steering=%2 maxturnrate=%3 maxlinearspeed=%4 arriveradiusdefault=%5 softarrivemul=%6 maxaccel=%7 maxdecel=%8 postol=%9 debuglog=%10 ctrltickms=%11 staleStopms=%12")
+    out << QStringLiteral("[Nav] speedmode=%1 steering=%2 maxturnrate=%3 maxlinearspeed=%4 arriveradiusdefault=%5 softarrivemul=%6 maxaccel=%7 maxdecel=%8 postol=%9 debuglog=%10 ctrltickms=%11 staleStopms=%12 dogsilencelostms=%13 degradedscale=%14 turnstopdeg=%15 joymax=%16 yawdamp=%17 ldmin=%18 ldmax=%19 ldk=%20")
            .arg(navParams.speedMode == Navigator::SpeedMode_Profile
                     ? QStringLiteral("profile") : QStringLiteral("cruise"))
            .arg(navParams.steeringMode == Navigator::Steering_PurePursuit
@@ -568,8 +660,15 @@ QStringList TerminalConfig::dumpParams() const
            .arg(navParams.maxDecel, 0, 'f', 2)
            .arg(navParams.headingToleranceRad * 57.29577951308232, 0, 'f', 1)
            .arg(navParams.debugLog ? QStringLiteral("true") : QStringLiteral("false"))
-           .arg(navCtrlTickMs).arg(navCtrlStaleStopMs);
-    out << QStringLiteral("[Rtk] enabled=%1 routingkey=%2 diffid=%3 stale=%4 yawfromrtk=%5 useforpose=%6 autocalib=%7 autozero=%8 zerofromline=%9 holdms=%10 yawbiaswarn=%11 anchormode=%12 anchorwin=%13 anchorspread=%14 anchorstillms=%15 anchorapplym=%16 anchorbootm=%17 posfollow=%18 guard=%19/%20ms/%21m/%22f")
+           .arg(navCtrlTickMs).arg(navCtrlStaleStopMs).arg(navDogSilenceLostMs)
+           .arg(navDegradedSpeedScale, 0, 'f', 2)
+           .arg(navParams.pathTurnStopRad * 57.29577951308232, 0, 'f', 1)
+           .arg(navParams.joyMaxOut, 0, 'f', 2)
+           .arg(navParams.ppYawDamp, 0, 'f', 2)
+           .arg(navParams.ppLookaheadMin, 0, 'f', 2)
+           .arg(navParams.ppLookaheadMax, 0, 'f', 2)
+           .arg(navParams.ppLookaheadK, 0, 'f', 2);
+    out << QStringLiteral("[Rtk] enabled=%1 routingkey=%2 diffid=%3 stale=%4 yawfromrtk=%5 useforpose=%6 autocalib=%7 autozero=%8 zerofromline=%9 holdms=%10 yawbiaswarn=%11 anchormode=%12 anchorwin=%13 anchorspread=%14 anchorstillms=%15 anchorapplym=%16 posfollow=%17 guard=%18/%19ms/%20m/%21f")
            .arg(rtkEnabled ? QStringLiteral("true") : QStringLiteral("false"))
            .arg(rtkRoutingKey).arg(rtkDiffId).arg(rtkStaleMs)
            .arg(rtkYawFromRtk ? QStringLiteral("true") : QStringLiteral("false"))
@@ -584,19 +683,17 @@ QStringList TerminalConfig::dumpParams() const
            .arg(rtkAnchorMaxSpreadM, 0, 'f', 2)
            .arg(rtkAnchorMinStillMs)
            .arg(rtkAnchorMinApplyM, 0, 'f', 2)
-           .arg(rtkAnchorBootMoveM, 0, 'f', 2)
            .arg(rtkPosFollow ? QStringLiteral("true") : QStringLiteral("false"))
            .arg(rtkGuardStop ? QStringLiteral("on") : QStringLiteral("off"))
            .arg(rtkGuardStaleMs)
            .arg(rtkGuardJumpM, 0, 'f', 2)
            .arg(rtkGuardRecoverFrames);
-    out << QStringLiteral("[Nav] arriveverify=%1 residual=%2 maxfix=%3 waitms=%4 fixradius=%5 requirealign=%6")
+    out << QStringLiteral("[Nav] arriveverify=%1 residual=%2 maxfix=%3 waitms=%4 fixradius=%5")
            .arg(navArriveVerify ? QStringLiteral("true") : QStringLiteral("false"))
            .arg(navArriveResidualM, 0, 'f', 2)
            .arg(navArriveMaxFix)
            .arg(navArriveWaitMs)
-           .arg(navArriveFixRadiusM, 0, 'f', 2)
-           .arg(rtkRequireAlign ? QStringLiteral("true") : QStringLiteral("false"));
+           .arg(navArriveFixRadiusM, 0, 'f', 2);
     out << QStringLiteral("[Detection] enabled=%1 bind=%2 port=%3 routingkey=%4 maxhz=%5 skipempty=%6 verboselog=%7")
            .arg(detEnabled ? QStringLiteral("true") : QStringLiteral("false"))
            .arg(detBind).arg(detPort)

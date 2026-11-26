@@ -50,6 +50,19 @@ void NavBridge::acquireTick()
         _controlAcquired = true;
         _acquireTimer->stop();
         _dog->sendCmd(Zsibot::CMD_MOVE_MODE);  // 进入移动模式
+        // 切速度档位：遥控器有三档，而 SDK 角色默认停在慢速档，摇杆满量程
+        // 实测只有 ~1.2m/s，服务端下发 2.0 也追不上去。拿到控制权后立刻切一次，
+        // 服务端后续仍可用 ParamCmd(速度档位) 动态改档。
+        {
+            const quint32 lvCode = (_cfg.dogSpeedLevel == 0) ? Zsibot::CMD_SLOW_SPEED
+                                 : (_cfg.dogSpeedLevel == 1) ? Zsibot::CMD_NORMAL_SPEED
+                                                             : Zsibot::CMD_FAST_SPEED;
+            _dog->sendCmd(lvCode);
+            qInfo().noquote() << QStringLiteral("[Main] 已切换速度档位：%1")
+                .arg(_cfg.dogSpeedLevel == 0 ? QStringLiteral("慢速")
+                     : _cfg.dogSpeedLevel == 1 ? QStringLiteral("中速")
+                                               : QStringLiteral("快速"));
+        }
         qInfo() << "[Main] 已取得SDK控制权，进入移动模式";
         _report.update();
         return;
@@ -109,16 +122,27 @@ void NavBridge::remote(double forwardJoy, double turnJoy)
         return;
     }
 
-    // 差分异常（坐标跳动 / 长时间未上报）：先停车，等数据恢复再继续走。
-    // 这里零速而不是"停了但姿势还在走"：现场实测差分会在相邻格点间来回跳
-    // （同一段行走 x 反复落在 0.40/1.02/1.63/2.24/2.85），单帧还出现 2~3.2m 整段跳，
-    // 断流 1.5~3.0s 出现过 8 次。此时导航算出来的转向量是拿错位姿算的，
-    // 继续走等于把位姿误差走成实位移；停下不动最多原地多等 1~2s。
-    if (_rtkHold)
-    {
-        _dog->sendZeroRemote();
-        return;
-    }
+    // ============================================================
+    // 【稳态发包】这里只缓存，不发包
+    //
+    // 旧实现（P0）在本函数里按 Nav/CtrlTickMs 做"最小间隔节流"，但本函数的
+    // 调用节奏由状态包决定（现场实测 110~262Hz，且到达时刻不规律），节流器
+    // 只能在"包到达那一刻"决定发不发，于是实测发包只有 16.2pps（62ms 间隔），
+    // 达不到设计的 20Hz/50ms。狗端遥控看门狗一旦按 50ms 判超时，表现为
+    // "指令断续 → 走走停停"，日志里就是"turnJoy 有输出但位置不动"。
+    //
+    // 现改为：本函数只写最新值，发包交给控制节拍定时器（Nav/CtrlTickMs，
+    // 默认 50ms，MainControllerSetup 里的 _ctrlTimer）在 flushNavRemote() 中
+    // 统一发出。收益：
+    //   ① 发包间隔恒定 20Hz，与状态包到达率无关，不受狗端推流抖动影响；
+    //   ② 永远发最新值——积压的旧指令不会排队发出，天然做到"发最快最新的"；
+    //   ③ Navigator 仍按每一帧位姿计算，闭环精度不变，最大滞后一拍（50ms）。
+    // ============================================================
+    _pendFwd = forwardJoy;
+    _pendTurn = turnJoy;
+    _pendRtkHold = _rtkHold;
+    _pendMs = QDateTime::currentMSecsSinceEpoch();
+    _pendValid = true;
 
     // 1Hz 打印导航闭环输出，便于确认 Navigator 是否真的在算
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
@@ -127,8 +151,69 @@ void NavBridge::remote(double forwardJoy, double turnJoy)
         _lastNavOutMs = nowMs;
         qInfo() << "[Nav] 输出 forwardJoy=" << forwardJoy << "turnJoy=" << turnJoy;
     }
+}
 
-    _dog->sendRemote(static_cast<float>(forwardJoy), static_cast<float>(turnJoy), 0.0f, 0.0f);
+// 控制节拍（Nav/CtrlTickMs，默认 50ms）里的唯一发包出口。
+// 状态包路径也会不断刷新缓存，但只有本函数会真正下发，所以发包节奏由定时器
+// 决定，不被狗端推流节奏带偏。
+void NavBridge::flushNavRemote()
+{
+    if (!_pendValid)
+        return;
+    // 不能在这里判 isConnected()："收不到状态包"和"发不出遥控"是两件独立的事
+    // ——遥控走 8081、状态走 8080，是两条方向的 UDP 流，且
+    // UdpDogClient::sendRemote 是纯盲发（没有任何连接检查）。
+    // isConnected() 按 Dog/TimeoutMs（默认 5s）收不到状态包就变假，若拿它当门控，
+    // 停推的第 5 秒起就会静默掐断遥控，5~60s 这段窗口变成"既不发也不走"，
+    // 现场表现正是"任务在跑但狗不动"。停发条件与 tick 里的导航分支保持同一套：
+    // linkLost（差分也断 或 停推超过 Nav/DogSilenceLostMs）。
+    if (!_controlAcquired)
+        return;
+    if (linkLost(nowMs()))
+        return;
+
+    // 缓存过期保护：超过 3 个控制节拍没有新输出，说明导航这一拍没推进
+    // （位姿未就绪 / 算法被跳过）。此时如果继续发旧值，狗会拿一条陈旧指令
+    // 一直走。明确改发一次零速并作废缓存，等新输出再继续。
+    const qint64 tickMs = (_cfg.navCtrlTickMs > 0) ? _cfg.navCtrlTickMs : 50;
+    const qint64 age = QDateTime::currentMSecsSinceEpoch() - _pendMs;
+    if (_pendMs > 0 && age > static_cast<qint64>(3) * tickMs)
+    {
+        _pendValid = false;
+        _pendFwd = 0.0;
+        _pendTurn = 0.0;
+        qWarning() << "[Nav] 导航输出已停" << age << "ms，改发零速";
+        _dog->sendZeroRemote();
+        return;
+    }
+
+    // 差分异常（坐标跳动 / 长时间未上报）：先停车，等数据恢复再继续走。
+    // 这里零速而不是"停了但姿势还在走"：现场实测差分会在相邻格点间来回跳
+    // （同一段行走 x 反复落在 0.40/1.02/1.63/2.24/2.85），单帧还出现 2~3.2m 整段跳，
+    // 断流 1.5~3.0s 出现过 8 次。此时导航算出来的转向量是拿错位姿算的，
+    // 继续走等于把位姿误差走成实位移；停下不动最多原地多等 1~2s。
+    if (_pendRtkHold)
+    {
+        _dog->sendZeroRemote();
+        return;
+    }
+
+    // 降级窗口（狗不报状态、差分仍在）：位姿只剩"差分跨格"的阶梯——格点
+    // 0.61×0.42m，格内冻结。全速 2.0m/s 时一个格点只对应约 0.3s 位移，闭环
+    // 还没看到动就已经冲过一格，观感就是"冲一下顿一下"。按
+    // Nav/DegradedSpeedScale（默认 0.4）压低前进量，让一个格点约对应 1s 行走，
+    // 阶梯滞后相对位移就小了。转向量不缩放：对准是角度闭环，与格点分辨率无关。
+    const qint64 flushNow = nowMs();
+    const qint64 silence = (_st.ms > 0) ? (flushNow - _st.ms) : 0;
+    const bool degradedNow = (_st.ms > 0)
+        && (_cfg.navCtrlStaleStopMs > 0)
+        && (silence > static_cast<qint64>(_cfg.navCtrlStaleStopMs));
+    double fwd = _pendFwd;
+    if (degradedNow && fwd > 0.0 && _cfg.navDegradedSpeedScale < 1.0)
+        fwd *= _cfg.navDegradedSpeedScale;
+
+    _dog->sendRemote(static_cast<float>(fwd), static_cast<float>(_pendTurn),
+                     0.0f, 0.0f);
 }
 
 void NavBridge::stepFromCache()
@@ -141,14 +226,194 @@ void NavBridge::stepFromCache()
     double ny = _st.y;
     double nyaw = _st.yaw;
     int src = RtkFusion::SrcNone;
-    if (_rtk.fusedLocalPose(&nx, &ny, &nyaw, &src))
+    // 【直通口径·关键】Rtk/PosFollow 或 Rtk/YawFollow 打开时，_st 已经被
+    // MainController::syncRtkFollow 每帧钉到差分真值：
+    //   位置 = 差分锚点经 toLocal（帧间由 DrPose 增量推进），
+    //   航向 = 差分航向 - 零位，经 mapYawToLocalYaw（帧间由陀螺积分桥接）。
+    // 此时绝不能再过一次 RtkFusion：它会把已经是"差分口径"的位姿
+    //   再乘一次 alpha 转角、再加一份冻结的 offset，
+    // 输出就等于"真值 + 常数偏差"。现场 [Rtk] 差=1.34m/92.3° 正是这个偏差。
+    // 后果就是这三条现象同源：航向整体偏约 90° →
+    //   ① 原地转：转到目标时还差 90°，永远到不了位、转不停；
+    //   ② 移动：目标方位算反，判"目标在身后"→ 掉头 → 跑过又回来；
+    //   ③ 直线：P 项长期饱和纠正一个假偏差 → 左右来回拐。
+    // Rtk/UseForPose=false 早就写了"融合不参与位姿"，但这条路径一直没遵守它。
+    const bool directPose = (_cfg.rtkEnabled && (_cfg.rtkPosFollow || _cfg.rtkYawFollow));
+    if (!directPose && _rtk.fusedLocalPose(&nx, &ny, &nyaw, &src))
         _rtk.setPoseSrc(src);
     else
-        _rtk.setPoseSrc(RtkFusion::SrcNone);
-    // 位置/朝向取融合结果；速度量仍取里程计（仅作增益自适应与转向阻尼）
-    _navigator.update(nx, ny, nyaw, _st.vx, _st.yawRate);
+        _rtk.setPoseSrc(directPose ? RtkFusion::SrcRtk : RtkFusion::SrcNone);
+
+    // 速度量：狗状态包新鲜时取里程计；停推期间改用位姿逐帧位移推算。
+    // 位姿仍然来自差分（与停推无关），所以"狗不报速度"不等于"狗没动"。
+    double vx = _st.vx;
+    double yawRate = _st.yawRate;
+    const qint64 now = nowMs();
+    const bool dogStale = (_st.ms > 0)
+        && (_cfg.navCtrlStaleStopMs > 0)
+        && ((now - _st.ms) > static_cast<qint64>(_cfg.navCtrlStaleStopMs));
+    if (dogStale)
+    {
+        fallbackVelocity(nx, ny, nyaw, &vx, &yawRate);
+    }
+    else
+    {
+        // ============================================================
+        // 【yawRate 时效判定】
+        // 状态包 1Hz、控制节拍 20Hz（Nav/CtrlTickMs=50ms），缓存里的同一个
+        // yawRate 会被连续复用 20 拍。现场日志实证：-113.33°/s 连 4 条、
+        // -9.50°/s 连 6 条，值一模一样 —— 那不是狗在匀速转，是一条旧数据被重复读。
+        // 后果：所有拿它做判断的地方都在用过期量——
+        //   · updateRotation 的 creep 分档(|yawRate|>20°/s 收油) 会误判；
+        //   · RotateKick 起转判据(|yawRate|<25°/s) 会误判；
+        //   · PpYawDamp 阻尼项会把一个陈旧角速度乘 0.8 打进 turnRate；
+        //   · 航向跳变抑制拿它做预测会把航向拖走。
+        // 超过 300ms 就当"没有有效角速度"：按 0 处理，比用旧值更安全
+        // （0 的语义是"不确定"，不会主动把舵量往某个方向推）。
+        // ============================================================
+        if (_st.ms > 0 && (now - _st.ms) > 300)
+            yawRate = 0.0;
+        // 状态正常时同步采样基准，保证降级瞬间就有一份 400ms 前的历史
+        _fbPrevMs = now;
+        _fbPrevX = nx;
+        _fbPrevY = ny;
+        _fbPrevYaw = nyaw;
+    }
+
+    // 航向一阶低通。现场稳定航向一秒内还在 -31°→-68° 摆 37°，纯追踪按这个
+    // 朝向算 α，转向量在正负之间翻（157 个样本里 84 次为负），轨迹就是锯齿。
+    // 只用低通后的值喂导航：位置不动，只压朝向毛刺；原地转正阶段(Aligning)
+    // 不滤波，避免转向滞后导致转过头。
+    if (_cfg.navParams.yawLpfTau > 0.0
+        && !(_navigator.isActive() && _navigator.isAligning()))
+    {
+        if (!_yawLpfInit)
+        {
+            _yawLpf = nyaw;
+            _yawLpfMs = now;
+            _yawLpfInit = true;
+        }
+        else
+        {
+            const double dt = static_cast<double>(now - _yawLpfMs) / 1000.0;
+            if (dt > 0.0 && dt < 0.5)
+            {
+                const double a = dt / (_cfg.navParams.yawLpfTau + dt);
+                double d = nyaw - _yawLpf;
+                while (d > 3.14159265358979323846) d -= 6.28318530717958647692;
+                while (d < -3.14159265358979323846) d += 6.28318530717958647692;
+                _yawLpf += d * a;
+                _yawLpf = (_yawLpf > 3.14159265358979323846) ? _yawLpf - 6.28318530717958647692
+                         : (_yawLpf < -3.14159265358979323846) ? _yawLpf + 6.28318530717958647692
+                         : _yawLpf;
+                nyaw = _yawLpf;
+            }
+            else
+            {
+                // 间隔过长（卡顿/断流恢复）：直接对齐到当前值，避免用旧值慢慢爬
+                _yawLpf = nyaw;
+            }
+            _yawLpfMs = now;
+        }
+    }
+    else
+    {
+        // 旁路时同步把滤波器拉到当前值，避免离开对准段时从旧值慢慢爬
+        _yawLpf = nyaw;
+        _yawLpfMs = now;
+        _yawLpfInit = true;
+    }
+
+    _navigator.update(nx, ny, nyaw, vx, yawRate);
     // 任务边界同步：导航开始前/结束后各让差分吸附一次，段内不再跟踪（见 Rtk/SyncOnlyOnTask）
     _rtk.setNavActive(_navigator.isActive());
+}
+
+bool NavBridge::rtkFresh(qint64 now) const
+{
+    if (!_rtk.seen())
+        return false;
+    const qint64 age = now - _rtk.lastRecvMs();
+    const qint64 limit = (_cfg.rtkGuardStaleMs > 0)
+        ? static_cast<qint64>(_cfg.rtkGuardStaleMs) : 3000;
+    return age <= limit;
+}
+
+bool NavBridge::linkLost(qint64 now) const
+{
+    // 狗正常推状态 → 不可能是失联
+    if (_dog->isConnected())
+        return false;
+    // 差分也断流：手里没有任何可信位姿，必须停
+    if (!rtkFresh(now))
+        return true;
+    // 差分还在、只是狗不报状态：压住盲走时间，超了才认失联
+    if (_cfg.navDogSilenceLostMs <= 0)
+        return false;
+    const qint64 silence = (_st.ms > 0) ? (now - _st.ms) : 0;
+    return silence > static_cast<qint64>(_cfg.navDogSilenceLostMs);
+}
+
+bool NavBridge::dogReallyLost(qint64 now) const
+{
+    if (_dog->isConnected())
+        return false;
+    if (_cfg.navDogSilenceLostMs <= 0)
+        return false;
+    const qint64 silence = (_st.ms > 0) ? (now - _st.ms) : 0;
+    return silence > static_cast<qint64>(_cfg.navDogSilenceLostMs);
+}
+
+void NavBridge::fallbackVelocity(double x, double y, double yaw, double *vx, double *yawRate)
+{
+    static const double kPi = 3.14159265358979323846;
+    static const qint64 kMinSpanMs = 400;   // 差分格点周期约 0.6/0.4m，采样太密全是量化锯齿
+    static const qint64 kMaxSpanMs = 3000;  // 间隔过大（断流/停机）不作数，重新建基准
+
+    const qint64 now = nowMs();
+    if (_fbPrevMs <= 0)
+    {
+        _fbPrevMs = now; _fbPrevX = x; _fbPrevY = y; _fbPrevYaw = yaw;
+        *vx = 0.0; *yawRate = 0.0;
+        return;
+    }
+
+    const qint64 span = now - _fbPrevMs;
+    if (span < kMinSpanMs)
+    {
+        // 采样窗口还不够：沿用上一次结果（一阶保持），避免每拍都算出一个锯齿速度
+        *vx = _fbVx; *yawRate = _fbYawRate;
+        return;
+    }
+    if (span > kMaxSpanMs)
+    {
+        _fbPrevMs = now; _fbPrevX = x; _fbPrevY = y; _fbPrevYaw = yaw;
+        _fbVx = 0.0; _fbYawRate = 0.0;
+        *vx = 0.0; *yawRate = 0.0;
+        return;
+    }
+
+    const double dt = static_cast<double>(span) / 1000.0;
+    const double dx = x - _fbPrevX;
+    const double dy = y - _fbPrevY;
+    // 前向速度取"位移在机头方向上的投影"：航向口径与导航完全一致，
+    // 横移/侧滑不会被当成前进量（增益自适应会据此算出离谱的 m/s per joy）
+    const double rawVx = (dx * std::cos(yaw) + dy * std::sin(yaw)) / dt;
+
+    double dyaw = yaw - _fbPrevYaw;
+    while (dyaw > kPi) dyaw -= 2.0 * kPi;
+    while (dyaw < -kPi) dyaw += 2.0 * kPi;
+    const double rawRate = dyaw / dt;
+
+    // 一阶低通：差分是 0.61×0.42m 的格点值，单段位移天然带 ±半格抖动
+    const double kLpf = 0.5;
+    _fbVx += kLpf * (rawVx - _fbVx);
+    _fbYawRate += kLpf * (rawRate - _fbYawRate);
+    _fbPrevMs = now; _fbPrevX = x; _fbPrevY = y; _fbPrevYaw = yaw;
+
+    // 限幅：差分跳格会算出 3~5m/s 的假速度，导航只拿它做前馈/阻尼，不需要极端值
+    *vx = qBound(-0.5, _fbVx, 2.0);
+    *yawRate = qBound(-1.5, _fbYawRate, 1.5);
 }
 
 void NavBridge::tick()
@@ -160,13 +425,40 @@ void NavBridge::tick()
     // 没人会再去握手，只能人工拿遥控器点一下——这正是现场反复"断线"的观感。
     recoverTick();
 
-    if (!_running || !_dog->isConnected() || !_controlAcquired)
+    // 导航结束边沿：任务完成/取消、控制权丢失、运行标志清零都会让
+    // _navigator.isActive() 变假。缓存式发包此时不会再有新值，若不在这里
+    // 明确停一次，狗会保持最后一条非零遥控量自己继续走。边沿精度即一拍（50ms）。
+    const bool navNow = _running && _controlAcquired && _navigator.isActive();
+    if (_navWasActive && !navNow)
+    {
+        // 刹车也必须盲发：停推期间收不到状态，但零速指令仍要送出去
+        if (_controlAcquired)
+            _dog->sendZeroRemote();
+        _pendValid = false;
+        _pendFwd = 0.0;
+        _pendTurn = 0.0;
+    }
+    _navWasActive = navNow;
+
+    if (!_running || !_controlAcquired)
         return;
+
+    const qint64 now = nowMs();
 
     // 速度直控优先（导航执行中不允许直控，二者不会同时激活）：
     // 按节拍续发最近一次直控量，使低频服务器指令也能被狗端持续接收
     if (_velCtrlActive)
     {
+        if (linkLost(now))
+        {
+            if (!_st.staleStopped)
+            {
+                _st.staleStopped = true;
+                qWarning() << "[Main] 状态包与差分同时中断，暂停速度直控输出";
+                _dog->sendZeroRemote();
+            }
+            return;
+        }
         _dog->sendRemote(static_cast<float>(_velFwd), static_cast<float>(_velTurn),
                          static_cast<float>(_velShift), 0.0f);
         return;
@@ -175,28 +467,63 @@ void NavBridge::tick()
     if (!_navigator.isActive())
         return;
 
-    const qint64 now = nowMs();
-    if (_st.valid && _cfg.navCtrlStaleStopMs > 0
-        && (now - _st.ms) > static_cast<qint64>(_cfg.navCtrlStaleStopMs))
+    // 只有"硬失联"才停输出：狗状态包停推 3~7s 时差分仍是好的，
+    // 位姿可信就继续走——否则一次挤占就报废整条路径（现场症状就是走走停停）。
+    if (linkLost(now))
     {
         if (!_st.staleStopped)
         {
             _st.staleStopped = true;
-            qWarning() << "[Main] 状态包中断" << (now - _st.ms)
-                       << "ms，暂停导航输出（等待新状态恢复）";
+            const qint64 silence = (_st.ms > 0) ? (now - _st.ms) : 0;
+            qWarning() << "[Main] 状态包中断" << silence
+                       << "ms 且差分不可用（或超过硬失联容差"
+                       << _cfg.navDogSilenceLostMs << "ms），暂停导航输出";
             _dog->sendZeroRemote();
         }
         return;
     }
 
+    // 降级运行：狗不报状态，但差分仍在。日志一进一出各一条，不刷屏。
+    // 判据与 stepFromCache 里的 dogStale 一致（都用 CtrlStaleStopMs），
+    // 不能只看 isConnected()：断连判定是 5s，比降级阈值晚 2s。
+    const qint64 silence = (_st.ms > 0) ? (now - _st.ms) : 0;
+    const bool degradedNow = (_st.ms > 0)
+        && (_cfg.navCtrlStaleStopMs > 0)
+        && (silence > static_cast<qint64>(_cfg.navCtrlStaleStopMs));
+    if (degradedNow && !_degraded)
+    {
+        _degraded = true;
+        _st.staleStopped = false;
+        qWarning().noquote()
+            << QStringLiteral("[Main] 状态包停推 %1ms，差分仍在：任务继续执行"
+                              "（速度量改用差分位移推算，前进量×%2，硬失联容差 %3ms）")
+                   .arg(silence)
+                   .arg(_cfg.navDegradedSpeedScale, 0, 'f', 2)
+                   .arg(_cfg.navDogSilenceLostMs);
+    }
+    else if (!degradedNow && _degraded)
+    {
+        _degraded = false;
+        _st.staleStopped = false;
+        qInfo() << "[Main] 状态包恢复，速度量回到狗端 odom";
+    }
+
     // 用最近一次状态推进一拍：Navigator 内部按本拍时间做速度平滑与超时判定
     stepFromCache();
+    // 本拍唯一发包出口：stepFromCache 触发的 remote() 只更新缓存，这里发出去
+    flushNavRemote();
 }
 
 void NavBridge::recoverTick()
 {
     // 关闭态直接返回：0 表示沿用"人工处理"的老行为（与遥控器共存时更安全）
     if (_cfg.dogAutoRecoverMs <= 0 || !_dog->isRunning())
+        return;
+
+    // 任务执行中、且没到硬失联：控制权还在、差分还在供位姿，重新握手是多余的。
+    // 这时每 3s 发一次"申请SDK控制权"只会把现场刷满，还可能打断狗端当前模式；
+    // 真正的重新握手留给"任务已被取消 / 狗真的没了"之后的恢复阶段。
+    if (_navigator.isActive() && !dogReallyLost(nowMs()))
         return;
 
     if (_dog->isConnected())
@@ -255,6 +582,11 @@ void NavBridge::exitVelocityMode(bool sendZero)
         _velFwd = 0.0;
         _velTurn = 0.0;
         _velShift = 0.0;
+        // 同时作废导航发包缓存：直控期间 remote() 被忽略、缓存不会刷新，
+        // 若不清掉，退出直控后的第一拍会把一条很旧的导航量发出去
+        _pendValid = false;
+        _pendFwd = 0.0;
+        _pendTurn = 0.0;
     }
     if (sendZero && _dog->isConnected() && _controlAcquired)
         _dog->sendZeroRemote();

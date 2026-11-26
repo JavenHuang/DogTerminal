@@ -13,6 +13,7 @@
 #include <csignal>
 #include <cstdio>
 
+#include "Common/DogText.h"
 #include "Config/TerminalConfig.h"
 #include "MainController.h"
 
@@ -92,9 +93,19 @@ void consoleMessageHandler(QtMsgType type, const QMessageLogContext &, const QSt
     if (levelRank(type) < gMinRank)
         return;
 
-    if (levelRank(type) >= gConsoleRank)
+    // 以 0x01 开头的消息 = "只写文件、不上控制台"（见 DogText.h 的 qFileOnlyInfo）。
+    // 1Hz 差分/锚点状态行属于排查证据，落在 .log 里就够，不该把 SSH 控制台刷满。
+    QString text = msg;
+    bool fileOnly = false;
+    if (text.startsWith(DogLog::kFileOnlyMark))
     {
-        const QByteArray line = msg.toLocal8Bit() + '\n';
+        fileOnly = true;
+        text.remove(0, 1);
+    }
+
+    if (!fileOnly && levelRank(type) >= gConsoleRank)
+    {
+        const QByteArray line = text.toLocal8Bit() + '\n';
         std::fwrite(line.constData(), 1, size_t(line.size()), stderr);
         std::fflush(stderr);
     }
@@ -109,7 +120,7 @@ void consoleMessageHandler(QtMsgType type, const QMessageLogContext &, const QSt
     const QString entry =
         QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"))
         + QLatin1String(" [") + QLatin1String(levelTag(type)) + QLatin1String("] ")
-        + msg + QLatin1Char('\n');
+        + text + QLatin1Char('\n');
     gLogFile.write(entry.toUtf8());
     gLogFile.flush();
 
@@ -275,6 +286,59 @@ int main(int argc, char *argv[])
                       .arg(cfg.logFile.isEmpty() ? QStringLiteral("(仅控制台)")
                                                  : cfg.logFile));
     alwaysMessage(QStringLiteral("[Cfg] 生效参数 %1").arg(cfg.summaryText()));
+
+    // 关键导航参数无条件回显：现场反复出现"改了 ini 却没生效"，一条日志即可定位
+    alwaysMessage(QStringLiteral(
+        "[Nav] 前视 K=%1 min=%2 max=%3 | 收油×%4 到达=%5m | 准直容差=%6° 超时=%7ms"
+        " | 摇杆上限=%8 速度单位=%9 最大转向=%10rad/s")
+        .arg(cfg.navParams.ppLookaheadK, 0, 'f', 2)
+        .arg(cfg.navParams.ppLookaheadMin, 0, 'f', 2)
+        .arg(cfg.navParams.ppLookaheadMax, 0, 'f', 2)
+        .arg(cfg.navParams.stopArriveRadiusMul, 0, 'f', 2)
+        .arg(cfg.navParams.arriveRadiusDefault, 0, 'f', 2)
+        .arg(cfg.navParams.alignStartToleranceDeg, 0, 'f', 1)
+        .arg(cfg.navParams.alignStartTimeoutMs)
+        .arg(cfg.navParams.joyMaxOut, 0, 'f', 2)
+        .arg(cfg.navParams.joyCmdIsMps ? QStringLiteral("m/s")
+                                       : QStringLiteral("归一化摇杆"))
+        .arg(cfg.navParams.maxTurnRate, 0, 'f', 2));
+    // 抗摆三件套：PP 限速 / 阻尼 / 指令斜率 + 航向低通。现场"直线走成蛇形"就看这行
+    alwaysMessage(QStringLiteral(
+        "[Nav] PP限速=%1rad/s 阻尼=%2 指令斜率=%3/帧 航向低通=%4s 单控=%5")
+        .arg(cfg.navParams.ppTurnRateMax, 0, 'f', 2)
+        .arg(cfg.navParams.ppYawDamp, 0, 'f', 2)
+        .arg(cfg.navParams.joyTurnRateLimit, 0, 'f', 2)
+        .arg(cfg.navParams.yawLpfTau, 0, 'f', 2)
+        .arg(cfg.navParams.joySingleControl ? QStringLiteral("开(转向压前进)")
+                                            : QStringLiteral("关")));
+    // 原地转向三件套：前进量够才进 walk 步态；舵量太低腿足推不动
+    alwaysMessage(QStringLiteral(
+        "[Nav] 原地转向 前进量=%1m/s 维持=%2m/s 起转舵量=%3 作用带=%4° 对准超时=%5ms 旋转换算=%6 容差上限=%7°")
+        .arg(cfg.navParams.rotateCreepFwd, 0, 'f', 2)
+        .arg(cfg.navParams.rotateCreepHoldFwd, 0, 'f', 2)
+        .arg(cfg.navParams.rotateKickJoy, 0, 'f', 2)
+        .arg(cfg.navParams.rotateKickBandDeg, 0, 'f', 1)
+        .arg(cfg.navParams.alignStartTimeoutMs)
+        .arg(cfg.navParams.rotateTurnScale, 0, 'f', 2)
+        .arg(cfg.navParams.rotateToleranceMaxDeg, 0, 'f', 1));
+    alwaysMessage(QStringLiteral("[Nav] 换点转角阈值=%1°（超过就先原地转正，再走下一段）")
+        .arg(cfg.navParams.pathTurnStopRad * 57.29577951308232, 0, 'f', 1));
+    // 启动自动标定：告诉现场"不用再发 mapreset 了"，以及它的判据
+    alwaysMessage(QStringLiteral(
+        "[Map] 启动自动标定=%1（差分稳定判据：%2帧 / 航向±%3° / 位置±%4m）")
+        .arg(cfg.mapParams.autoReference ? QStringLiteral("开") : QStringLiteral("关"))
+        .arg(18).arg(2.0, 0, 'f', 1).arg(0.15, 0, 'f', 2));
+    // 参考闸门：参考没建立时任务会被拒，现场必须能看到这个开关状态
+    alwaysMessage(QStringLiteral(
+        "[Map] 参考未建立时=%1（%2）")
+        .arg(cfg.mapRequireReference ? QStringLiteral("拒绝任务") : QStringLiteral("照常执行(坐标可能错位)"))
+        .arg(cfg.mapParams.enabled && !cfg.mapParams.serverLocalCoord
+                 ? QStringLiteral("本机下发地图坐标，需要参考")
+                 : QStringLiteral("本机不下发地图坐标，不检查")));
+    alwaysMessage(QStringLiteral("[Dog] 速度档位=%1（取得控制权后自动下发）")
+        .arg(cfg.dogSpeedLevel == 0 ? QStringLiteral("慢速")
+             : cfg.dogSpeedLevel == 1 ? QStringLiteral("中速")
+                                      : QStringLiteral("快速")));
 
     // 逐项核对 ini 是否被真正读到：把默认值与生效值一起打出来
     if (dumpOnly)

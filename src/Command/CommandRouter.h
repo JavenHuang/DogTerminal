@@ -33,6 +33,8 @@ public:
 
     void handleAttitudeCmd(const QByteArray &body);
     void handleMoveCmd(const QByteArray &body);
+    // 整段路径指令：一次给一条完整航迹，终端自己逐点推进
+    void handleMovePathCmd(const QByteArray &body);
     void handleRotateCmd(const QByteArray &body, bool absolute);
     void handleMapCalibCmd(const QByteArray &body);
     void handleVelocityCmd(const QByteArray &body);
@@ -41,6 +43,10 @@ public:
 
     // 速度直控被拒的统一出口：2s 节流，避免服务器高频连发把终端刷满
     void rejectVelocityCmd(const QString &reason);
+
+    // 任务准入：状态包停推 ≠ 失联。差分仍在、控制权还在、且没到硬失联容差时，
+    // 控制道照样能下发，任务就不该被挡回去（挡回去服务端会判"任务被拒"再重发）。
+    bool dogReadyForTask() const;
 
 private:
     const TerminalConfig &_cfg;
@@ -65,6 +71,13 @@ private:
     // 链路掉线时每帧都会打一行"狗未就绪"，把现场终端刷满屏。
     qint64 _lastVelRejectMs = 0;
     int _velRejectCount = 0;
+
+    // 启动静默期：UIEDC 把任务以 MQTT retained 消息发到 cmd 主题，终端一订阅
+    // 就会立刻收到"上一次会话留下的最后一个任务"，直接开跑（现场表现为
+    // "终端程序一启动狗自己就走了"）。启动后 StartupIgnoreMs 内收到的路径/单点
+    // 任务一律丢弃，只打日志，不启动导航。
+    qint64 _bootMs = 0;
+    bool _startupIgnoreLogged = false;
 };
 
 #endif  // COMMAND_ROUTER_H

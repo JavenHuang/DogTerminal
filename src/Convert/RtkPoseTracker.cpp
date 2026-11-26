@@ -173,10 +173,14 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
                        << "°，请核对航向口径与天线安装角";
     }
 
-    const QString calibText = _fusion.calib().valid
-        ? QStringLiteral("k=%1 α=%2°").arg(_fusion.calib().k, 0, 'f', 3)
-              .arg(_fusion.calib().alphaRad * kRadToDeg, 0, 'f', 2)
-        : QStringLiteral("未解");
+    // k/α 是融合模块的内部量：UseForPose=false 时它不参与位姿，日志里不再打
+    // "定标=k=… α=…"，只说明当前是谁在钉位姿，免得现场误以为 α 还在生效
+    const QString calibText = _cfg.rtkUseForPose
+        ? (_fusion.calib().valid
+               ? QStringLiteral("k=%1 α=%2°").arg(_fusion.calib().k, 0, 'f', 3)
+                     .arg(_fusion.calib().alphaRad * kRadToDeg, 0, 'f', 2)
+               : QStringLiteral("未解"))
+        : QStringLiteral("差分直钉(不参与k/α)");
     const QString srcText = (_navPoseSrc == RtkFusion::SrcRtk)
                                 ? QStringLiteral("差分")
                                 : ((_navPoseSrc == RtkFusion::SrcHold)
@@ -200,17 +204,21 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     if (hasMap)
         _map.toMap(_st.x, _st.y, _st.yaw, &mapX, &mapY, &mapYaw);
 
-    // 航向零位 b 的状态（会话量：建参考时取，重启终端/模块重启时重取）
-    const double bDeg = degNorm360(_fusion.yawZeroRad() * kRadToDeg);
-    const QString zeroText = _fusion.hasYawZero()
-                                 ? QStringLiteral("b=%1°·%2").arg(bDeg, 0, 'f', 1)
-                                       .arg(_fusion.yawZeroFromLine() ? QStringLiteral("线")
-                                                                      : QStringLiteral("参考"))
-                                 : (_fusion.yawZeroPending() ? QStringLiteral("b=待取")
-                                                             : QStringLiteral("b=未取"));
+    // 真正生效的航向零位 = mapreset 时记下的差分 yaw（MainController 写入）。
+    // 融合那套 b/α 在 UseForPose=false 时不参与位姿，只在没标定过时兜底显示。
+    const double zeroEffRad = _mapYawZeroValid ? _mapYawZeroRad : _fusion.yawZeroRad();
+    const double bDeg = degNorm360(zeroEffRad * kRadToDeg);
+    const QString zeroText = _mapYawZeroValid
+                                 ? QStringLiteral("航向零位=%1°·mapreset").arg(bDeg, 0, 'f', 1)
+                                 : (_fusion.hasYawZero()
+                                        ? QStringLiteral("航向零位=%1°·%2（未做 mapreset）")
+                                              .arg(bDeg, 0, 'f', 1)
+                                              .arg(_fusion.yawZeroFromLine() ? QStringLiteral("线")
+                                                                             : QStringLiteral("参考"))
+                                        : QStringLiteral("航向零位=未标定（等 mapreset）"));
 
-    // 归一化后的差分航向（扣掉零位 b）：参考姿态处应≈0；与融合 yaw 比对才有意义
-    const double yawZeroed = DogProtocol::radStd(yawMap - _fusion.yawZeroRad());
+    // 归一化后的差分航向（扣掉零位）：参考姿态处应≈0
+    const double yawZeroed = DogProtocol::radStd(yawMap - zeroEffRad);
     const double yawZeroNormDeg = degNorm360(yawZeroed * kRadToDeg);
 
     // Δψ 增量校核：差分航向增量 vs 里程计航向增量（只诊断，不干预控制）。
@@ -307,7 +315,7 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
                                      .arg(_rtkBiasLpfDeg, 0, 'f', 1);
         }
 
-        qInfo().noquote() << QStringLiteral(
+        DogLog::qFileOnlyInfo(QStringLiteral(
             "[Rtk] 帧=%1 周期=%2ms 最大间隔=%3ms 航向范围=%4° 均值=%5° | %6 | "
             "补偿后(%7, %8) yaw=%9° | 里程计地图(%10, %11) yaw=%12° 差=%13m/%14° | "
             "上报(差分锚定)(%15, %16) yaw=%17° 对差=%18m/%19° | 跳变=%20 | 速度=%21m/s 偏移=%22 | "
@@ -330,11 +338,11 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
             .arg(gateText)
             .arg(_fusion.staticPoints())
             .arg(calibText).arg(srcText)
-            .arg(zeroText).arg(dpsiText);
+            .arg(zeroText).arg(dpsiText));
     }
     else
     {
-        qInfo().noquote() << QStringLiteral(
+        DogLog::qFileOnlyInfo(QStringLiteral(
             "[Rtk] 帧=%1 周期=%2ms 最大间隔=%3ms 航向范围=%4° | %5 | "
             "补偿后(%6, %7) yaw=%8° | 地图参考未建立，暂不比对 | 定标=%9 源=%10 零位=%11")
             .arg(_rtkFrames)
@@ -342,12 +350,12 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
             .arg(_rtkYawMaxDeg - _rtkYawMinDeg, 0, 'f', 1)
             .arg(srvText)
             .arg(cx, 0, 'f', 2).arg(cy, 0, 'f', 2).arg(yawNormDeg, 0, 'f', 1)
-            .arg(calibText).arg(srcText).arg(zeroText);
+            .arg(calibText).arg(srcText).arg(zeroText));
     }
 
     // 静置锚点状态（1Hz，仅 AnchorMode=rest 时）：窗口帧数 / 停稳时长 / 弃窗次数
     if (_cfg.rtkEnabled && _cfg.rtkAnchorRest)
-        qInfo().noquote() << QStringLiteral("[Anchor] %1").arg(_anchor.describe());
+        DogLog::qFileOnlyInfo(QStringLiteral("[Anchor] %1").arg(_anchor.describe()));
 
     // ---- 标定面板：把上面这些量压成固定 8 行，1Hz 发到 MQ 供服务端常驻显示 ----
     // 判定（下一步该做什么）在这里当场算，服务端不需要懂标定逻辑，只显示。
@@ -376,6 +384,10 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
         ps.bDeg         = bDeg;
         ps.bSpreadDeg   = _fusion.yawZeroSpreadDeg();
 
+        // 真正生效的零位 = mapreset 时记下的差分 yaw（MainController 写入）
+        ps.yawZeroValid = _mapYawZeroValid;
+        ps.yawZeroDeg   = degNorm360(_mapYawZeroRad * kRadToDeg);
+
         const RtkFusion::Calib rc = _fusion.calib();
         ps.calibValid   = rc.valid;
         ps.k            = rc.k;
@@ -392,6 +404,10 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
         ps.mapX         = mapX;
         ps.mapY         = mapY;
         ps.mapYawDeg    = degNorm360(mapYaw * kRadToDeg);
+        // 狗上报的原始局部坐标/角度（未经 map 变换），与服务端"局部"叠加是同口径
+        ps.odomX        = _st.x;
+        ps.odomY        = _st.y;
+        ps.odomYawDeg   = degNorm360(_st.yaw * kRadToDeg);
         ps.hasFused     = hasFused;
         ps.fusedX       = fmx;
         ps.fusedY       = fmy;

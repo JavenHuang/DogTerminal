@@ -45,6 +45,14 @@ public:
     // 链路自愈：状态包停推（狗端会话失效）时自动重新握手，替代"人工拿遥控器点一下"
     void recoverTick();
 
+    // 是否已"硬失联"：狗状态包停推且（差分也断流 或 超过 Nav/DogSilenceLostMs）。
+    // 本类按它决定"什么时候停输出"。
+    bool linkLost(qint64 now) const;
+    // 是否"狗真的没了"：只有状态包停推超过 Nav/DogSilenceLostMs 才算，
+    // 差分断流不算（那种情况只是暂时没有可信位姿，停输出等恢复即可，
+    // 取消任务反而会把整条路径报废）。主控制器按它决定要不要取消任务。
+    bool dogReallyLost(qint64 now) const;
+
     void enterVelocityMode();
     void exitVelocityMode(bool sendZero);
 
@@ -73,6 +81,23 @@ private:
     bool _acquireRetryDone = false;
     qint64 _lastNavOutMs = 0;
 
+    // ---- 稳态发包：缓存 + 控制节拍统一发出 ----
+    // 状态包到达率 110~260Hz 且时刻不规律，直接在 remote() 里发包会被包节奏
+    // 带乱（现场实测只有 16.2pps / 62ms 间隔，狗端遥控看门狗一旦按 50ms 判
+    // 超时就表现为"指令断续 → 走走停停"）。所以 remote() 只缓存最新一拍的
+    // 导航输出，真正的 sendRemote 只在 flushNavRemote() 里按控制节拍发出。
+    double _pendFwd = 0.0;       // 最新一拍的前进量
+    double _pendTurn = 0.0;      // 最新一拍的转向量
+    bool _pendValid = false;     // 自上一拍以来是否收到过新的导航输出
+    bool _pendRtkHold = false;   // 待发这一拍是否应改发零速（差分异常）
+    qint64 _pendMs = 0;          // 最新一次导航输出的时刻（用于判"缓存过期"）
+    // 上一拍导航是否在跑：用于识别"导航结束边沿"，在边沿上明确停一次，
+    // 否则只靠缓存发送时，任务结束/取消后狗会保持最后一条非零遥控量。
+    bool _navWasActive = false;
+
+    // 把缓存里的导航输出发出去；唯一的高频发包出口，按控制节拍调用
+    void flushNavRemote();
+
     // 链路自愈状态
     int _recoverTries = 0;
     qint64 _lastRecoverMs = 0;
@@ -82,6 +107,30 @@ private:
     double _velFwd = 0.0;
     double _velTurn = 0.0;
     double _velShift = 0.0;
+
+    // ---- 状态包降级运行（差分仍在就继续走）----
+    // 狗端 SDK 状态推流被遥控流挤掉时，vx / yawRate 没有新值可用。
+    // 但差分（MQ 通道）是独立的绝对真值，位姿逐帧位移就是真实速度：
+    // 采样间隔 ≥400ms（差分格点 0.61×0.42m，逐拍差一定有量化锯齿），
+    // 再做一阶低通，得到只用于"增益自适应/阻尼/空转判定"的近似量。
+    bool _degraded = false;      // 已进入"无狗状态但差分可用"的降级运行
+    qint64 _fbPrevMs = 0;        // 上一次速度采样时刻
+    double _fbPrevX = 0.0;
+    double _fbPrevY = 0.0;
+    double _fbPrevYaw = 0.0;
+    double _fbVx = 0.0;
+    double _fbYawRate = 0.0;
+
+    // 航向一阶低通（Nav/YawLpfTau）：抑制 IMU/稳定器逐秒 20~37° 的抖动，
+    // 否则纯追踪每拍按错的朝向算 α，转向量左右翻 → 直线走成锯齿。
+    double _yawLpf = 0.0;
+    qint64 _yawLpfMs = 0;
+    bool   _yawLpfInit = false;
+
+    // 差分帧是否还算新鲜（判据与 [Rtk] GuardStop 的断流阈值一致）
+    bool rtkFresh(qint64 now) const;
+    // 用位姿逐帧位移推算 (前向速度, 角速度)；无足够历史时输出 0
+    void fallbackVelocity(double x, double y, double yaw, double *vx, double *yawRate);
 };
 
 #endif  // NAV_BRIDGE_H

@@ -125,32 +125,26 @@ private:
     // 原始位置直接进导航会让 Pure Pursuit 的方位角瞬变几十度 → 原地画圈。
     DrPose _dr;
 
-    // ---- 差分静置锚定的相对基准 ----
-    // 差分位置已经是地图坐标（正东 0°、顺时针、x 东正、y 南正），与本地图同向同号，
-    // 唯一未知量是"差分原点 vs mapreset 原点"的平移，以及 mapreset 时狗朝向
-    // 不是正东造成的整帧旋转。于是：
+    // ---- 差分基准 ----
+    // 差分位置已经是地图坐标（正东 0°、顺时针、x 东正、y 南正），与本地图同向同号。
+    // 唯一未知量是"差分原点 vs 地图原点"的平移，记一次基准后只做位移差：
     //   平移 → 记一次基准（差分位置 + 当时地图位姿），之后用它做位移差，
-    //          基准不再逐站前移（前移会把每站的量化误差累积成随机游走）；
-    //   旋转 → 用两段 ≥1.2m 的"差分位移方向 vs 地图位移方向"之差估计，
-    //          估计成立时直接 shiftRefYaw 把整个地图系转正，一次性闭环。
+    //          基准不逐站前移（前移会把每站的量化误差累积成随机游走）。
+    // 旋转不需要运行期估计：航向由 mapreset 零位 + 每帧钉入决定，运行期不重标定。
     bool   _rkBaseValid = false;
     double _rkBaseRtkX = 0.0;
     double _rkBaseRtkY = 0.0;
     double _rkBaseMapX = 0.0;
     double _rkBaseMapY = 0.0;
-    double _rkRotRad = 0.0;     // 差分系 → 地图系 的转角估计（尚未闭环时用于换算）
-    int    _rkRotSamples = 0;   // 已用于估计转角的段数
-    int    _rkRotApplied = 0;   // 已把转角闭环进 refYaw 的次数（每次参考最多 2 次）
     int    _rkAnchorN = 0;      // 本参考下已消费的锚点次数（日志用）
-    int    _anchorSeq = 0;      // 每消费一个静置锚点 +1（到点复核用它判"新锚点到了"）
+    int    _anchorSeq = 0;      // 每消费一次差分结算 +1（到点复核用它判"结算到了"）
     // 消费一个静置锚点：更新基准、按需修正 _dr 位姿
     void applyRtkAnchor(double ax, double ay, double mapX, double mapY, int frames, double spread);
 
     // ---- 差分位置跟随（[Rtk] PosFollow=true）----
-    // 现场决定：位置以差分为准。差分的精度只有 0.61×0.42m 格点，但它是真值、
-    // 不漂；里程计只有"格点内推进"的价值。所以差分数值每变一次就把位姿钉回
-    // 差分推算位置（与静置锚点同一套 _rkBase*/_rkRotRad 换算），数值没变时
-    // （同格冻结，实测最长 17.6s）不跟随，让 DrPose 正常在格点内积分。
+    // 现场口径：位置以差分为准。差分坐标是绝对真值、不漂，只是上报间隔不确定；
+    // 里程计只有"差分没更新时在格点内推进"的价值。所以差分每来一个新值，位姿
+    // 就钉到"基准 + 差分位移"，数值没变时让 DrPose 正常在格点内积分。
     bool   _rkFollowValid = false;   // 已记录过一帧差分（用于判"值变没变"）
     double _rkFollowX = 0.0;
     double _rkFollowY = 0.0;
@@ -179,8 +173,9 @@ private:
     bool applyRtkFollowTo(double ax, double ay);
     // 每收到一帧差分（已被跳变门控接受）调用一次
     void syncRtkFollow();
-    // 方向是否已闭环（差分方向校准未完成时 false，供 CommandRouter 门控）
-    bool mapDirectionAligned() const override;
+    // 取消某任务"待发布的到点复核结果"：新任务抢占时调用，
+    // 保证旧任务不会在新任务开跑之后才冒出一条迟到的 ARRIVED。
+    bool cancelPendingArrive(quint32 taskId, const QString &why) override;
 
     // ---- 到点复核 + 修正段（[Nav] ArriveVerify）----
     // 到点不立刻上报：先等一个静置锚点把位姿钉准，再用"地图目标 vs 锚后位姿"
@@ -211,14 +206,22 @@ private:
     bool _running;
     bool _controlAcquired;    // 已取得SDK控制权
     bool _velCtrlActive;      // 速度直控进行中
+    // 狗状态包停推的起点（0=未停推）。
+    // 现场口径：状态包停推 3~7s 是狗端 SDK 推流被遥控流挤掉，差分（MQ）一直正常，
+    // 位姿完全可信 → 不停任务、不丢控制权；只有超过 Nav/DogSilenceLostMs 或差分也断流
+    // 才认"硬失联"，那时才取消任务并零速。见 MainControllerNav::onControlTick。
+    qint64 _linkLostSinceMs = 0;
     DogProtocol::TerminalStatus _status;
 
     // 里程计坐标系跳变检测：狗端 odom 重置（遥控接管/模式切换）时平移地图参考保持连续
     void compensateOdomJump(const DogOdom &odom);
-    // 狗端局部 yaw 基准整体跳变（断链/控制权重置后 30°+ 台阶）的参考朝向补偿
-    void compensateYawReset(const DogOdom &odom, const DogImu &imu);
     // 重建地图参考（尺度从 YawStabilizer 取，参考变更后仍沿用）
-    void resetMapReference(double localX, double localY, double localYaw) override;
+    // 差分启用时必须"差分帧新鲜"才建得成，否则返回 false 且不改任何状态
+    bool resetMapReference(double localX, double localY, double localYaw) override;
+    bool rtkFixFresh(qint64 *ageMs) const override;
+    // 启动自动标定：等差分"停稳且不漂"再建参考，替代人工 mapreset。
+    // 返回 true 表示本次调用完成了标定（调用方据此打一条日志）。
+    bool tryAutoMapReset(double localX, double localY);
     // 地图标定结果 → 融合标定（现场"只标方向、不打 4 个停点"的入口）
     void applyMapCalibToFusion() override;
     // 直线标定行程监控（mapreset → mapline 期间，现场看"我到底走了多少米"）
@@ -231,10 +234,6 @@ private:
     double _lastOdomX = 0.0;
     double _lastOdomY = 0.0;
     qint64 _lastOdomMs = 0;
-    // 断链恢复后狗端局部 yaw 基准整体跳变（SDK 坐标系重置）的检测与补偿
-    double _lastYawRad = 0.0;
-    qint64 _lastYawMs = 0;
-    bool   _lastYawValid = false;
     qint64 _lastNavDiagMs = 0;    // 导航闭环阻断诊断打印节流
 
     // 链路体检（10s 一行）：用于区分"狗端不推"与"网络成串丢包"
@@ -246,8 +245,7 @@ private:
 
     // 直线标定行程监控：mapreset 记起点，之后每秒报"里程计走了多少米"，
     // mapline 落点跟你实测的米数对比，直接给出 k 偏大/偏小。
-    bool _traceActive = false;
-    double _traceStartX = 0.0;
+    bool _traceActive = false;    double _traceStartX = 0.0;
     double _traceStartY = 0.0;
     double _traceLastX = 0.0;
     double _traceLastY = 0.0;
@@ -263,9 +261,30 @@ private:
     double _traceJumpM = 0.0;      // 被丢弃的跳变累计米数
     qint64 _traceStartMs = 0;
     qint64 _tracePrintMs = 0;
+    double _traceLastPrintDisp = 0.0;  // 上次打印时的位移：静止时降频用（<0.03m 每 5s 一条）
     int _tracePkts = 0;
     // 每次有效状态包调用：累计路径 + 1s 一行行程打印
     void traceTick(const DogOdom &odom);
+
+    // ============================================================
+    // 启动自动标定（替代人工 mapreset）
+    // 原来"启动首个有效位姿就建参考"：差分开机头几帧 yaw 还在漂，拿那一刻的
+    // 读数记零位等于把整张地图转一个常量 —— 现场 refYaw 从 -120.6° 漂到
+    // -171.2°，正是驱动用户去开仿真器只发一条 mapreset 的原因。
+    // 这里改成一个滑动稳定窗：窗口内航向/位置极差都够小才建。
+    // ============================================================
+    bool   _autoCalibDone = false;      // 已建参考（本次启动只做一次）
+    quint32 _autoCalibLastFrames = 0;   // 上次采样时的差分帧号（新帧才采样）
+    int    _autoCalibN = 0;             // 窗口内样本数
+    qint64 _autoCalibStartMs = 0;
+    double _autoCalibYawBase = 0.0;     // 窗口首个样本的 yaw（±180 跨越基准）
+    double _autoCalibYawMin = 0.0;      // 相对 base 的极值（rad）
+    double _autoCalibYawMax = 0.0;
+    double _autoCalibXMin = 0.0;
+    double _autoCalibXMax = 0.0;
+    double _autoCalibYMin = 0.0;
+    double _autoCalibYMax = 0.0;
+    qint64 _autoCalibWarnMs = 0;        // 等待超时告警节流
 
 };
 

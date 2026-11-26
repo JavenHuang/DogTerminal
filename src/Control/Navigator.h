@@ -2,6 +2,8 @@
 #define NAVIGATOR_H
 
 #include <QObject>
+#include <QVector>
+#include <QPointF>
 #include "Protocol/DogProtocol.h"
 
 // ============================================================
@@ -62,18 +64,60 @@ public:
         double maxTurnRate;           // 最大转向角速度 rad/s
         double maxLinearSpeed;        // 最大线速度 m/s（终端上限）
         double joyLinearScale;        // joystick=1.0 对应的线速度 m/s
+        // 【单位语义】下发给狗端的 SetRemote 线速度轴到底是"归一化摇杆[-1,1]"
+        // 还是"物理速度 m/s"。实测摇杆 1.0 → 1.0m/s，两种解释都成立；
+        // 若狗端 SDK 的 SetRemote 直接吃 m/s，终端就必须发 m/s、不能 clamp 到 1.0，
+        // 否则服务端下发 2.0 会被砍成 1.0（现场"限速2.00 实际1.00"就是这个）。
+        bool joyCmdIsMps;             // true=按 m/s 下发（默认），false=归一化摇杆
         double joyTurnScale;          // joystick=1.0 对应的角速度 rad/s
         bool allowBackward;           // 允许倒退接近
         // MATRiX walk 需 forward≠0 才执行转向，对准阶段的最小前进速度
         double alignCreepSpeed;       // 对准阶段最小前进速度 m/s（默认 0.25）
         // MATRiX/UE 摇杆轴死区：|axis|<0.2 的输入被仿真器直接丢弃
         double minAxisOut;            // 最小有效摇杆量（默认 0.22）
+        // 转向轴单独的死区下限：转向指令远比前进灵敏，用 0.22 会把正常的小修正
+        // 放成 0.22 的大舵量，表现为"直线上左右摆头、轨迹锯齿轮"。
+        double minAxisOutTurn;        // 转向轴最小输出（默认 0.06（≈ 狗端转向死区量级））
+        // 原地旋转时的前进量（保持狗端处于 walk 步态）。现场 forward=0 时
+        // turn=0.727 连发 20s，狗只转 0.76°；同参数带微小前进量才真转。
+        double rotateCreepFwd;
+        // 旋转容差上限 deg：服务端常下发 20°，导致差 17° 就报"到位"。
+        double rotateToleranceMaxDeg;
+        // 原地旋转的"起转舵量下限"（转向轴归一化量，0=关闭）。
+        // 现场 2026-11-25 13:40：剩余 8.4°、turnJoy 只有 0.06 连发数秒，rawYaw 只挪 5°——
+        // 腿足静止摩擦大，小舵量原地根本不动。剩余角还大、狗又没转起来时，
+        // 把舵量抬到这个值先让它动；yawRate 起来后自动让位给 P+D 收尾。
+        double rotateKickJoy;         // 默认 0.55
+        // 起转补偿的作用带（度）：剩余角大于它才抬舵量（默认 4°，即容差外沿）
+        double rotateKickBandDeg;     // 默认 4.0
+        // 旋转专用"转向量→摇杆"换算系数（只作用于原地旋转，不影响 PP 直行）。
+        // 服务端 RotateCmd 常下发 maxTurnRate=0.8，用全局 joyTurnScale(1.1) 换算后
+        // turnJoy 只有 0.727 —— 比遥控器 q/e 满舵(1.0) 小 27%，现场表现就是
+        // "原地不动、只有狗头在扭"。这里单独给旋转一个 0.80，让 0.8rad/s 打成 1.0 满舵。
+        double rotateTurnScale;       // 默认 0.80
+        // 旋转"已经转起来"之后的维持前进量：起转用 rotateCreepFwd(0.25) 保证进
+        // walk 步态，陀螺角速度起来后收到这个值 —— 仍留在 walk 但少走，
+        // 现场抱怨的"边走边转"就是 creep 一直 0.25 造成的（转 90° 走 0.66m）。
+        double rotateCreepHoldFwd;    // 默认 0.12
+        // 起步转正判据（deg）：任务起步时朝向偏差超过这个角度就先原地转正。
+        // 用 headingToleranceRad（默认 20°）太宽，边还是会斜 20°，所以单独收紧到 8°。
+        double alignStartToleranceDeg;
+        // 起步转正超时 ms：超过就直接放行，避免打滑把任务卡死在对准阶段。
+        qint64 alignStartTimeoutMs;
+        // 启动静默期 ms：终端启动后这段时间内收到的任务一律丢弃。
+        // 用途：UIEDC 以 MQTT retained 消息发任务，订阅即收到上一次会话的残留任务，
+        // 现场表现是"程序一启动狗自己就走了"。0 = 关闭该保护。
+        qint64 startupIgnoreMs;
         // 收油段（两种模式都强制启用）
         double stopArriveRadiusMul;   // 到达半径多少倍内开始 vDes 线性衰减（默认 6.0）
         double minCreepSpeed;         // 收油段衰减到的最小速度 m/s（默认 0.25）
         double stopBodyVxDeadzone;    // 判定"狗已静止"的机体系前向速度阈值 m/s
         double holdYawOutDeadzoneRad; // 航向保持输出死区：航向误差小于此值直接输出 0
         double arriveRadiusDefault;   // 服务器未下发 arriveRadius 时的默认到达半径 m
+        // 服务端下发 arriveRadius 的上限钳位（0 = 不钳）。
+        // 现场 UIEDC 每段都下发 1.00m，把终端默认的 0.4 直接盖掉 —— 于是每次都
+        // 停在离末点将近 1 米处。钳到 0.5 以内，服务端要精细可以给 0.4~0.5。
+        double arriveRadiusMax;
         // 软到达半径倍数：dist <= mul × arriveRadius 时先发一次 MR_ARRIVED
         // feedback 但继续走，给服务器留出无缝下发下一个航点的时间窗；
         // 真走到 arriveRadius 则硬到达停车。mul <= 1 表示关闭软到达。
@@ -87,6 +131,20 @@ public:
         SteeringMode steeringMode;    // 0=AlignThenGo(旧) 1=PurePursuit(默认)
         double ppLookaheadMin;        // 前视距离下限 m（必须 > 到达半径，否则曲率病态）
         double ppLookaheadMax;        // 前视距离上限 m
+        double ppYawDamp;             // 转向阻尼（乘 yawRate），抑制左右摆头极限环
+        // PP 专用转向角速度上限（rad/s）。与 maxTurnRate 分开管理：
+        // maxTurnRate 供"原地对准/原地旋转"用（需要大转向、否则转正慢到卡任务），
+        // PP 在直线段只需要小修正。现场（2026-11-25 15:53）直线段取 0.8rad/s 时，
+        // 狗端把这个舵量兑现成 ±60°/s、每秒翻转一次，轨迹画成蛇形——限速降到
+        // 0.35rad/s 后舵量只有 0.32，狗体跟不上指令，摆幅直接掉一半以上。
+        double ppTurnRateMax;         // 默认 0.35
+        // 转向指令每帧最大增量（0=关闭）。20Hz 下 0.10 ≈ 2.0/s，0.5 秒到满舵。
+        // 现场极限环的"另一半"来自指令阶跃：误差反号时转向轴瞬间从 +0.73 跳到
+        // -0.73，腿足惯性跟不上，于是又过冲回去。限斜率后每拍只动一点，环自然收敛。
+        double joyTurnRateLimit;      // 默认 0.10
+        // 航向一阶低通时间常数 s（0 = 关闭）。现场 IMU 稳定航向后一秒内仍在
+        // -31→-68 之间摆 37°，纯追踪每拍按错的朝向算 α，转向量左右翻 → 轨迹锯齿。
+        double yawLpfTau;
         double ppLookaheadK;          // 前视距离 = K * 巡航速度（秒）
 
         // ---- 原地空转脱困 ----
@@ -114,6 +172,19 @@ public:
         // 诊断日志：5Hz 打印 [NvDbg] 行（默认关闭，排查航向/坐标一致性时打开）
         bool debugLog;
 
+        // ---- 整段路径（MovePathCmd）专用 ----
+        // 中间航点的过点判据：到点距离小于它即视为已过点、直接切下一个点
+        double pathPassRadius;        // m（默认 0.40）
+        // 换点时两段路径夹角超过此值才停一次转正，否则边走边切
+        // 默认 120°：矩形直角(90°)不停车，只有接近掉头才停
+        double pathTurnStopRad;       // rad（默认 45°）
+
+        // ---- 摇杆输出限幅 / 单一控制（默认关闭，多轴并行）----
+        // 单轴输出上限：1.00 = 不限幅；小于 1.0 才启用（如 0.70 回到旧口径）
+        double joyMaxOut;             // 默认 0.75（单轴输出上限，<0.999 才启用限幅）
+        // 单一控制：true 时转向量越大、前进量压得越低；默认 false（多轴并行）
+        bool   joySingleControl;      // 默认 false
+
         Params()
             : speedMode(SpeedMode_Cruise)
             , headingToleranceRad(20.0 * 3.14159265358979323846 / 180.0)
@@ -128,22 +199,38 @@ public:
             , maxTurnRate(1.2)
             , maxLinearSpeed(0.8)
             , joyLinearScale(1.0)
+            , joyCmdIsMps(true)
             , joyTurnScale(1.5)
             , allowBackward(true)
             , alignCreepSpeed(0.25)
             , minAxisOut(0.22)
-            , stopArriveRadiusMul(6.0)
+                    , minAxisOutTurn(0.06)
+            , rotateCreepFwd(0.25)
+            , rotateToleranceMaxDeg(5.0)
+            , rotateKickJoy(0.55)
+            , rotateKickBandDeg(4.0)
+            , rotateTurnScale(0.80)
+            , rotateCreepHoldFwd(0.22)
+            , alignStartToleranceDeg(8.0)
+            , alignStartTimeoutMs(6000)
+        , startupIgnoreMs(5000)
+            , stopArriveRadiusMul(1.5)
             , minCreepSpeed(0.25)
             , stopBodyVxDeadzone(0.05)
             , holdYawOutDeadzoneRad(5.0 * 3.14159265358979323846 / 180.0)
-            , arriveRadiusDefault(1.5)
-            , softArriveRadiusMul(2.0)
+            , arriveRadiusDefault(0.40)
+            , arriveRadiusMax(0.50)
+            , softArriveRadiusMul(0.25)
             , maxAccel(1.0)
             , maxDecel(2.0)
             , steeringMode(Steering_PurePursuit)
-            , ppLookaheadMin(0.6)
-            , ppLookaheadMax(1.5)
-            , ppLookaheadK(0.5)
+            , ppLookaheadMin(1.5)
+            , ppLookaheadMax(2.4)
+            , ppYawDamp(0.0)
+            , ppTurnRateMax(0.35)
+            , joyTurnRateLimit(0.10)
+            , yawLpfTau(0.20)
+            , ppLookaheadK(0.70)
             , ppStuckSec(4.0)
             , ppStuckTurnMin(0.30)
             , ppStuckFwdMin(0.25)
@@ -153,7 +240,11 @@ public:
             , joyGainMin(0.3)
             , joyGainMax(3.0)
             , joyGainTau(0.05)
-            , debugLog(false) {}
+            , debugLog(false)
+            , pathPassRadius(0.40)
+            , pathTurnStopRad(45.0 * 3.14159265358979323846 / 180.0)
+            , joyMaxOut(0.75)
+            , joySingleControl(false) {}
     };
 
     explicit Navigator(QObject *parent = nullptr);
@@ -164,6 +255,11 @@ public:
     // 启动导航任务（目标为狗局部坐标）
     void start(quint32 taskId, double localX, double localY,
                double maxSpeed, double arriveRadius, qint64 timeoutMs);
+    // 启动整段路径任务（航点为狗局部坐标）：终端自己逐点推进，
+    // 中间点过点不停车，末点用 arriveRadius 判到达。
+    void startPath(quint32 taskId, const QVector<QPointF> &localPoints,
+                   double maxSpeed, double arriveRadius, double passRadius,
+                   qint64 timeoutMs);
     // 启动原地旋转：absolute=false 时 angleRad 为相对增量（正左负右），
     // absolute=true 时 angleRad 为狗局部坐标系的目标 yaw。
     void startRotate(quint32 taskId, double currentYaw, double angleRad, bool absolute,
@@ -174,11 +270,27 @@ public:
     // 软到达：已发过一次 MR_ARRIVED，仍在前进等下一个任务。
     // 抢占这种任务时不再补发 MR_CANCELLED，避免同一任务出现两次结束事件。
     bool isSoftArrived() const { return _phase == Phase_SoftArrived; }
+    // 是否处在"原地对准/原地旋转"阶段：此时狗基本不前进，位置误差不累积，
+    // 差分短暂断流不必停车（否则一次对准会被切碎成"转一下就停"）。
+    bool isAligning() const { return _phase == Phase_Align || _phase == Phase_Rotate; }
     quint32 taskId() const { return _taskId; }
+    // 到当前航段终点的剩余距离（每拍 update 刷新）。StopCmd 决策要用它：
+    // 服务端判到达的口径比终端宽（实测它在剩 0.6~0.9m 就发 stop），
+    // 直接照 stop 执行会让狗在终点前 0.5m 处被硬停。
     double remainingDist() const { return _remainingDist; }
+    // 同目标续接时把任务号换到最新一版：目标与阶段都不动（不重启对准），
+    // 但到达/结束时上报的必须是新 taskId，否则新任务永远没有结束事件，
+    // 服务端 anyTaskPending 会一直判"在忙"。
+    void setTaskId(quint32 id) { _taskId = id; }
     // 当前任务的局部坐标目标（到点复核要用它反算地图残差）
     double targetLocalX() const { return _targetX; }
     double targetLocalY() const { return _targetY; }
+
+    // 整段路径的终点（局部坐标）；非路径任务时返回当前目标
+    double pathFinalLocalX() const { return _path.isEmpty() ? _targetX : _path.last().x(); }
+    double pathFinalLocalY() const { return _path.isEmpty() ? _targetY : _path.last().y(); }
+    bool pathMode() const { return _pathMode; }
+    QVector<QPointF> getPath();
 
 public slots:
     // 由主控制器按狗状态更新周期调用（局部坐标）
@@ -208,13 +320,15 @@ private:
 
     double clamp(double v, double lo, double hi) const;
     double applyAxisDeadzone(double v) const;
+    double applyAxisDeadzoneTurn(double v) const;
     // 原地旋转闭环：只根据原始 yaw 计算任务误差，不修改测量值。
     void updateRotation(double localYaw, double yawRate, qint64 now);
     // Pure Pursuit：由目标向量直接算出连续 (速度, 角速度) 指令。
     // ω = 2·v·sin(α)/Ld，并用可达曲率 ωmax 反解线速度上限，
     // 保证"转不过来时先减速"而不是满速画大圈。
     void computePurePursuit(double dx, double dy, double yaw,
-                            double dist, double &vDesRaw, double &turnRate);
+                            double dist, double bodyVx, double &vDesRaw, double &turnRate,
+                            double yawRate);
     // 收油衰减：进入 stopArriveRadiusMul × arriveRadius 后线性降速，
     // 保留符号（倒车时也是往 0 收），并保证不低于 minCreepSpeed。
     void applyArriveDecay(double &vDes, double dist) const;
@@ -238,12 +352,47 @@ private:
     qint64 _startMs;
     double _remainingDist;
 
+    // ---- 整段路径模式 ----
+    // _pathMode=false 时行为与原来的点对点导航完全一致。
+    QVector<QPointF> _path;      // 整条路径（局部坐标）
+    int _pathIdx = 0;            // 当前正在前往的航点下标
+    bool _pathMode = false;
+    double _passRadius = 0.40;   // 中间航点过点判据
+    // 换点大转角后的强制对准窗口：置位期间用 creep 速度原地转正，
+    // 航向误差回到 headingToleranceRad 内（或超过 8s）即释放，交还常规控制。
+    bool _pathTurnAlign = false;
+    qint64 _pathTurnAlignMs = 0;
+    // 起步/换点原地对准的诊断日志去重标记（只在状态切换时打一行，不刷屏）
+    bool _alignStartLogged = false;
+    bool _alignDoneLogged = false;
+    // 原地对准期间：前进量只有 rotateCreepFwd，前进轴死区不能抬到 0.22
+    bool _alignCreepActive = false;
+    // 路径任务刚建立时，上游给的 path[0] 常常是"狗已经走过的点"（服务端整条
+    // 下发、狗又领先于推演位），不裁掉会先倒着走一段。首帧收到真实局部位姿后
+    // 立刻裁掉已越过的前导点，只保留前方航点。
+    bool _pathTrimPending = false;
+    // 路径剩余里程（当前点 + 后续各段），用于 feedback 与时序判断
+    double pathRemainingDist(double localX, double localY) const;
+    // 若当前航点已“过点”（距离够近或已越过），前移下标；
+    // 返回是否发生了切换（供日志与阶段重置使用）
+    bool advancePath(double localX, double localY, double localYaw, bool &turned);
+
     // 原地旋转任务状态：相对模式累计原始 yaw 的帧间最短差，支持跨 ±π 和多圈旋转。
     bool _rotateAbsolute = false;
     double _rotateTargetYaw = 0.0;
     double _rotateDelta = 0.0;
     double _rotateAccum = 0.0;
     double _rotatePrevRawYaw = 0.0;
+    // 旋转日志用的上一帧 rawYaw（只为"指令方向 vs 实际转向"自检，不参与控制）
+    double _rotDbgPrevYaw = 0.0;
+    // 旋转期航向跳变抑制：差分航向单帧会跳 20~48°（物理不可能），
+    // 这一帧不采用其绝对值，改用上一帧可信值 + 陀螺增量预测。只作用于旋转。
+    double _rotSmoothYaw = 0.0;
+    bool   _rotSmoothValid = false;
+    qint64 _rotLastMs = 0;
+    // 绝对旋转方向锁：±180° 附近 radStd(target-yaw) 会翻符号，
+    // 锁定初始转向方向并把剩余角连续展开，转到 |剩余|<90° 后解除。
+    int    _rotDirLock = 0;
     double _rotateMaxTurnRate = 0.0;
     double _rotateTolerance = 0.0;
 
@@ -260,12 +409,28 @@ private:
     double _joyGain = 1.0;
     bool _joyGainInit = false;   // 首次启动时用 JoyLinearScale 作初值
     double _lastFwdJoy = 0.0;  // 上一帧实际下发的归一化前进量（用于反算）
+    qint64 _satWarnMs = 0;     // 速度饱和告警限流（ms）
+    // 转向指令斜率限制状态：上一帧下发的转向量。用于抑制指令阶跃导致的极限环。
+    double _lastTurnJoy = 0.0;
+    bool _lastTurnJoyValid = false;
 
     // 诊断日志限流（5Hz）：定位"目标在前方却转向"时打印坐标/航向基准
     qint64 _dbgLastMs = 0;
     // 大角度掉头方向锁：±1=锁定的转向方向，0=未锁定。
     // yawErr 在 ±π 处翻符号会让 P 控制来回反向，锁定后误差连续展开
     int _turnDirLock = 0;
+
+    // 直行/对准阶段的航向跳变抑制（与旋转同一口径：不丢帧，
+    // 单帧跳变超过物理可能时改用上一帧可信 yaw + 陀螺增量预测）
+    double _navYawSmooth = 0.0;
+    bool   _navYawValid = false;
+    qint64 _navYawLastMs = 0;
+
+    // 上一帧局部位置：用于"两点连线是否穿过到达圆"的过点判定。
+    // 差分位置单帧可跳 1m 以上，只查当前点径向距离会漏掉整个到达圆。
+    double _prevX = 0.0;
+    double _prevY = 0.0;
+    bool   _prevPosValid = false;
 
     // 原地空转脱困：空转计时 + 是否处于"强制对准"段 + 已打印过提示
     qint64 _stuckSinceMs = 0;

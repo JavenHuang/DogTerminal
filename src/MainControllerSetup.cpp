@@ -175,6 +175,8 @@ void MainController::initChannels()
                     _cfg.dogRole, _cfg.dogHeartbeatMs, _cfg.dogTimeoutMs);
     // 心跳角色独立配置，避免周期心跳持续以 sdk 身份抢占控制权
     _dog->setHeartbeatRole(_cfg.dogHeartbeatRole);
+    // 上行降载：运动时把周期心跳降频（40pps → 25pps，Ini: Dog/HeartbeatYieldMs，0=关闭）
+    _dog->setHeartbeatYieldMs(_cfg.dogHeartbeatYieldMs);
     _navigator->setParams(_cfg.navParams);
     _map.setParams(_cfg.mapParams);
 
@@ -255,10 +257,11 @@ void MainController::initChannels()
             else if (!fp.useRtkYaw)
                 qInfo().noquote() << "[Rtk] 航向不采信差分（YawFromRtk=false），朝向只走里程计 + 标定转角";
             if (_cfg.rtkAnchorRest)
-                qWarning().noquote()
-                    << QStringLiteral("[Rtk] 差分只做静置锚点（AnchorMode=rest）：停稳 ≥%1ms 后"
-                                      "取 %2 帧中值（窗口散布 ≤%3m 才采信），修正量 ≥%4m 才动位姿；"
-                                      "段内位姿由里程计死推算推进，差分不进位姿流、不参与 k 标定")
+                qInfo().noquote()
+                    << QStringLiteral("[Rtk] 停稳锚点（AnchorMode=rest）：停稳 ≥%1ms 后取 %2 帧中值"
+                                      "（窗口散布 ≤%3m 才采信），仅用于到点复核确认落点；"
+                                      "位置与航向每帧由差分直钉，移动中不停车、不重锚，"
+                                      "修正 ≥%4m 才应用")
                            .arg(_cfg.rtkAnchorMinStillMs)
                            .arg(_cfg.rtkAnchorWindow)
                            .arg(_cfg.rtkAnchorMaxSpreadM, 0, 'f', 2)
@@ -268,10 +271,13 @@ void MainController::initChannels()
                     << QStringLiteral("[Rtk] 零位策略：建参考后自动取差分航向零位 b（静止 %1ms、%2 帧；"
                                       "b 只存内存，每次建参考/判定模块重启时重取）")
                            .arg(fp.zeroHoldMs).arg(fp.zeroMinFrames);
-            qInfo().noquote()
-                << QStringLiteral("[Rtk] 停点标定判据：k 需在 %1~%2、|α| ≤ %3°，越界不采用并提示回查 mapcalib")
-                       .arg(fp.calibKMin, 0, 'f', 2).arg(fp.calibKMax, 0, 'f', 2)
-                       .arg(fp.calibAlphaMaxDeg, 0, 'f', 1);
+            // k/α 判据只在差分参与导航解算（useForNav）时才有意义；
+            // 现在位置由差分直钉，这段判据不参与任何计算，不打印。
+            if (fp.useForNav)
+                qInfo().noquote()
+                    << QStringLiteral("[Rtk] 停点标定判据：k 需在 %1~%2、|α| ≤ %3°，越界不采用并提示回查 mapcalib")
+                           .arg(fp.calibKMin, 0, 'f', 2).arg(fp.calibKMax, 0, 'f', 2)
+                           .arg(fp.calibAlphaMaxDeg, 0, 'f', 1);
             if (fp.zeroFromLine && fp.useRtkYaw)
                 qInfo().noquote()
                     << QStringLiteral("[Rtk] 零位口径：建参考先取读数当初始值，随后用直线段（每段 ≥%1m、"

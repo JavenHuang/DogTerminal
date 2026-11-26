@@ -158,11 +158,12 @@ void MainController::onMqConnected()
 
 void MainController::onMqDisconnected()
 {
-    qWarning() << "[Main] 服务器链路断开";
-    // 失联保护：取消任务并让狗零速停车
-    if (_navigator->isActive())
-        cancelActiveTask(DogProtocol::MR_FAILED, QStringLiteral("服务器链路断开"));
-    exitVelocityMode(true);
+    qWarning() << "[Main] 服务器链路断开：保持当前任务等重连（差分在就继续走）";
+    // 【2026-11-23 现场实测】一次运行里 MQ 短时断开 10 次，其中 3 次正好在任务执行中，
+    // 旧逻辑每次都 cancelActiveTask → 狗硬停，result=5 且剩余 8~11m；
+    // 5 秒后重连、服务端又下发同一目标，净效果就是"任务没做完就停车"。
+    // 短时断链期间路线已知、差分定位仍在，继续走完当前段是安全的；
+    // 真正的失联保护交给 checkServerLink 的 ServerLinkTimeoutSec 判定。
     _report->update();
 }
 
@@ -239,6 +240,7 @@ void MainController::dispatchMessage(quint16 msgType, const QByteArray &body)
     case DogProtocol::MSG_HEARTBEAT:    break;
     case DogProtocol::MSG_ATTITUDE_CMD:  _cmd->handleAttitudeCmd(body);  break;
     case DogProtocol::MSG_MOVE_CMD:       _cmd->handleMoveCmd(body);            break;
+    case DogProtocol::MSG_MOVE_PATH_CMD:  _cmd->handleMovePathCmd(body);        break;
     case DogProtocol::MSG_ROTATE_REL_CMD: _cmd->handleRotateCmd(body, false);   break;
     case DogProtocol::MSG_ROTATE_ABS_CMD: _cmd->handleRotateCmd(body, true);    break;
     case DogProtocol::MSG_MAP_CALIB_CMD:  _cmd->handleMapCalibCmd(body);        break;

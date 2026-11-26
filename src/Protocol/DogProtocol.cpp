@@ -93,6 +93,39 @@ QDataStream &operator>>(QDataStream &s, MoveCmd &m)
     return s;
 }
 
+// 整段路径：先写点数，再逐点写 x/y，最后写速度/半径/超时。
+// 不用容器模板序列化，保证两端字节布局显式可控。
+QDataStream &operator<<(QDataStream &s, const MovePathCmd &m)
+{
+    const quint32 n = static_cast<quint32>(qMin(m.xs.size(), m.ys.size()));
+    s << m.taskId << n;
+    for (quint32 i = 0; i < n; ++i)
+        s << m.xs.at(static_cast<int>(i)) << m.ys.at(static_cast<int>(i));
+    s << m.maxSpeed << m.arriveRadius << m.passRadius << m.timeoutMs;
+    return s;
+}
+
+QDataStream &operator>>(QDataStream &s, MovePathCmd &m)
+{
+    quint32 n = 0;
+    s >> m.taskId >> n;
+    m.pointCount = n;
+    m.xs.clear();
+    m.ys.clear();
+    m.xs.reserve(static_cast<int>(n));
+    m.ys.reserve(static_cast<int>(n));
+    for (quint32 i = 0; i < n; ++i)
+    {
+        double x = 0.0;
+        double y = 0.0;
+        s >> x >> y;
+        m.xs.append(x);
+        m.ys.append(y);
+    }
+    s >> m.maxSpeed >> m.arriveRadius >> m.passRadius >> m.timeoutMs;
+    return s;
+}
+
 QDataStream &operator<<(QDataStream &s, const RotateCmd &m)
 {
     s << m.taskId << m.angleRad << m.maxTurnRate << m.toleranceRad << m.timeoutMs;

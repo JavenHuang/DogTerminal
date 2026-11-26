@@ -93,6 +93,20 @@ void UdpDogClient::setConnected(bool connected)
 
 void UdpDogClient::onHeartbeatTimeout()
 {
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+
+    // 上行降载：控制流（remote）正在跑时，心跳不取消、只降频到 HeartbeatYieldMs。
+    // 现状是两条 50ms 流并行 → 运动时 40pps；200ms 后变 20+5=25pps，1000ms 后 21pps。
+    // 之所以留低频而不是完全停：狗端判 SDK 会话失活的超时阈值未知，保活更稳。
+    // 控制停止超过 3*HeartbeatMs 后条件不成立 → 心跳立即回到 HeartbeatMs 全速。
+    if (_heartbeatYieldMs > 0 && _heartbeatMs > 0 && _lastRemoteMs > 0
+        && (nowMs - _lastRemoteMs) < static_cast<qint64>(3) * _heartbeatMs
+        && _lastHbMs > 0
+        && (nowMs - _lastHbMs) < static_cast<qint64>(_heartbeatYieldMs))
+    {
+        return;
+    }
+
     // {"type":"heartbeat","role":"..."}
     // 心跳角色与指令角色分离：心跳不再固定以 sdk 身份周期声明，
     // 避免遥控器操控时与终端反复抢控制权（指令仍用 _role）。
@@ -102,11 +116,27 @@ void UdpDogClient::onHeartbeatTimeout()
     obj.insert(QStringLiteral("role"), hbRole);
     QByteArray data = QJsonDocument(obj).toJson(QJsonDocument::Compact);
     _socket->writeDatagram(data, _dogIp, _sendPort);
+    _lastHbMs = nowMs;
+    ++_txHb;
 }
 
 void UdpDogClient::onCheckTimeout()
 {
     setConnected(isConnected());
+
+    // 上行速率诊断（1Hz），用于验证"心跳降频"效果：
+    //   静止态：heartbeat≈20、remote≈0（total≈20pps）
+    //   运动态：heartbeat≈5（200ms 档）、remote≈20（total≈25pps；旧行为是 20/20=40pps）
+    if (++_txTick % 2 == 0)
+    {
+        const quint32 hb = _txHb - _txPrevHb;
+        const quint32 rm = _txRemote - _txPrevRemote;
+        _txPrevHb = _txHb;
+        _txPrevRemote = _txRemote;
+        qInfo().noquote()
+            << QStringLiteral("[DogLink] 上行 1s: heartbeat=%1 remote=%2 total=%3pps")
+                   .arg(hb).arg(rm).arg(hb + rm);
+    }
 }
 
 void UdpDogClient::onReadyRead()
@@ -171,6 +201,9 @@ void UdpDogClient::sendRemote(float forward, float turn, float shift, float head
 
     QByteArray data = QJsonDocument(obj).toJson(QJsonDocument::Compact);
     _socket->writeDatagram(data, _dogIp, _sendPort);
+    // 记时间戳供心跳让位判断：控制流在跑时不再额外发 heartbeat
+    _lastRemoteMs = QDateTime::currentMSecsSinceEpoch();
+    ++_txRemote;
 }
 
 void UdpDogClient::sendZeroRemote()

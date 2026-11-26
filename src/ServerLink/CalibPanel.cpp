@@ -153,14 +153,15 @@ CalibPanel::Verdict CalibPanel::judge(const Snapshot &s) const
         v.head = QStringLiteral("差分断流 %1ms（阈值 %2ms）").arg(s.ageMs).arg(s.holdMs);
         v.action = QStringLiteral("位姿已退回里程计外推：先恢复差分链路，标定与验收动作全部暂停");
     }
-    else if (!s.zeroValid)
+    else if (!s.yawZeroValid)
     {
-        v.code = QStringLiteral("NO_B");
-        v.head = s.zeroPending ? QStringLiteral("零位 b 正在取（等静止窗口凑够帧）")
-                               : QStringLiteral("航向零位 b 未取");
-        v.action = QStringLiteral("摆正东、完全静止 ≥1.5s 取 b；b 一取到会立刻显示在本面板");
+        v.code = QStringLiteral("NO_YZERO");
+        v.head = QStringLiteral("未做航向标定（没收到 mapreset，或标定时差分帧还没到）");
+        v.action = QStringLiteral("朝东 → 等差分上报几帧 → 下发 mapreset（差分坐标给狗、差分角度记为 0°）");
     }
-    else if (!s.calibValid)
+    // k/α 只在 UseForPose=true（融合接管位姿）时才有意义；false 时差分每帧直接钉，
+    // 不该再拿"标定未解"去吓现场
+    else if (s.useForPose && !s.calibValid)
     {
         const int need = qMax(0, s.calibMinSamples - s.anchors);
         if (!s.autoCalib)
@@ -202,13 +203,13 @@ CalibPanel::Verdict CalibPanel::judge(const Snapshot &s) const
                      .arg(s.rmsM, 0, 'f', 3).arg(s.calibMaxRmsM, 0, 'f', 2);
         v.action = QStringLiteral("这个解不可信：重走 3~5m 直线（走直、速度稳），让它重新解");
     }
-    else if (!s.zeroFromLine)
+    else if (s.useForPose && !s.zeroFromLine)
     {
         v.code = QStringLiteral("LINE_B");
         v.head = QStringLiteral("b=%1° 来自建参考姿态（含摆位角误差）").arg(s.bDeg, 0, 'f', 1);
         v.action = QStringLiteral("沿正东走 3~5m 停住：用停点 A→B 的差分位移方向反算 b，b 才归到地图东");
     }
-    else if (s.yawRangeDeg < 1.0)
+    else if (s.useForPose && s.yawRangeDeg < 1.0)
     {
         v.code = QStringLiteral("NO_YAW");
         v.head = QStringLiteral("服务端航向恒定（观测范围 %1°）").arg(s.yawRangeDeg, 0, 'f', 1);
@@ -217,8 +218,8 @@ CalibPanel::Verdict CalibPanel::judge(const Snapshot &s) const
     else if (!s.useForPose)
     {
         v.code = QStringLiteral("BASELINE");
-        v.head = QStringLiteral("UseForPose=false：上报仍走纯里程计");
-        v.action = QStringLiteral("先按基线跑；差分侧检查通过后再改 true 开回融合，别边标边开");
+        v.head = QStringLiteral("差分直接钉位姿（UseForPose=false，k/α 不参与）");
+        v.action = QStringLiteral("保持现状：mapreset 标定一次后，位置与航向每帧以差分为准");
     }
     else if (s.dpsiValid && s.dpsiDeg > 10.0)
     {
@@ -235,9 +236,10 @@ CalibPanel::Verdict CalibPanel::judge(const Snapshot &s) const
     else
     {
         v.code = QStringLiteral("READY");
-        v.head = QStringLiteral("各环节通过：定标已解、b 已归位、静止对差 %1m")
+        v.head = QStringLiteral("各环节通过：航向已标定（%1°）、差分跟随中、对差 %2m")
+                     .arg(s.yawZeroDeg, 0, 'f', 1)
                      .arg(s.fusedVsRtkM, 0, 'f', 2);
-        v.action = QStringLiteral("沿正东直行 10m 验收：到点位置误差应 <0.3m；超了回看 RMS 与 Δψ");
+        v.action = QStringLiteral("沿正东直行 10m 验收：到点位置误差应 <0.3m；超了先看位置行的地图/差分是否一致");
     }
 
     // 硬闸：与"当前该做哪一步"无关，但做航向/直线验收之前必须先清掉
@@ -280,21 +282,20 @@ QStringList CalibPanel::buildLines(const Snapshot &s, const Verdict &v) const
               .arg(hzText(s)).arg(s.periodMs).arg(s.gapMaxMs)
               .arg(s.frames).arg(s.badJumps).arg(s.restarts)
               .arg(s.biasAvgDeg, 0, 'f', 1);
-    L << QStringLiteral("零位｜b=%1°（%2） 抖动=%3° 航向范围=%4°")
-              .arg(s.zeroValid ? QString::number(s.bDeg, 'f', 1) : QStringLiteral("未取"))
-              .arg(!s.zeroValid ? QStringLiteral("—")
-                                : (s.zeroFromLine ? QStringLiteral("直线") : QStringLiteral("参考")))
-              .arg(s.bSpreadDeg, 0, 'f', 1)
+    L << QStringLiteral("零位｜航向零位=%1°（mapreset 标定·生效中） 航向范围=%2°")
+              .arg(s.yawZeroValid ? QString::number(s.yawZeroDeg, 'f', 1)
+                                  : QStringLiteral("未标定"))
               .arg(s.yawRangeDeg, 0, 'f', 1);
-    L << QStringLiteral("标定｜%1 k=%2 α=%3° RMS=%4m 路径=%5m 锚点=%6/%7")
-              .arg(s.calibValid ? QStringLiteral("已解") : QStringLiteral("未解"))
-              .arg(s.k, 0, 'f', 3).arg(s.alphaDeg, 0, 'f', 2)
-              .arg(s.rmsM, 0, 'f', 3).arg(s.pathM, 0, 'f', 2)
-              .arg(s.anchors).arg(s.calibMinSamples);
-    L << QStringLiteral("位置｜差分(%1, %2 %3°) 里程计(%4, %5 %6°)")
+    L << QStringLiteral("定标｜%1 差分每帧直接钉位姿")
+              .arg(s.useForPose
+                       ? QStringLiteral("k/α 生效（UseForPose=true）")
+                       : QStringLiteral("不参与位姿（UseForPose=false）"));
+    L << QStringLiteral("位置｜差分(%1, %2 %3°) 原始局部(%4, %5 %6°) 地图(%7, %8 %9°)")
               .arg(s.rtkX, 0, 'f', 2).arg(s.rtkY, 0, 'f', 2)
               .arg(s.rtkSeen ? QString::number(norm360(s.rtkYawDeg), 'f', 1)
                              : QStringLiteral("—"))
+              .arg(s.odomX, 0, 'f', 2).arg(s.odomY, 0, 'f', 2)
+              .arg(QString::number(norm360(s.odomYawDeg), 'f', 1))
               .arg(s.mapX, 0, 'f', 2).arg(s.mapY, 0, 'f', 2)
               .arg(s.hasMap ? QString::number(norm360(s.mapYawDeg), 'f', 1)
                             : QStringLiteral("—"));

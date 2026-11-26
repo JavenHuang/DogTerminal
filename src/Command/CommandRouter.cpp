@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <QDataStream>
+#include <QDateTime>
 #include <QDebug>
 
 #include "Common/DogText.h"
@@ -33,6 +34,8 @@ CommandRouter::CommandRouter(const TerminalConfig &cfg, Navigator &navigator,
       _report(report), _velFwd(velFwd), _velTurn(velTurn), _velShift(velShift), _host(host),
       _st(state)
 {
+    // 记录构造时刻，作为"启动静默期"的起点
+    _bootMs = QDateTime::currentMSecsSinceEpoch();
 }
 
 void CommandRouter::handleAttitudeCmd(const QByteArray &body)
@@ -93,7 +96,27 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
         return;
     }
 
-    if (!_dog->isConnected())
+    // ---- 启动静默期：丢弃 MQ retained 的旧任务（同 handleMovePathCmd）----
+    {
+        const qint64 elapsedMs = QDateTime::currentMSecsSinceEpoch() - _bootMs;
+        const qint64 ignoreMs = _cfg.navParams.startupIgnoreMs;
+        if (ignoreMs > 0 && elapsedMs < ignoreMs)
+        {
+            if (!_startupIgnoreLogged)
+            {
+                _startupIgnoreLogged = true;
+                qInfo().noquote()
+                    << QStringLiteral("[Main] 启动静默期 %1ms 内收到单点 task%2（启动后 %3ms）"
+                                      "→ 视为上一次会话的残留任务，丢弃不执行")
+                           .arg(ignoreMs).arg(cmd.taskId).arg(elapsedMs);
+            }
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                                    QStringLiteral("启动静默期内不执行（残留任务）"));
+            return;
+        }
+    }
+
+    if (!dogReadyForTask())
     {
         _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED, QStringLiteral("机器狗未连接"));
         return;
@@ -103,40 +126,89 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
         _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED, QStringLiteral("未取得SDK控制权"));
         return;
     }
-    // ---- 方向未校准门控 ----
-    // mapreset 把"当时狗体朝向"当作地图 0°(正东)。狗没摆正朝东时，整张终端地图
-    // 相对服务器地图转了一个角（日志实测差分与地图 yaw 差中位 −99°），
-    // 此时把服务器下发的 (Bx,By) 反变换到局部坐标会整体指向错误方向——
-    // 现场观感就是"地图显示回到 00，实际没到，还反复兜圈"。
-    // 方向闭环（两段 ≥1.2m 的位移方向比对）完成后才放行；在此之前：
-    //   Rtk/RequireAlignBeforeTask=true  → 拒收，明确告诉服务器方向未校准
-    //   false（默认）                    → 只告警，仍按当前地图执行
-    if (!_host.mapDirectionAligned())
+
+    // ---- 地图参考闸门（单点移动）----
+    // toLocal 在 isActive()==false 时直接返回原值（MapTransform.cpp L160）：
+    // 地图参考未建立 → 服务端的地图坐标会被当局部坐标用，目标点整体偏一个原点平移。
     {
-        const QString why = QStringLiteral(
-            "终端地图方向未校准（差分方向闭环未完成），当前 (Bx,By) 反变换会整体偏角");
-        if (_cfg.rtkRequireAlign)
+        const bool mapRefRequired = _cfg.mapRequireReference
+                                    && _map.params().enabled
+                                    && !_map.params().serverLocalCoord;
+        if (mapRefRequired && !_map.isActive())
         {
-            qWarning().noquote() << "[Main] 拒绝导航任务 task" << cmd.taskId << "：" << why
-                                 << "；按 Rtk/RequireAlignBeforeTask=true 拒收，"
-                                    "请先把狗走两段 ≥1.2m 完成方向校准";
+            qWarning().noquote() << QStringLiteral(
+                "[Main] 拒绝单点移动 task%1：地图参考未建立（差分自动标定未完成），"
+                "服务端目标(%2, %3) 无法换算：等参考建立后请重发")
+                .arg(cmd.taskId).arg(cmd.x, 0, 'f', 2).arg(cmd.y, 0, 'f', 2);
             _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
-                                    QStringLiteral("地图方向未校准（未完成方向闭环）"));
+                                    QStringLiteral("地图参考未建立（差分自动标定未完成），等参考建立后重发"));
             return;
         }
-        qWarning().noquote() << "[Main] 导航任务 task" << cmd.taskId << "："
-                             << why << "；仍按当前地图执行，"
-                                "建议先走两段 ≥1.2m 触发方向闭环后重发";
     }
+    // ---- 差分角度口径（不做"朝东校验"）----
+    // 差分开机时角度是随机的、之后才稳定。mapreset 的语义就是：无论那一刻差分
+    // 报多少，都把它记成 0°（_rtkYawZero），之后每帧角度一律按
+    //   地图角 = 差分角 − 零位
+    // 换算（见 syncRtkFollow），YawFollow=true 时每帧直接钉入位姿。
+    // 所以绝对差分角本身没有"应该是多少"的含义，不能拿它判断狗有没有摆正朝东——
+    // 那样只会把正常任务误拒。地图 0° 是否等于世界正东，只取决于 mapreset 那一刻
+    // 狗的摆放，属于现场摆位；运行期不纠正、不重标定。
 
     // 速度与到达半径：服务端下发值优先，下发 0（或负值）视为"用终端默认"。
     // 不再对下发值做上限/下限截断——服务端要 1.0m/s、0.3m 到达，终端就照办，
     // 终端只负责在服务端没给（0）时回落到配置文件。
     const double maxSpeed = (cmd.maxSpeed > 0.0) ? cmd.maxSpeed
                                                  : _cfg.navParams.maxLinearSpeed;
-    const double arriveRadius = (cmd.arriveRadius > 0.0)
-                                    ? cmd.arriveRadius
-                                    : _navigator.params().arriveRadiusDefault;
+    double arriveRadius = (cmd.arriveRadius > 0.0)
+                              ? cmd.arriveRadius
+                              : _navigator.params().arriveRadiusDefault;
+    // 服务端常下发 1.00m，会把终端 0.4 的默认盖掉，导致每次停在离末点 1m。
+    // 按 Nav/ArriveRadiusMax 钳位（默认 0.5），服务端要更细可给 0.4~0.5。
+    const double arriveMax = _cfg.navParams.arriveRadiusMax;
+    if (arriveMax > 0.0 && arriveRadius > arriveMax)
+        arriveRadius = arriveMax;
+
+    // 地图坐标启用时服务器下发的是地图坐标，需反变换为狗局部坐标
+    // 例外：Map/ServerCoord=local —— 服务端下发的本来就是局部坐标，不做反变换。
+    // 默认 map（2026-11-23 现场实测确认：UIEDC 下发的就是终端上报的地图坐标）。
+    double targetX = cmd.x;
+    double targetY = cmd.y;
+    if (_map.isActive() && !_map.params().serverLocalCoord)
+        _map.toLocal(cmd.x, cmd.y, 0.0, &targetX, &targetY, nullptr);
+    // 服务端原值与局部值分开打，避免把局部坐标误读成"服务端下发值"
+    qInfo().noquote()
+        << QStringLiteral("[Nav] 下发单点 task%1：服务端(%2, %3) → 局部(%4, %5) %6")
+              .arg(cmd.taskId)
+              .arg(cmd.x, 0, 'f', 2).arg(cmd.y, 0, 'f', 2)
+              .arg(targetX, 0, 'f', 2).arg(targetY, 0, 'f', 2)
+              .arg((_map.isActive() && !_map.params().serverLocalCoord)
+                   ? QStringLiteral("[map→local]")
+                   : QStringLiteral("[原样]"));
+
+    // wasActive/taskId/softArrived 必须在 start() 之前取，否则拿到的是新任务。
+    const bool wasActive = _navigator.isActive();
+    const quint32 prevTaskId = _navigator.taskId();
+    const bool prevSoftArrived = _navigator.isSoftArrived();
+
+    // 【近目标去重】新任务目标与在途任务目标相距 <1.00m 时，不接受新任务，
+    // 继续执行旧任务：不改任务号、不重启导航、不重设阶段。
+    // 服务端已按同一口径（目标变化不足 1m 不重复下发）做了拦截，这里是第二道保险，
+    // 避免上游偶尔抖动时把在途任务打断、让狗原地再转一遍。
+    if (wasActive && prevTaskId != 0 && !prevSoftArrived)
+    {
+        const double dxSame = targetX - _navigator.targetLocalX();
+        const double dySame = targetY - _navigator.targetLocalY();
+        const double sameDist = std::sqrt(dxSame * dxSame + dySame * dySame);
+        const double sameTol = 1.00;
+        if (sameDist < sameTol)
+        {
+            qInfo().noquote()
+                << "[Main] 忽略 task" << cmd.taskId << "：与在途 task"
+                << prevTaskId << "目标只差" << QString::number(sameDist, 'f', 2)
+                << "m（<" << sameTol << "m）→ 继续执行旧任务";
+            return;
+        }
+    }
 
     // 停掉速度直控，切导航
     _host.exitVelocityMode(true);
@@ -146,24 +218,18 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
     // 狗 update 下一拍就按新目标算 headingErr → 输出新方向 → 无缝变向继续走。
     // 这样服务器可以在"快到 A 点时"提前下发任务 B，无需等到达判定 + feedback 往返。
     // 旧任务由下面的 MR_CANCELLED 单独结束，不继承 ARRIVED/FAILED 语义。
-    // wasActive/taskId/softArrived 必须在 start() 之前取，否则拿到的是新任务。
-    // 地图坐标启用时服务器下发的是地图坐标，需反变换为狗局部坐标
-    double targetX = cmd.x;
-    double targetY = cmd.y;
-    if (_map.isActive())
-        _map.toLocal(cmd.x, cmd.y, 0.0, &targetX, &targetY, nullptr);
-
-    const bool wasActive = _navigator.isActive();
-    const quint32 prevTaskId = _navigator.taskId();
-    const bool prevSoftArrived = _navigator.isSoftArrived();
     _navigator.start(cmd.taskId, targetX, targetY, maxSpeed, arriveRadius, cmd.timeoutMs);
 
     // 被抢占的旧任务补一条结束事件：狗不停车，所以这条只表示"旧任务不再执行"。
     // 软到达（已发过 MR_ARRIVED）的旧任务不再补发，避免同一任务两次结束。
-    if (wasActive && prevTaskId != 0 && prevTaskId != cmd.taskId && !prevSoftArrived)
+    // 旧任务若还卡在"等到点锚点再报 ARRIVED"的窗口里，按取消收尾（held=true），
+    // 避免新任务已开跑之后才冒出旧任务的迟到到达。
+    if (prevTaskId != 0 && prevTaskId != cmd.taskId)
     {
-        _report.publishFeedback(prevTaskId, DogProtocol::MR_CANCELLED,
-                                QStringLiteral("被 task %1 抢占").arg(cmd.taskId));
+        const QString why = QStringLiteral("被 task %1 抢占").arg(cmd.taskId);
+        const bool held = _host.cancelPendingArrive(prevTaskId, why);
+        if (wasActive && !prevSoftArrived && !held)
+            _report.publishFeedback(prevTaskId, DogProtocol::MR_CANCELLED, why);
     }
 
     _report.publishFeedback(cmd.taskId, DogProtocol::MR_ACCEPTED,
@@ -183,6 +249,214 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
                .arg(targetY, 0, 'f', 2);
 }
 
+// ============================================================
+// 整段路径指令（MSG_MOVE_PATH_CMD）
+//
+// 与 MoveCmd 的区别：MoveCmd 一次只给一个点，走完就停、等下一拍；
+// 本指令一次给整条航迹，终端自己按点推进：
+//   - 中间航点：距离 < passRadius 或已越过 → 切下一点，不停车；
+//   - 换点转角 > Nav/PathTurnStopDeg → 停一次原地转正（Phase_Align）；
+//   - 末点：按 arriveRadius 判到达，到达停车并回 MR_ARRIVED。
+// 坐标口径与 MoveCmd 一致：地图启用时下发的是地图坐标。
+// ============================================================
+void CommandRouter::handleMovePathCmd(const QByteArray &body)
+{
+    QDataStream in(body);
+    in.setVersion(QDataStream::Qt_5_12);
+    DogProtocol::MovePathCmd cmd;
+    in >> cmd;
+    if (in.status() != QDataStream::Ok)
+    {
+        qWarning() << "[Main] MovePathCmd 解析失败";
+        return;
+    }
+    if (cmd.xs.isEmpty() || cmd.xs.size() != cmd.ys.size())
+    {
+        _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                                QStringLiteral("路径指令非法（点数=%1）")
+                                    .arg(cmd.xs.size()));
+        return;
+    }
+
+    // ---- 启动静默期：丢掉"上一次会话遗留在 MQ 上的旧任务" ----
+    // UIEDC 以 retained 消息发任务，终端一订阅 broker 就立刻收到旧任务，
+    // 现场表现是"程序一启动狗自己就走了"。启动后 StartupIgnoreMs 内一律不执行。
+    {
+        const qint64 elapsedMs = QDateTime::currentMSecsSinceEpoch() - _bootMs;
+        const qint64 ignoreMs = _cfg.navParams.startupIgnoreMs;
+        if (ignoreMs > 0 && elapsedMs < ignoreMs)
+        {
+            if (!_startupIgnoreLogged)
+            {
+                _startupIgnoreLogged = true;
+                qInfo().noquote()
+                    << QStringLiteral("[Main] 启动静默期 %1ms 内收到路径 task%2（启动后 %3ms）"
+                                      "→ 视为上一次会话的残留任务，丢弃不执行")
+                           .arg(ignoreMs).arg(cmd.taskId).arg(elapsedMs);
+            }
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                                    QStringLiteral("启动静默期内不执行（残留任务）"));
+            return;
+        }
+    }
+    if (!dogReadyForTask())
+    {
+        _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                                QStringLiteral("机器狗未连接"));
+        return;
+    }
+    if (!_controlAcquired)
+    {
+        _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                                QStringLiteral("未取得SDK控制权"));
+        return;
+    }
+
+    // ---- 地图参考闸门（整段路径）----
+    // 同单点移动：参考未建立时 needMapToLocal 为假，服务端地图坐标会被当局部坐标
+    // 整段搬进导航，轨迹整体偏移一个原点平移，且航向基准还是狗端自漂值。
+    {
+        const bool mapRefRequired = _cfg.mapRequireReference
+                                    && _map.params().enabled
+                                    && !_map.params().serverLocalCoord;
+        if (mapRefRequired && !_map.isActive())
+        {
+            qWarning().noquote() << QStringLiteral(
+                "[Main] 拒绝路径任务 task%1（%2 点，终点(%3, %4)）："
+                "地图参考未建立（差分自动标定未完成），坐标无法换算：等参考建立后请重发")
+                .arg(cmd.taskId).arg(cmd.xs.size())
+                .arg(cmd.xs.isEmpty() ? 0.0 : cmd.xs.last(), 0, 'f', 2)
+                .arg(cmd.ys.isEmpty() ? 0.0 : cmd.ys.last(), 0, 'f', 2);
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                                    QStringLiteral("地图参考未建立（差分自动标定未完成），等参考建立后重发"));
+            return;
+        }
+    }
+    const double maxSpeed = (cmd.maxSpeed > 0.0) ? cmd.maxSpeed
+                                                 : _cfg.navParams.maxLinearSpeed;
+    double arriveRadius = (cmd.arriveRadius > 0.0)
+                              ? cmd.arriveRadius
+                              : _navigator.params().arriveRadiusDefault;
+    // 服务端常下发 1.00m，会把终端 0.4 的默认盖掉，导致每次停在离末点 1m。
+    // 按 Nav/ArriveRadiusMax 钳位（默认 0.5），服务端要更细可给 0.4~0.5。
+    const double arriveMax = _cfg.navParams.arriveRadiusMax;
+    if (arriveMax > 0.0 && arriveRadius > arriveMax)
+        arriveRadius = arriveMax;
+
+    // 地图坐标 → 狗局部坐标
+    // 例外同上：Map/ServerCoord=local（默认）时服务端下发的已经是局部坐标，
+    // 逐个点反变换会把整条路径搬到别的位置上去。
+    const bool needMapToLocal = _map.isActive() && !_map.params().serverLocalCoord;
+    QVector<QPointF> localPts;
+    localPts.reserve(cmd.xs.size());
+    for (int i = 0; i < cmd.xs.size(); ++i)
+    {
+        double lx = cmd.xs.at(i);
+        double ly = cmd.ys.at(i);
+        if (needMapToLocal)
+            _map.toLocal(cmd.xs.at(i), cmd.ys.at(i), 0.0, &lx, &ly, nullptr);
+        localPts.append(QPointF(lx, ly));
+    }
+
+    // 服务端原值与转换后的局部值必须分开打。局部坐标系的数值本来就在 10~20 的量级
+    // （参考局部约 (15.5, 1.5)），而服务端地图坐标在 ±7。只打局部值时，很容易被
+    // 误读成"服务端下发了 8.91"——这个误判已经真实发生过一次。
+    if (!cmd.xs.isEmpty())
+    {
+        const int last = cmd.xs.size() - 1;
+        qInfo().noquote()
+            << QStringLiteral("[Nav] 下发路径 task%1：%2 点 · 服务端首(%3, %4) 末(%5, %6) → 局部首(%7, %8) 末(%9, %10) %11")
+                  .arg(cmd.taskId)
+                  .arg(cmd.xs.size())
+                  .arg(cmd.xs.first(), 0, 'f', 2).arg(cmd.ys.first(), 0, 'f', 2)
+                  .arg(cmd.xs.at(last), 0, 'f', 2).arg(cmd.ys.at(last), 0, 'f', 2)
+                  .arg(localPts.first().x(), 0, 'f', 2).arg(localPts.first().y(), 0, 'f', 2)
+                  .arg(localPts.at(last).x(), 0, 'f', 2).arg(localPts.at(last).y(), 0, 'f', 2)
+                  .arg(needMapToLocal ? QStringLiteral("[map→local]")
+                                      : QStringLiteral("[原样·服务端已是局部坐标]"));
+    }
+
+    const bool wasActive = _navigator.isActive();
+    const quint32 prevTaskId = _navigator.taskId();
+    const bool prevSoftArrived = _navigator.isSoftArrived();
+
+    // 近目标去重：新路径首点与在途目标相距 <1.00m → 不接受，继续执行旧任务
+    // if (wasActive && prevTaskId != 0 && !prevSoftArrived)
+    // {
+    //     const double dxSame = localPts.first().x() - _navigator.targetLocalX();
+    //     const double dySame = localPts.first().y() - _navigator.targetLocalY();
+    //     const double sameDist = std::sqrt(dxSame * dxSame + dySame * dySame);
+    //     if (sameDist < 1.00)
+    //     {
+    //         qInfo().noquote()
+    //             << "[Main] 忽略路径 task" << cmd.taskId << "：首点与在途 task"
+    //             << prevTaskId << "目标只差" << QString::number(sameDist, 'f', 2)
+    //             << "m（<1.00m）→ 继续执行旧任务";
+    //         return;
+    //     }
+    // }
+
+    // 【同终点去重】新路径末点与在途路径末点相距 <1.00m → 视为“同一条任务被
+    // 上游重新截了一段”，不接受。服务端每拍会挤掉已走的前导点，路径“看着变了”，
+    // 若每次接受，狗就每拍被重新指派一次 → 现场走走停停、还会掉头去追旧点。
+    // if (wasActive && prevTaskId != 0 && !prevSoftArrived && _navigator.pathMode())
+    // {
+    //     const double fdx = localPts.last().x() - _navigator.pathFinalLocalX();
+    //     const double fdy = localPts.last().y() - _navigator.pathFinalLocalY();
+    //     const double fDist = std::sqrt(fdx * fdx + fdy * fdy);
+    //     if (fDist < 1.00)
+    //     {
+    //         qInfo().noquote()
+    //             << "[Main] 忽略路径 task" << cmd.taskId << "：末点与在途 task"
+    //             << prevTaskId << "末点只差" << QString::number(fDist, 'f', 2)
+    //             << "m（<1.00m）→ 继续执行旧任务";
+    //         return;
+    //     }
+    // }
+
+    if (localPts == _navigator.getPath())
+    {
+        qInfo().noquote()
+            << "[Main] 忽略路径 task" << cmd.taskId << "：首点与在途 task"
+            << prevTaskId << "继续执行旧任务，任务路径重复";
+        return;
+    }
+
+    _host.exitVelocityMode(true);
+    _navigator.startPath(cmd.taskId, localPts, maxSpeed, arriveRadius,
+                         cmd.passRadius, cmd.timeoutMs);
+
+    if (prevTaskId != 0 && prevTaskId != cmd.taskId)
+    {
+        const QString why = QStringLiteral("被 task %1 抢占").arg(cmd.taskId);
+        const bool held = _host.cancelPendingArrive(prevTaskId, why);
+        if (wasActive && !prevSoftArrived && !held)
+            _report.publishFeedback(prevTaskId, DogProtocol::MR_CANCELLED, why);
+    }
+
+    _report.publishFeedback(cmd.taskId, DogProtocol::MR_ACCEPTED,
+                            QStringLiteral("%1路径 %2 点，末点(%3, %4)")
+                                .arg(_map.isActive() ? QStringLiteral("地图")
+                                                     : QStringLiteral("局部"))
+                                .arg(localPts.size())
+                                .arg(cmd.xs.last(), 0, 'f', 2)
+                                .arg(cmd.ys.last(), 0, 'f', 2));
+    _report.update();
+    qInfo().noquote()
+        << QStringLiteral("[Main] 路径任务启动 task %1%2：%3 点 首点(%4, %5) "
+                          "末点(%6, %7) 限速%8 末点半径%9 过点判据%10")
+               .arg(cmd.taskId)
+               .arg(wasActive ? QStringLiteral("(抢占正在执行的任务)") : QString())
+               .arg(localPts.size())
+               .arg(localPts.first().x(), 0, 'f', 2)
+               .arg(localPts.first().y(), 0, 'f', 2)
+               .arg(localPts.last().x(), 0, 'f', 2)
+               .arg(localPts.last().y(), 0, 'f', 2)
+               .arg(maxSpeed, 0, 'f', 2)
+               .arg(arriveRadius, 0, 'f', 2)
+               .arg(cmd.passRadius, 0, 'f', 2);
+}
+
 void CommandRouter::handleRotateCmd(const QByteArray &body, bool absolute)
 {
     QDataStream in(body);
@@ -194,7 +468,7 @@ void CommandRouter::handleRotateCmd(const QByteArray &body, bool absolute)
         qWarning() << "[Main] RotateCmd 解析失败";
         return;
     }
-    if (!_dog->isConnected())
+    if (!dogReadyForTask())
     {
         _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED, QStringLiteral("机器狗未连接"));
         return;
@@ -209,6 +483,29 @@ void CommandRouter::handleRotateCmd(const QByteArray &body, bool absolute)
     {
         _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED, QStringLiteral("IMU尚未生效"));
         return;
+    }
+
+    // ---- 地图参考闸门（旋转）----
+    // 参考未建立时，下面 L451 的 `_map.isActive()` 为假 → 服务端下发的"地图 yaw"
+    // 会被原样当成"局部 yaw"用（绝对旋转语义直接错位）。
+    // 现场 14:20:43 task 2147916785：服务端要转到地图 0°，终端按局部 0° 算，
+    // 而当时狗真实朝向 −168°（差分），要转 168°；满舵 20s 只转了 26° 就原地
+    // 打滑停住，控制器却还在用自漂 2.6°/s 的航向算 remaining（13°→69° 的偏差），
+    // 永远收敛不了。服务端会重发（14:23:49 同 taskId 在参考建立后一次到位）。
+    {
+        const bool mapRefRequired = _cfg.mapRequireReference
+                                    && _map.params().enabled
+                                    && !_map.params().serverLocalCoord;
+        if (mapRefRequired && !_map.isActive())
+        {
+            qWarning().noquote() << QStringLiteral(
+                "[Main] 拒绝旋转 task%1：地图参考未建立（差分自动标定未完成，约需 9s），"
+                "服务端地图 yaw=%2° 无法换算：等参考建立后请重发")
+                .arg(cmd.taskId).arg(cmd.angleRad * kRadToDeg, 0, 'f', 2);
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                                    QStringLiteral("地图参考未建立（差分自动标定未完成），等参考建立后重发"));
+            return;
+        }
     }
 
     // 绝对旋转：地图坐标启用时 angleRad 为地图 yaw，需转为局部 yaw；
@@ -294,11 +591,30 @@ void CommandRouter::handleMapCalibCmd(const QByteArray &body)
                             QStringLiteral("任务执行中，无法重建地图参考"));
             return;
         }
+        // 差分启用时、差分帧不新鲜 → 直接拒收：差分没到就建参考，原点/零位只能记 0，
+        // 之后整张地图偏一个常量（改不回来）。现场操作是"朝东 → 等差分几帧 → mapreset"。
+        {
+            qint64 rtkAge = -1;
+            if (!_host.rtkFixFresh(&rtkAge))
+            {
+                const QString why = (rtkAge < 0)
+                    ? QStringLiteral("差分帧一帧都还没收到：等差分上报几帧（约 1s）再 mapreset")
+                    : QStringLiteral("差分帧已 %1ms 未更新：先停车等差分恢复再 mapreset").arg(rtkAge);
+                qWarning().noquote() << "[Map] 参考重建被拒绝:" << why;
+                _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED, why);
+                return;
+            }
+        }
         // 参考点用姿态快照（死推算后的局部位置），不是原始 odom：
         // 原始 position 会在行走中整体跳 0.6~3m，用它当参考点会让地图 0 点飘
         const double resetX = _st.valid ? _st.x : static_cast<double>(odom.position[0]);
         const double resetY = _st.valid ? _st.y : static_cast<double>(odom.position[1]);
-        _host.resetMapReference(resetX, resetY, _yaw.yaw());
+        if (!_host.resetMapReference(resetX, resetY, _yaw.yaw()))
+        {
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                            QStringLiteral("差分未就绪，地图参考未建立（等差分上报几帧再试）"));
+            return;
+        }
         qInfo().noquote() << "[Map] 参考已重建（当前点=O点 朝向=0°正东）:" << _map.describe();
         // 从这里开始进入"走一段、标一次"的行程监控，直到 mapline/MAPCHECK 收尾
         _host.beginLineTrace();
@@ -396,10 +712,26 @@ void CommandRouter::handleMapCalibCmd(const QByteArray &body)
     }
 }
 
+// 任务准入判据（现场口径）：状态包停推 ≠ 失联。
+// 狗端 SDK 状态推流会被遥控流挤掉 3~7s，这段时间差分（MQ）一直正常、控制道也能下发，
+// 若按 isConnected() 一律拒收，服务端看到的是"任务被拒"，现场看到的是"发了任务狗不动"。
+// 所以只要控制权还在、位姿快照有效、且离硬失联容差还有余量，就照常接任务。
+bool CommandRouter::dogReadyForTask() const
+{
+    if (_dog->isConnected())
+        return true;
+    if (!_controlAcquired || !_st.valid)
+        return false;
+    if (_cfg.navDogSilenceLostMs <= 0)
+        return true;
+    const qint64 now = nowMs();
+    const qint64 silence = (_st.ms > 0) ? (now - _st.ms) : 0;
+    return silence <= static_cast<qint64>(_cfg.navDogSilenceLostMs);
+}
+
 void CommandRouter::rejectVelocityCmd(const QString &reason)
 {
-    const qint64 now = nowMs();
-    // 同一原因 2s 内只打一行、只回一次拒绝；中间的帧静默计数
+    const qint64 now = nowMs();    // 同一原因 2s 内只打一行、只回一次拒绝；中间的帧静默计数
     if (_lastVelRejectMs != 0 && (now - _lastVelRejectMs) < 2000)
     {
         ++_velRejectCount;
@@ -469,7 +801,36 @@ void CommandRouter::handleStopCmd(const QByteArray &body)
     }
 
     if (_navigator.isActive())
+    {
+        // 【2026-11-24 现场实测】服务端在剩余 0.598m / 0.861m 时就发 StopCmd 换段，
+        // 而终端判到达是 0.50m —— 每段都被提前掐掉，表现就是"任务没执行完就停车"。
+        // 快到点（≤StopCmdFinishRadius）时不照 stop 执行，让它按自己的到达半径走完；
+        // 走完自然发 MR_ARRIVED，服务端拿到结果再做下一段规划。
+        const double remain = _navigator.remainingDist();
+        const double finishRadius = 1.20;
+        // 急停永远不豁免，只有"普通停止 + 快到了"才走完
+        if (!cmd.emergency && remain <= finishRadius)
+        {
+            qInfo().noquote()
+                << QStringLiteral("[Main] 收到 StopCmd 但剩余仅%1m（≤%2m）"
+                                  "→ 不取消，走完当前段再报到达")
+                       .arg(remain, 0, 'f', 2)
+                       .arg(finishRadius, 0, 'f', 2);
+            return;
+        }
+        qInfo().noquote()
+            << QStringLiteral("[Main] 收到 StopCmd（急停=%1）→ 取消在跑 task%2（剩余%3m）")
+                   .arg(cmd.emergency ? QStringLiteral("是") : QStringLiteral("否"))
+                   .arg(_navigator.taskId())
+                   .arg(remain, 0, 'f', 2);
         _host.cancelActiveTask(DogProtocol::MR_FAILED, QStringLiteral("服务器停止指令"));
+    }
+    else
+    {
+        qInfo().noquote()
+            << QStringLiteral("[Main] 收到 StopCmd（急停=%1），当前无在跑任务")
+                   .arg(cmd.emergency ? QStringLiteral("是") : QStringLiteral("否"));
+    }
 
     if (cmd.emergency)
     {

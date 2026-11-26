@@ -7,6 +7,7 @@
 using DogProtocol::radStd;
 
 static const double PI = 3.14159265358979323846;
+static constexpr double kRad2Deg = 57.29577951308232;   // rad→deg 全文件共用
 
 Navigator::Navigator(QObject *parent)
     : QObject(parent)
@@ -39,6 +40,17 @@ double Navigator::applyAxisDeadzone(double v) const
     return v > 0.0 ? _params.minAxisOut : -_params.minAxisOut;
 }
 
+double Navigator::applyAxisDeadzoneTurn(double v) const
+{
+    // 转向轴用更低的门限：0.22 会把"想修正 3°"的舵量放大成"转 20°"，
+    // 直线上表现为左右摆头、轨迹呈锯齿。转向本身灵敏度高，0.06 足够驱动。
+    if (std::fabs(v) < 1e-4)
+        return 0.0;
+    if (std::fabs(v) >= _params.minAxisOutTurn)
+        return v;
+    return v > 0.0 ? _params.minAxisOutTurn : -_params.minAxisOutTurn;
+}
+
 // ============================================================
 // 统一速度平滑出口：两种模式只在这里区分
 // - Cruise：硬切，直接返回 vDesRaw；更新 _vDesPrev/时间戳让 Profile 模式不炸
@@ -57,9 +69,13 @@ double Navigator::smoothVDes(double vDesRaw, qint64 now)
     _lastUpdateMs = now;
 
     double vDesSmoothed;
-    if (_params.speedMode == SpeedMode_Cruise)
+    if (_params.speedMode == SpeedMode_Cruise || _alignCreepActive)
     {
-        // 匀速硬切：vDesRaw 想变多少就变多少
+        // 匀速硬切：vDesRaw 想变多少就变多少。
+        // 原地对准/换点转正同样硬切：creep 前进量本来就压在腿足的 walk 门限上，
+        // 再按 maxAccel(1.5) 从 0 爬坡，前 3 拍只有 0.075~0.11m/s，
+        // 狗端进不了 walk 步态 → 转向轴打满 0.727 也只是原地打滑
+        // （现场实证：12s 只转 26.6°，而 `机体系速度 vx 0.00`）。
         vDesSmoothed = vDesRaw;
     }
     else  // SpeedMode_Profile
@@ -74,10 +90,159 @@ double Navigator::smoothVDes(double vDesRaw, qint64 now)
     return vDesSmoothed;
 }
 
+void Navigator::startPath(quint32 taskId, const QVector<QPointF> &localPoints,
+                          double maxSpeed, double arriveRadius, double passRadius,
+                          qint64 timeoutMs)
+{
+    if (localPoints.isEmpty())
+    {
+        qWarning() << "[Navigator] 整段路径为空，忽略 task" << taskId;
+        return;
+    }
+
+    // 复用点对点导航的全部状态初始化，然后把目标换成路径首点
+    start(taskId, localPoints.first().x(), localPoints.first().y(),
+          maxSpeed, arriveRadius, timeoutMs);
+
+    _pathMode = true;
+    _path = localPoints;
+    _pathIdx = 0;
+    _passRadius = (passRadius > 0.0) ? passRadius : _params.pathPassRadius;
+    // 首帧 update() 拿到真实位姿后裁掉“已经走过的前导点”
+    _pathTrimPending = true;
+    _remainingDist = pathRemainingDist(_path.first().x(), _path.first().y());
+
+    qInfo().noquote() << QStringLiteral(
+        "[Navigator] 启动路径任务 %1：%2 点 首点(%3, %4) 末点(%5, %6) "
+        "限速%7 末点半径%8 过点判据%9 超时%10ms")
+        .arg(taskId)
+        .arg(_path.size())
+        .arg(_path.first().x(), 0, 'f', 2).arg(_path.first().y(), 0, 'f', 2)
+        .arg(_path.last().x(), 0, 'f', 2).arg(_path.last().y(), 0, 'f', 2)
+        .arg(_maxSpeed, 0, 'f', 2).arg(_arriveRadius, 0, 'f', 2)
+        .arg(_passRadius, 0, 'f', 2).arg(_timeoutMs);
+}
+
+double Navigator::pathRemainingDist(double localX, double localY) const
+{
+    if (!_pathMode || _path.isEmpty())
+        return 0.0;
+
+    const int last = _path.size() - 1;
+    const int idx = qBound(0, _pathIdx, last);
+    double sum = std::hypot(_path.at(idx).x() - localX,
+                            _path.at(idx).y() - localY);
+    for (int i = idx; i < last; ++i)
+    {
+        sum += std::hypot(_path.at(i + 1).x() - _path.at(i).x(),
+                          _path.at(i + 1).y() - _path.at(i).y());
+    }
+    return sum;
+}
+
+bool Navigator::advancePath(double localX, double localY, double localYaw, bool &turned)
+{
+    turned = false;
+    (void)localYaw;   // 转正判据已改用路径夹角，不再依赖当前朝向
+    if (!_pathMode)
+        return false;
+
+    bool advanced = false;
+    while (_pathIdx + 1 < _path.size())
+    {
+        const QPointF &cur = _path.at(_pathIdx);
+        const double d = std::hypot(cur.x() - localX, cur.y() - localY);
+
+        // 过点判据：距离够近，或沿上一段行进方向的投影已经越过该点
+        bool passed = false;
+        if (_pathIdx > 0)
+        {
+            const QPointF &prev = _path.at(_pathIdx - 1);
+            const double segX = cur.x() - prev.x();
+            const double segY = cur.y() - prev.y();
+            // 【距离闸门】投影越界只在"离该点还不算远"时才认。
+            // 原实现纯看投影：狗被定位跳变甩到 1m 开外（现场 [Rtk] 差=1.34m/92.3°、
+            // 偏移=冻结(残差1.26m)）时，横向偏移也会让投影为正 → 立刻切点，
+            // 而下一个点方位角在狗身后 → PP 掉头，于是 dist 0.57→1.05→1.59→1.97
+            // 一路走远，位姿一跳回来又切下一代点 → 观感"走过终点又回头"。
+            // 加 0.80m 闸门（> _passRadius 0.40，不影响正常短段切点）。
+            const double passedGate = qMax(_passRadius, 0.80);
+            passed = (d <= passedGate)
+                     && (((localX - cur.x()) * segX
+                          + (localY - cur.y()) * segY) >= 0.0);
+        }
+        if (!(d <= _passRadius || passed))
+            break;
+
+        ++_pathIdx;
+        advanced = true;
+        const QPointF &nxt = _path.at(_pathIdx);
+        _targetX = nxt.x();
+        _targetY = nxt.y();
+        _softArrivedReported = false;
+
+        // 转正判据：用"两段路径的夹角"，不是"当前朝向 vs 下一点方位角"。
+        // 后者会被走偏污染——狗被推到一侧时方位角凭空变大，现场出现过
+        // 矩形直角被判成 144.5° 的假掉头，结果每条边都停一次。
+        // 路径夹角只取决于下发航点本身，与狗当时偏多少无关。
+        // _pathIdx==1（起点后的第一次换点）没有上一段，取 0 = 不停车直接切。
+        double dYaw = 0.0;
+        if (_pathIdx >= 2)
+        {
+            const QPointF &pp = _path.at(_pathIdx - 2);
+            const QPointF &cc = _path.at(_pathIdx - 1);
+            const double d1x = cc.x() - pp.x();
+            const double d1y = cc.y() - pp.y();
+            const double d2x = _targetX - cc.x();
+            const double d2y = _targetY - cc.y();
+            if (std::hypot(d1x, d1y) > 1e-6 && std::hypot(d2x, d2y) > 1e-6)
+                dYaw = std::fabs(radStd(std::atan2(d2y, d2x) - std::atan2(d1y, d1x)));
+        }
+        // 现场口径：移动期间不停车；只有"到下一个点的转向角过大"
+        // （两段路径夹角过小、需要大角度掉头）时，才停一次转正再继续导航。
+        // 其余换点直接切。PurePursuit 下同样生效——brakeScale 只负责小转角
+        // 的平滑降速，压不住 90° 以上的掉头。
+        const bool needStop = (dYaw > _params.pathTurnStopRad);
+        if (needStop)
+        {
+            // 大转角：停一次，原地（带 creep，四足 v=0 原地转打滑最严重）
+            // 转正后再走，由 _pathTurnAlign 压速 + PD 对准，误差回到容差即交还。
+            _phase = Phase_Align;
+            _vDesPrev = 0.0;
+            _pathTurnAlign = true;
+            _pathTurnAlignMs = QDateTime::currentMSecsSinceEpoch();
+            turned = true;
+            qInfo().noquote() << QStringLiteral(
+                "[Navigator] 换点 %1/%2 (%3, %4)：转角 %5° > %6°，停车转正")
+                .arg(_pathIdx).arg(_path.size())
+                .arg(_targetX, 0, 'f', 2).arg(_targetY, 0, 'f', 2)
+                .arg(dYaw * kRad2Deg, 0, 'f', 1)
+                .arg(_params.pathTurnStopRad * kRad2Deg, 0, 'f', 1);
+        }
+        else
+        {
+            qInfo().noquote() << QStringLiteral(
+                "[Navigator] 换点 %1/%2 (%3, %4)：转角 %5° ≤ %6°，不停车直接切")
+                .arg(_pathIdx).arg(_path.size())
+                .arg(_targetX, 0, 'f', 2).arg(_targetY, 0, 'f', 2)
+                .arg(dYaw * kRad2Deg, 0, 'f', 1)
+                .arg(_params.pathTurnStopRad * kRad2Deg, 0, 'f', 1);
+        }
+    }
+    return advanced;
+}
+
 void Navigator::start(quint32 taskId, double localX, double localY,
                       double maxSpeed, double arriveRadius, qint64 timeoutMs)
 {
     _taskId = taskId;
+    // 点对点任务：清掉整段路径状态，避免沿用上一条路径的航点下标
+    _pathMode = false;
+    _path.clear();
+    _pathIdx = 0;
+    _pathTurnAlign = false;
+    _pathTurnAlignMs = 0;
+    _pathTrimPending = false;
     _targetX = localX;
     _targetY = localY;
     // 速度/到达半径：采用调用方传入的服务端下发值；
@@ -102,9 +267,16 @@ void Navigator::start(quint32 taskId, double localX, double localY,
     }
     _lastFwdJoy = 0.0;
     _turnDirLock = 0;
+    // 新任务不沿用上一段的位置/航向连续性状态：首帧只建立基准，不做穿越/跳变判定
+    _prevPosValid = false;
+    _navYawValid = false;
+    _navYawLastMs = 0;
     _stuckSinceMs = 0;
     _stuckAlign = false;
     _phase = Phase_Align;  // 先对准
+    _alignStartLogged = false;
+    _alignDoneLogged = false;
+    _alignCreepActive = false;
     qInfo() << "[Navigator] 启动任务" << taskId
             << QString("目标(%1, %2) 限速%3 到达半径%4 超时%5ms SpeedMode=%6 SteeringMode=%7")
                .arg(localX, 0, 'f', 2).arg(localY, 0, 'f', 2)
@@ -123,10 +295,27 @@ void Navigator::startRotate(quint32 taskId, double currentYaw, double angleRad,
     _rotateDelta = angleRad;
     _rotateAccum = 0.0;
     _rotatePrevRawYaw = currentYaw;
+    _rotDbgPrevYaw = currentYaw;
+    // 跳变抑制的基准：新任务从"这一帧的原始 yaw"起算，不带上一任务的平滑状态
+    _rotSmoothYaw = currentYaw;
+    _rotSmoothValid = true;
+    _rotLastMs = 0;
+    _rotDirLock = 0;
+    // 旋转任务不参与直行用的位置/航向连续判定
+    _prevPosValid = false;
+    _navYawValid = false;
+    _navYawLastMs = 0;
     _rotateMaxTurnRate = maxTurnRate > 0.0
         ? qMin(maxTurnRate, _params.maxTurnRate) : _params.maxTurnRate;
     _rotateTolerance = toleranceRad > 0.0
         ? toleranceRad : _params.headingToleranceRad;
+    // 服务端常把容差下发成 20°，现场 task15 差 17.28° 就判"到位"（8 毫秒完成）。
+    // 单条旋转命令按上限钳到 3°，否则 rotateTo 基本等于什么都不做。
+    {
+        const double tolMax = _params.rotateToleranceMaxDeg * PI / 180.0;
+        if (tolMax > 0.0 && _rotateTolerance > tolMax)
+            _rotateTolerance = tolMax;
+    }
     _timeoutMs = timeoutMs;
     _startMs = QDateTime::currentMSecsSinceEpoch();
     _remainingDist = 0.0;
@@ -144,20 +333,75 @@ void Navigator::startRotate(quint32 taskId, double currentYaw, double angleRad,
 
 void Navigator::updateRotation(double localYaw, double yawRate, qint64 now)
 {
+    // ============================================================
+    // 【航向跳变抑制】—— 只作用于旋转，不改其他环节的 yaw 口径
+    //
+    // 现场 08:01 那批（差分已自动标定、turnJoy 满舵 1.000、单次可达 58°/s）：
+    //   task 650  rawYaw 100.77 → 111.17 → 102.45 → 105.48 → 123.32
+    //   task 653  rawYaw 127.87 → 103.12 → 80.38 → 127.93 → 78.52
+    // 单帧跳 20~48°，物理上不可能（58°/s × 200ms ≈ 11.6°）。remaining 跟着乱跳，
+    // P 项符号来回翻，狗就原地左右拧 —— 现场描述"只有狗头来回转"。
+    //
+    // 这里不丢帧（差分仍是真值来源），只是"这一帧的绝对值不可信 → 用上一帧
+    // 可信值 + 陀螺增量预测"。旋转只有 3~10s，陀螺零偏(0.2°/s)带来的累计误差
+    // 远小于 25° 的跳变噪声，末端容差 5° 足够盖住。
+    // 门限 = max(12°, |yawRate|*dt*1.5 + 3°)，正常转 58°/s 时门限 ≈ 12.4°，不误伤。
+    // ============================================================
+    double yaw = localYaw;
+    bool yawGated = false;
+    if (_rotSmoothValid && _rotLastMs > 0)
+    {
+        const qint64 dtMs = now - _rotLastMs;
+        if (dtMs > 0 && dtMs < 500)
+        {
+            const double dtSec = dtMs / 1000.0;
+            const double predYaw = radStd(_rotSmoothYaw + yawRate * dtSec);
+            const double stepAbs = std::fabs(radStd(localYaw - _rotSmoothYaw));
+            const double gate = qMax(12.0 * PI / 180.0,
+                                     std::fabs(yawRate) * dtSec * 1.5 + 3.0 * PI / 180.0);
+            if (stepAbs > gate)
+            {
+                yaw = predYaw;
+                yawGated = true;
+            }
+        }
+    }
+    _rotLastMs = now;
+    _rotSmoothYaw = yaw;
+    _rotSmoothValid = true;
+
     double remaining = 0.0;
     if (_rotateAbsolute)
     {
-        remaining = radStd(_rotateTargetYaw - localYaw);
+        remaining = radStd(_rotateTargetYaw - yaw);
+        // ============================================================
+        // 【±180° 方向锁】radStd 把误差归一化到 (-π, π]，目标恰好在对侧时
+        // 剩余角会在 ±π 处翻符号，turnJoy 随之从 -1 跳到 +1，狗原地左右拧。
+        // 与移动阶段 _turnDirLock 同一口径：|剩余|>170° 时锁定初始方向，
+        // 并把剩余角连续展开，转到 |剩余|<90° 后解除。
+        // ============================================================
+        if (std::fabs(remaining) > 170.0 * PI / 180.0)
+        {
+            if (_rotDirLock == 0)
+                _rotDirLock = (remaining > 0.0) ? 1 : -1;
+        }
+        else if (std::fabs(remaining) < 90.0 * PI / 180.0)
+        {
+            _rotDirLock = 0;
+        }
+        if (_rotDirLock > 0 && remaining < 0.0)
+            remaining += 2.0 * PI;
+        else if (_rotDirLock < 0 && remaining > 0.0)
+            remaining -= 2.0 * PI;
     }
     else
     {
-        _rotateAccum += radStd(localYaw - _rotatePrevRawYaw);
+        _rotateAccum += radStd(yaw - _rotatePrevRawYaw);
         remaining = _rotateDelta - _rotateAccum;
     }
-    _rotatePrevRawYaw = localYaw;
+    _rotatePrevRawYaw = yaw;
     _remainingDist = 0.0;
 
-    constexpr double kRad2Deg = 57.29577951308232;
     const QString modeText = _rotateAbsolute ? QStringLiteral("绝对旋转")
                                              : QStringLiteral("相对旋转");
     if (std::fabs(remaining) <= _rotateTolerance)
@@ -187,15 +431,40 @@ void Navigator::updateRotation(double localYaw, double yawRate, qint64 now)
         const double slowLimit = qMin(_rotateMaxTurnRate, _params.alignSlowMaxTurnRate);
         turnRate = clamp(turnRate, -slowLimit, slowLimit);
     }
-    double turnJoy = clamp(turnRate / _params.joyTurnScale, -1.0, 1.0);
-    turnJoy = applyAxisDeadzone(turnJoy);
+    double turnJoy = clamp(turnRate / _params.rotateTurnScale, -1.0, 1.0);
+
+    // ---- 起转补偿（腿足静摩擦）----
+    // 现场 2026-11-25 13:40：剩余 8.4°、turnJoy 只有 0.06 连发数秒，rawYaw 只挪 5°，
+    // 观感就是"转向不动"。腿足静止时 0.06 舵量推不动，必须给到 0.5 量级才起得来。
+    // 条件：还剩一段角度（> rotateKickBandDeg）、狗还没转起来（|yawRate| < 25°/s）、
+    //       当前舵量小于起转下限 → 抬到 rotateKickJoy。
+    // 一旦转起来（yawRate 上来）就不再抬，交回 P+D 收尾，避免冲过容差反复摆。
+    if (_params.rotateKickJoy > 0.0
+        && std::fabs(remaining) > (_params.rotateKickBandDeg * PI / 180.0)
+        && std::fabs(yawRate) < (25.0 * PI / 180.0)
+        && std::fabs(turnJoy) < _params.rotateKickJoy)
+    {
+        turnJoy = (remaining >= 0.0 ? 1.0 : -1.0) * _params.rotateKickJoy;
+    }
+
+    // 旋转轴用转向死区（0.06 量级），不能用前进轴的 0.22 —— 0.22 会把小角度
+    // 修正强行放大成 0.22 舵量，贴到容差带里就是来回摆。
+    turnJoy = applyAxisDeadzoneTurn(turnJoy);
 
     if (_params.debugLog && now - _dbgLastMs >= 200)
     {
         _dbgLastMs = now;
+        // 方向自检：最近一帧 rawYaw 的实际变化方向 vs 指令方向。
+        // 现场 15:25:41 出现过 turnJoy=+1.000（要求航向增大）而 rawYaw 从 -167°
+        // 一路减小到 -178° —— 要么轴符号反，要么狗正被另一个下发源（仿真器
+        // SimDownlink 也用 1/2/3 的任务号发旋转）同时控制。留这一列用来区分这两者。
+        const double rawDYaw = radStd(localYaw - _rotDbgPrevYaw) * kRad2Deg;
+        _rotDbgPrevYaw = localYaw;
+        const bool dirOk =
+            (std::fabs(rawDYaw) < 0.5) ? true : (rawDYaw * turnJoy > 0.0);
         qInfo().noquote() << QStringLiteral(
             "[NvRot] task=%1 mode=%2 rawYaw=%3° command=%4° accum=%5° "
-            "remaining=%6° yawRate=%7°/s turnJoy=%8")
+            "remaining=%6° yawRate=%7°/s turnJoy=%8 dYaw=%9° 方向%10%11")
             .arg(_taskId)
             .arg(modeText)
             .arg(localYaw * kRad2Deg, 0, 'f', 2)
@@ -203,10 +472,26 @@ void Navigator::updateRotation(double localYaw, double yawRate, qint64 now)
             .arg(_rotateAccum * kRad2Deg, 0, 'f', 2)
             .arg(remaining * kRad2Deg, 0, 'f', 2)
             .arg(yawRate * kRad2Deg, 0, 'f', 2)
-            .arg(turnJoy, 0, 'f', 3);
+            .arg(turnJoy, 0, 'f', 3)
+            .arg(rawDYaw, 0, 'f', 2)
+            .arg(dirOk ? QStringLiteral("一致") : QStringLiteral("【反了】"))
+            .arg(yawGated
+                     ? QStringLiteral(" 跳变抑制→用%1°").arg(yaw * kRad2Deg, 0, 'f', 2)
+                     : QString());
     }
 
-    emit remoteCommand(0.0, turnJoy);
+    // 原地旋转时前进量给一个微量 creep，别给 0：现场实测 forward=0、turn=0.727
+    // 连发 20 秒，狗只转了不到 1°（15:05:17→15:05:23），而同参数前一段 6 秒转了
+    // 53.8°。狗端在"只有转向轴有值"时容易不进 walk / 停在下限步态，
+    // 给 0.05 的前进量让它保持 walk。
+    // 分档：起转用 rotateCreepFwd(0.25) 保证进 walk；陀螺角速度已经起来后
+    // 收到 rotateCreepHoldFwd(0.22，仍高于 SetRemote 的 0.2 丢弃门限)，
+    // 减少"转起来还在满速往前走"造成的位移（转 90° 会走 0.6m+）。
+    const double creep =
+        (std::fabs(yawRate) > (20.0 * PI / 180.0))
+            ? qMin(_params.rotateCreepFwd, _params.rotateCreepHoldFwd)
+            : _params.rotateCreepFwd;
+    emit remoteCommand(creep, turnJoy);
 }
 
 void Navigator::cancel()
@@ -214,6 +499,11 @@ void Navigator::cancel()
     if (_phase == Phase_Idle)
         return;
     finishHard(DogProtocol::MR_FAILED, QStringLiteral("任务被取消"));
+}
+
+QVector<QPointF> Navigator::getPath()
+{
+    return _path;
 }
 
 void Navigator::finishHard(DogProtocol::MoveResult result, const QString &message)
@@ -272,15 +562,38 @@ void Navigator::applyArriveDecay(double &vDes, double dist) const
 // 倒车同样满足上述曲率约束（v 取负，ω 自动反号）。
 // ============================================================
 void Navigator::computePurePursuit(double dx, double dy, double yaw,
-                                   double dist, double &vDesRaw, double &turnRate)
+                                   double dist, double bodyVx,
+                                   double &vDesRaw, double &turnRate,
+                                   double yawRate)
 {
-    // --- 前视距离：随目标巡航速度自适应，且不能超过实际目标距离 ---
-    double ld = _params.ppLookaheadK * _maxSpeed + _params.ppLookaheadMin;
+    // --- 前视距离：按"实测速度"自适应，不能用限速 ---
+    // 之前用的是 _maxSpeed（服务端下发的限速）。限速 2.0 而实际只跑 0.75 时，
+    // ld 会算成 K·2.0+min=2.2 再被钳到 1.4，于是每拍都在瞄 1.4m 以外；
+    // 而 1.4m 以 0.75m/s 实际要走 1.9 秒 —— 修正永远滞后半拍，轨迹走成弓。
+    // 现在改为按实测 bodyVx 算，走到多快就瞄多远。
+    const double vRef = qMax(std::fabs(bodyVx), 0.30);
+    double ld = _params.ppLookaheadK * vRef + _params.ppLookaheadMin;
     ld = clamp(ld, _params.ppLookaheadMin, _params.ppLookaheadMax);
-    ld = qMin(ld, qMax(dist, _params.ppLookaheadMin * 0.5));
+    // 短段/末段钳制：前视距离不得超过剩余距离的 80%（下限 0.6m）。
+    // 原写法下限用 ppLookaheadMin(1.5m)：只要 dist<1.5，ld 仍取 1.5，
+    // 前视点落到当前段之外 → 曲率律开始"绕"，2 点路径上表现为收尾画小圆弧。
+    ld = qMin(ld, qMax(dist * 0.80, 0.60));
 
     // --- 目标方位角（局部系，与 yaw 同向）---
     const double alpha = radStd(std::atan2(dy, dx) - yaw);
+
+    // --- 末段（到终点 ≤1.2m）：退出曲率律，直接朝终点低速直进 ---
+    // 曲率律在末段只会让轨迹绕（前视点被压到 0.6m 以下，ω=2v sinα/ld 增益极高），
+    // 2 点路径上表现为最后 1m 画一小段圆弧。改用航向 P 直进，末段走直线。
+    if (dist <= 1.20)
+    {
+        const double vEnd = qMin(_maxSpeed, qMax(_params.minCreepSpeed, dist * 1.5));
+        const bool revEnd = _params.allowBackward && std::fabs(alpha) > (PI / 2.0);
+        vDesRaw = revEnd ? -vEnd : vEnd;
+        turnRate = clamp(_params.kpHoldYaw * alpha - _params.kdAlign * yawRate,
+                         -_params.ppTurnRateMax, _params.ppTurnRateMax);
+        return;
+    }
 
     // --- 正后方且禁止倒车：曲率律会退化成"sinα≈0 → ω≈0 → 一直往前跑"，
     //     必须先低速转向把目标拉回侧前方，再交给 Pure Pursuit ---
@@ -297,9 +610,19 @@ void Navigator::computePurePursuit(double dx, double dy, double yaw,
     // --- 可达曲率反解线速度上限：ω = 2·v·|sinα|/Ld ≤ ωmax ---
     double vMaxCurv = _maxSpeed;
     if (absSin > 1e-3)
-        vMaxCurv = _params.maxTurnRate * ld / (2.0 * absSin);
+        vMaxCurv = _params.ppTurnRateMax * ld / (2.0 * absSin);
 
     double vNom = qMin(_maxSpeed, vMaxCurv);
+
+    // --- 连续收油：曲率反解只保证 ω 不超限，但当 ld 被"到目标距离"压短时，
+    //     临界角会低到十几度（v=2.0 / ωmax=0.8 / ld=1.2 → asin(0.24)=13.9°），
+    //     超过就"满舵 + 满速"，转弯半径 v/ω=2.5m，比目标距离还大，只能绕圈。
+    //     这里再按 |sinα| 线性收油，让大偏差必然降速：
+    //     α=30° → ×0.65，α=90° → ×0.30（再被 minCreepSpeed 兜底）。
+    //     与"移动期间不停车"一致：只降速，不输出零速。
+    const double brakeScale = clamp(1.0 - 0.70 * absSin, 0.30, 1.0);
+    vNom = qMin(vNom, _maxSpeed * brakeScale);
+
     if (vNom < _params.minCreepSpeed)
         vNom = qMin(_params.minCreepSpeed, _maxSpeed);  // 至少给个能走起来的速度
 
@@ -308,15 +631,35 @@ void Navigator::computePurePursuit(double dx, double dy, double yaw,
     const double vSigned = reverse ? -vNom : vNom;
 
     turnRate = clamp(2.0 * vSigned * sinA / ld,
-                     -_params.maxTurnRate, _params.maxTurnRate);
+                     -_params.ppTurnRateMax, _params.ppTurnRateMax);
     vDesRaw  = vSigned;
 
-    // --- 大偏差额外收油：接近 90° 时纯曲率约束仍容易甩尾，主动降速 ---
-    if (absSin > 0.85)
+    // --- yawRate 阻尼：抑制"转过头再摆回来"的极限环 ---
+    // 现场 15:02 段 turnJoy 每秒在 ±0.7 之间反复翻转，轨迹画成锯齿。
+    // 纯 P 的曲率律没有阻尼项，腿足响应滞后时会过冲、误差反号、再反向拧。
+    // 这里按实测角速度反向扣一点转向量，等效 PD。
+    if (_params.ppYawDamp > 0.0)
     {
-        const double sign = (vDesRaw >= 0.0) ? 1.0 : -1.0;
-        vDesRaw = sign * qMax(std::fabs(vDesRaw) * 0.6, _params.minCreepSpeed);
+        // 【阻尼项必须先钳位】实测 yawRate 会到 ±45~55°/s（0.79~0.96 rad/s），
+        // 乘 PpYawDamp=0.8 就是 0.70 rad/s —— 单独一项就超过 ppTurnRateMax(0.35)，
+        // 于是 turnRate 完全被 yawRate 噪声支配：turnJoy 逐帧在 ±0.318
+        // （= ppTurnRateMax/joyTurnScale = 0.35/1.1）反号，现场就是"直线往左拐往右拐"。
+        // 钳到 ppTurnRateMax 的一半：阻尼最多占半程，压得住过冲，但不会顶满输出。
+        const double damp = clamp(_params.ppYawDamp * yawRate,
+                                  -_params.ppTurnRateMax * 0.5,
+                                  _params.ppTurnRateMax * 0.5);
+        turnRate = clamp(turnRate - damp,
+                         -_params.ppTurnRateMax, _params.ppTurnRateMax);
     }
+
+    // --- 航向死区：±2° 内的残余误差是定位噪声 ---
+    // 差分 3~4Hz 钉入 + 里程计推进，直线上每 267ms 会有一小段"假偏航"。
+    // 死区里不再让转向轴跟着抖，避免"一帧往左一帧往右"的微摆。
+    if (std::fabs(alpha) < (2.0 * PI / 180.0) && std::fabs(yawRate) < 0.20)
+        turnRate = 0.0;
+
+    // 大偏差额外收油已由上面的 brakeScale 连续处理，不再单独叠一层，
+    // 避免 α>58° 时被双重收油压到只剩 creep、成"走走停停"。
 }
 
 void Navigator::update(double localX, double localY, double localYaw,
@@ -334,12 +677,149 @@ void Navigator::update(double localX, double localY, double localYaw,
     }
 
     // 点到点导航直接使用狗反馈的原始局部 yaw。
-    const double yaw = localYaw;
+    //
+    // 【航向跳变抑制】差分/融合航向单帧会跳 20~55°（物理不可能：60°/s × 200ms
+    // 也只有 12°），目标方位随之摆动，PP 每拍按错的朝向算转向量并左右翻，
+    // 直线走成蛇形、接近终点时还会掉头。这里与旋转阶段同一口径：不丢帧，
+    // 只是这一帧绝对值不可信 → 用上一帧可信 yaw + 陀螺增量预测。
+    // 门限 = max(12°, |yawRate|*dt*1.5 + 3°)，真狗高速转 60°/s 时不误伤。
+    double yaw = localYaw;
+    bool yawGated = false;
+    if (_navYawValid && _navYawLastMs > 0)
+    {
+        const qint64 dtMs = now - _navYawLastMs;
+        if (dtMs > 0 && dtMs < 500)
+        {
+            const double dtSec = dtMs / 1000.0;
+            const double stepAbs = std::fabs(radStd(localYaw - _navYawSmooth));
+            const double gate = qMax(12.0 * PI / 180.0,
+                                     std::fabs(yawRate) * dtSec * 1.5 + 3.0 * PI / 180.0);
+            if (stepAbs > gate)
+            {
+                // 直行期不用满额陀螺外推：yawRate 来自 1Hz 状态包且会卡值
+                // （NavBridge 已有 300ms 时效判定，但 300ms 内仍可能是同一拍的旧值），
+                // 拿它整段积分会把航向越拖越远。这里把外推步长钳在 ±6°：
+                //   · 陀螺可信时（≤20°/s）与满额外推等价（50ms×20°/s = 1°，远小于 6°）；
+                //   · 陀螺卡值/异常时最多贡献 6°，不会让航向跟着噪声跑。
+                // 直行时航向本来就变化慢（ppTurnRateMax=0.35rad/s=20°/s，
+                // 200ms 内最多 4°），6° 的钳位足够宽。
+                const double predStep = clamp(yawRate * dtSec,
+                                              -6.0 * PI / 180.0, 6.0 * PI / 180.0);
+                yaw = radStd(_navYawSmooth + predStep);
+                yawGated = true;
+            }
+        }
+    }
+    _navYawSmooth = yaw;
+    _navYawLastMs = now;
+    _navYawValid = true;
+
+    // ============================================================
+    // 【整段路径·前导点裁剪】服务端整条下发时，path[0] 往往是狗已经走过、
+    // 甚至落在狗身后的点（推演位滞后于真实狗）。用首帧真实位姿把这类前导点
+    // 裁掉，只保留"从狗前方开始"的航点，否则狗会先掉头倒着走一段——
+    // 现场表现就是"刚开始走错路"。
+    // ============================================================
+    if (_pathMode && _pathTrimPending)
+    {
+        _pathTrimPending = false;
+
+        // 现场口径：收到任务时默认"狗就站在 path[0]"，直接从这个点起步追 path[1]。
+        // 否则服务端首点落在狗身后或前方 1~2m 时，狗要先折回去、或先绕到首点，
+        // 观感就是"上个任务走过头了，新任务还得回到刚才的终点再起步"。
+        // 单点任务（纯目标点）不替换，仍按原目标导航。
+        if (_path.size() >= 2)
+            _path[0] = QPointF(localX, localY);
+
+        int skip = 0;
+        while (skip + 1 < _path.size())
+        {
+            const QPointF &a = _path.at(skip);
+            const QPointF &b = _path.at(skip + 1);
+            const double dA = std::hypot(a.x() - localX, a.y() - localY);
+            // 狗相对该点在“该点→下一点”方向上的投影为正 ⇒ 已经越过该点
+            const double proj = (localX - a.x()) * (b.x() - a.x())
+                              + (localY - a.y()) * (b.y() - a.y());
+            if (dA <= _passRadius || proj > 0.0)
+            {
+                ++skip;
+                continue;
+            }
+            break;
+        }
+        if (skip > 0)
+        {
+            _path = _path.mid(skip);
+            _pathIdx = 0;
+            _targetX = _path.first().x();
+            _targetY = _path.first().y();
+            qInfo().noquote() << QStringLiteral(
+                "[Navigator] 裁掉已越过的前导点 %1 个，新首点(%2, %3)，剩余 %4 点")
+                .arg(skip)
+                .arg(_targetX, 0, 'f', 2).arg(_targetY, 0, 'f', 2)
+                .arg(_path.size());
+        }
+    }
+
+    // ============================================================
+    // 【整段路径】先看当前航点是否已经"过点"：过点就前移下标，
+    // 中间点不停车、只换目标；转角过大时置 Phase_Align 停一次转正。
+    // 到达判定只对最后一个航点生效，见下面 isFinalPoint 的门控。
+    // ============================================================
+    bool turnedAtWaypoint = false;
+    if (_pathMode)
+        advancePath(localX, localY, yaw, turnedAtWaypoint);
 
     const double dx = _targetX - localX;
     const double dy = _targetY - localY;
     const double dist = std::sqrt(dx * dx + dy * dy);
-    _remainingDist = dist;
+    const bool isFinalPoint = !_pathMode || (_pathIdx + 1 >= _path.size());
+    _remainingDist = _pathMode ? pathRemainingDist(localX, localY) : dist;
+
+    // 收油衰减的距离：整段路径必须按“到终点”的距离算。
+    // 若沿用 dist（到当前航点），每过一个中间点都会触发减速到 minCreep，
+    // 现场表现就是"走一格慢一下"。
+    double decayDist = dist;
+    if (_pathMode && !_path.isEmpty())
+    {
+        decayDist = std::hypot(_path.last().x() - localX,
+                               _path.last().y() - localY);
+    }
+
+    // ============================================================
+    // 【过点判定】两次采样之间可能直接跨过整个到达圆（差分位置单帧可跳
+    // 0.6~1.7m，而到达半径只有 0.4~0.5m）。只查当前点径向距离会漏判，
+    // 狗冲过终点后目标转到身后 → 掉头再来，现场表现为"跑过又转回来、
+    // 绕几圈到不了"。这里补一条"上一帧→本帧线段是否穿过到达圆"的判定。
+    // 只认擦过终点：当前点离终点超过 3 倍半径按位置野值处理，不判到达。
+    // ============================================================
+    bool crossedTarget = false;
+    // 【单帧位移门限】控制节拍 50ms、最高 2m/s，真实位移 ≤0.1m。而差分单帧
+    // 会跳 0.6~1.7m（本轮日志 48 次 >0.6m、最大 1.74m）——这种"上一帧→本帧"
+    // 的线段本身是野值连线，一旦它穿过到达圆就会误报"已到达"（比漏判更糟：
+    // 狗还在 1m 外，终端已经收工停车）。所以先要求这一帧位移是物理合理的，
+    // 再谈"线段穿圆"。
+    const bool stepSane = _prevPosValid
+                          && std::hypot(localX - _prevX, localY - _prevY) <= 0.60;
+    if (_prevPosValid && stepSane && dist > _arriveRadius
+        && dist <= _arriveRadius * 3.0)
+    {
+        const double sx = localX - _prevX;
+        const double sy = localY - _prevY;
+        const double segLen2 = sx * sx + sy * sy;
+        if (segLen2 > 1e-9)
+        {
+            double t = ((_targetX - _prevX) * sx + (_targetY - _prevY) * sy) / segLen2;
+            t = clamp(t, 0.0, 1.0);
+            const double cx = _prevX + t * sx;
+            const double cy = _prevY + t * sy;
+            if (std::hypot(_targetX - cx, _targetY - cy) <= _arriveRadius)
+                crossedTarget = true;
+        }
+    }
+    _prevX = localX;
+    _prevY = localY;
+    _prevPosValid = true;
 
     // ============================================================
     // 【硬到达】进入 arriveRadius 必须停车。
@@ -347,11 +827,14 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 时间窗，一旦真的走到 arriveRadius（例如 0.5m）就必须停下来，
     // 否则目标点跑到脚下后方位角病态，狗会在原地反复转圈直到超时。
     // ============================================================
-    if (dist <= _arriveRadius)
+    if (isFinalPoint && (dist <= _arriveRadius || crossedTarget))
     {
         finishHard(DogProtocol::MR_ARRIVED,
-                   QStringLiteral("进入到达半径(%1m)，剩余 %2m，已停车")
-                       .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3));
+                   crossedTarget
+                       ? QStringLiteral("线段穿过到达半径(%1m)，剩余 %2m，已停车")
+                             .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
+                       : QStringLiteral("进入到达半径(%1m)，剩余 %2m，已停车")
+                             .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3));
         return;
     }
 
@@ -363,7 +846,7 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 若始终没有新任务，则走到上面的硬到达半径时停车。
     // ============================================================
     const double softRadius = _params.softArriveRadiusMul * _arriveRadius;
-    if (dist <= softRadius && !_softArrivedReported)
+    if (isFinalPoint && dist <= softRadius && !_softArrivedReported)
     {
         _softArrivedReported = true;
         finishSoft(DogProtocol::MR_ARRIVED,
@@ -439,11 +922,10 @@ void Navigator::update(double localX, double localY, double localYaw,
     if (_params.debugLog && now - _dbgLastMs >= 200)
     {
         _dbgLastMs = now;
-        constexpr double kRad2Deg = 57.29577951308232;
         qInfo().noquote() << QStringLiteral(
             "[NvDbg] task=%1 local(%2,%3) yaw=%4° dist=%5m "
             "dxy(%6,%7) targetYaw=%8° headingErr=%9° "
-            "mode=%10 phase=%11 vx=%12 yawRate=%13°/s")
+            "mode=%10 phase=%11 vx=%12 yawRate=%13°/s%14")
             .arg(_taskId)
             .arg(localX, 0, 'f', 2).arg(localY, 0, 'f', 2)
             .arg(yaw * kRad2Deg, 0, 'f', 1)
@@ -455,7 +937,8 @@ void Navigator::update(double localX, double localY, double localYaw,
                      ? QStringLiteral("PP") : QStringLiteral("ATG"))
             .arg(static_cast<int>(_phase))
             .arg(bodyVx, 0, 'f', 2)
-            .arg(yawRate * kRad2Deg, 0, 'f', 1);
+            .arg(yawRate * kRad2Deg, 0, 'f', 1)
+            .arg(yawGated ? QStringLiteral(" 航向跳变抑制") : QString());
     }
 
     // ============================================================
@@ -466,17 +949,130 @@ void Navigator::update(double localX, double localY, double localYaw,
     double vDesRaw = 0.0;   // 原始期望速度（方向为正前方，backward 在最后统一取反）
     double turnRate = 0.0;
 
-    if (_params.steeringMode == Steering_PurePursuit)
+    // ============================================================
+    // 【整段路径·换点转正】转角过大时强制一段原地对准：
+    // Pure Pursuit 本身不停车，这里用 _pathTurnAlign 压住速度（只留 creep），
+    // 等航向误差回到容差内（或超 8s 兜底）再交还给常规控制，
+    // 避免换点瞬间"带着 90° 偏差冲出去"。
+    // ============================================================
+    const bool pathTurnHold =
+        _pathTurnAlign && std::fabs(headingErr) > _params.headingToleranceRad;
+    const qint64 pathTurnLimitMs =
+        (_params.alignStartTimeoutMs > 0) ? _params.alignStartTimeoutMs : 8000;
+    if (_pathTurnAlign
+        && (!pathTurnHold
+            || QDateTime::currentMSecsSinceEpoch() - _pathTurnAlignMs > pathTurnLimitMs))
+    {
+        const qint64 usedMs = QDateTime::currentMSecsSinceEpoch() - _pathTurnAlignMs;
+        _pathTurnAlign = false;
+        _alignCreepActive = false;
+        // 转正结束直接进 Move：别让下面的 Phase_Align 分支再评估一次
+        // （那里 alignTimeout 用的是任务启动时刻，早已超时，会把 state 搞乱）
+        _phase = Phase_Move;
+        qInfo().noquote() << QStringLiteral(
+            "[Navigator] 换点转正结束 task%1 残余偏差%2°%3")
+            .arg(_taskId)
+            .arg(headingErr * kRad2Deg, 0, 'f', 1)
+            .arg(usedMs > pathTurnLimitMs ? QStringLiteral("（超时放行）") : QString());
+    }
+
+    if (_pathTurnAlign)
+    {
+        // 前进量必须压过前进轴死区 MinAxisOut=0.22：0.15 实发下去狗端进不了 walk，
+        // 转向打满也只在原地打滑。现场对照同一份代码 55°/s 与 0.19°/s 两个极端，
+        // 差别就是有没有进 walk 步态。
+        vDesRaw = qMax(_params.alignCreepSpeed, _params.rotateCreepFwd);
+        _alignCreepActive = true;
+        turnRate = clamp(_params.kpAlign * headingErrCont - _params.kdAlign * yawRate,
+                         -_params.maxTurnRate, _params.maxTurnRate);
+        // 起转补偿：与原地旋转同源——腿足静止摩擦大，PD 算出来的
+        // 0.05~0.1rad/s 推不动，偏差还大又没转起来时抬到起转量级
+        const double kickRate = _params.rotateKickJoy * _params.joyTurnScale;
+        if (_params.rotateKickJoy > 0.0
+            && std::fabs(headingErr) > _params.rotateKickBandDeg * PI / 180.0
+            && std::fabs(yawRate) < (25.0 * PI / 180.0)
+            && std::fabs(turnRate) < kickRate)
+        {
+            turnRate = (headingErr >= 0.0 ? 1.0 : -1.0) * kickRate;
+        }
+    }
+    else if (_params.steeringMode == Steering_PurePursuit)
     {
         // ============================================================
-        // 【Pure Pursuit】不停车、边走边转，直接输出连续 (v, ω)。
-        // 腿足原地旋转打滑最严重，这里从根上取消了"先对准再走"阶段。
+        // 【Pure Pursuit + 起步转正】
+        // 原实现这里直接 `_phase = Phase_Move`，等于把 start() 里设的
+        // Phase_Align 当场抹掉 → 每段开头带着 90° 偏差冲出去。现场 8 段
+        // 2 点路径拼出来的四边形，每条边都在画弓，就是这个原因。
+        // 现在：起步先原地把朝向转到位（只给微量 creep 维持狗端 walk 步态），
+        // 误差回到 alignStartToleranceDeg 内再交给 PP。代价是每段多 1.5~3s。
+        // 超时兜底：超过 alignStartTimeoutMs 直接放行，避免打滑卡死在这里。
         // ============================================================
         if (_phase == Phase_Align)
-            _phase = Phase_Move;   // 纯追踪没有独立的对准阶段
-
-        computePurePursuit(dx, dy, yaw, dist, vDesRaw, turnRate);
-        applyArriveDecay(vDesRaw, dist);   // 收油衰减（保留倒车符号）
+        {
+            const bool alignTimeout =
+                (_params.alignStartTimeoutMs > 0)
+                && (QDateTime::currentMSecsSinceEpoch() - _startMs > _params.alignStartTimeoutMs);
+            // 短段跳过起步转正：剩余 ≤2.5m 的段，转正 2~3s 往往比走完还慢
+            // （现场 1.13m 的段花了 9s，其中转正占掉 1/3），观感就是"左走走右走走"。
+            // 偏差不到 60° 时直接交给 PP 边走边纠；偏差极大仍先转正，避免画大弧。
+            // 例外：偏差超过"原地转弯"阈值（Nav/PathTurnStopDeg，默认 45°）时，
+            // 短段也必须先转正 —— 2m 的段带着 70° 偏差冲出去，PP 会把直段走成弧，
+            // 现场表现就是"转弯不到目标点"。
+            const bool bigTurn =
+                std::fabs(headingErr) > _params.pathTurnStopRad;
+            const bool shortSegSkip =
+                !bigTurn && dist <= 2.5 && std::fabs(headingErr) < (60.0 * PI / 180.0);
+            if (!alignTimeout && !shortSegSkip
+                && std::fabs(headingErr) > _params.alignStartToleranceDeg * PI / 180.0)
+            {
+                if (!_alignStartLogged)
+                {
+                    _alignStartLogged = true;
+                    _alignDoneLogged = false;
+                    qInfo().noquote() << QStringLiteral(
+                        "[Navigator] 进入原地对准 task%1 偏差%2°（阈值%3°）：先转正，转好再交给 PP")
+                        .arg(_taskId)
+                        .arg(headingErr * kRad2Deg, 0, 'f', 1)
+                        .arg(_params.alignStartToleranceDeg, 0, 'f', 1);
+                }
+                vDesRaw = _params.rotateCreepFwd;
+                _alignCreepActive = true;
+                turnRate = clamp(_params.kpAlign * headingErrCont - _params.kdAlign * yawRate,
+                                 -_params.maxTurnRate, _params.maxTurnRate);
+                // 起转补偿：和原地旋转同一个物理原因——腿足静止摩擦大，P 律算出来的
+                // 0.05~0.1rad/s 推不动；现场 41° 的偏差 6 秒只转掉 11.6° 就超时放行，
+                // 带着 29° 偏差进 PP，于是"怎么走都转不过去"。
+                // 偏差还大、狗又没转起来时，把角速度抬到起转量级（rotateKickJoy × joyTurnScale）。
+                const double kickRate = _params.rotateKickJoy * _params.joyTurnScale;
+                if (_params.rotateKickJoy > 0.0
+                    && std::fabs(yawRate) < (25.0 * PI / 180.0)
+                    && std::fabs(turnRate) < kickRate)
+                {
+                    turnRate = (headingErr >= 0.0 ? 1.0 : -1.0) * kickRate;
+                }
+            }
+            else
+            {
+                _alignCreepActive = false;
+                if (_alignStartLogged && !_alignDoneLogged)
+                {
+                    _alignDoneLogged = true;
+                    qInfo().noquote() << QStringLiteral(
+                        "[Navigator] 原地对准结束 task%1 残余偏差%2°%3")
+                        .arg(_taskId)
+                        .arg(headingErr * kRad2Deg, 0, 'f', 1)
+                        .arg(alignTimeout ? QStringLiteral("（超时放行）") : QString());
+                }
+                _phase = Phase_Move;
+                computePurePursuit(dx, dy, yaw, dist, bodyVx, vDesRaw, turnRate, yawRate);
+                applyArriveDecay(vDesRaw, decayDist);
+            }
+        }
+        else
+        {
+            computePurePursuit(dx, dy, yaw, dist, bodyVx, vDesRaw, turnRate, yawRate);
+            applyArriveDecay(vDesRaw, decayDist);   // 收油衰减（整段路径按到终点算）
+        }
     }
     else if (_phase == Phase_Align && std::fabs(headingErr) > _params.headingToleranceRad)
     {
@@ -491,13 +1087,17 @@ void Navigator::update(double localX, double localY, double localYaw,
     else
     {
         _phase = Phase_Move;
-        // 若直行中航向偏差过大，退回对准阶段
-        if (std::fabs(headingErr) > _params.reAlignThresholdRad)
+        // 直行中航向偏差超过 reAlign 阈值：不再整段退回对准。
+        // 原实现一旦超阈值就把 _phase 打回 Align、速度压到 creep，等于"停下重转"；
+        // 短段上每 1~2 秒触发一次，观感就是"左走走右走走"（现场 13 段触发了 110 次
+        // phase 2↔3 交替）。改为行进中纠偏：速度留 45%，方向饱和，边走边把朝向拧回来。
+        const bool bigDev = std::fabs(headingErr) > _params.reAlignThresholdRad;
+        if (bigDev)
         {
-            _phase = Phase_Align;
-            vDesRaw = _params.alignCreepSpeed;
-            turnRate = clamp(_params.kpAlign * headingErrCont - _params.kdAlign * yawRate,
-                             -_params.maxTurnRate, _params.maxTurnRate);
+            vDesRaw = _maxSpeed;
+            applyArriveDecay(vDesRaw, decayDist);
+            vDesRaw = qMax(vDesRaw * 0.45, qMin(_params.alignCreepSpeed, _maxSpeed));
+            turnRate = (headingErr >= 0.0 ? 1.0 : -1.0) * _params.maxTurnRate;
         }
         else
         {
@@ -513,7 +1113,7 @@ void Navigator::update(double localX, double localY, double localYaw,
             // 没有收油衰减的话，快速巡航到终点狗冲过目标后目标方向反向、
             // 大转向 180°、站不稳——这就是之前删掉收油段导致的 bug。
             // ============================================================
-            applyArriveDecay(vDesRaw, dist);
+            applyArriveDecay(vDesRaw, decayDist);
 
             // 航向保持输出死区：航向误差在容差内直接输出 0，抵抗 IMU yaw 微抖动
             double yawHoldOut = clamp(_params.kpHoldYaw * headingErr - _params.kdAlign * yawRate,
@@ -617,7 +1217,12 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 地面材质/电量/档位变化。用上一帧实际下发的摇杆量和本帧实测 bodyVx
     // 反算真实增益，慢速一阶跟随替代固定的 joyLinearScale。
     // 只在"指令与速度同号且幅度够大"时采样，避免倒车/打滑污染。
-    if (_params.joyGainAdaptEnable && std::fabs(_lastFwdJoy) > 0.15
+    // 【关键】摇杆已经打满(|fwdJoy|≥0.90)时不采样：此时 fwdJoy 被 clamp 到 1.0，
+    // observed=bodyVx/1.0 只是"执行器最大速度"，不是线性增益。学进去会把
+    // gain 锁死在 1.0（实测摇杆 1.0→1.0m/s），于是服务端下发 2.0 永远兑现不了。
+    if (_params.joyGainAdaptEnable && !_params.joyCmdIsMps
+        && std::fabs(_lastFwdJoy) > 0.15
+        && std::fabs(_lastFwdJoy) < 0.90
         && std::fabs(bodyVx) > 0.05 && _lastFwdJoy * bodyVx > 0.0)
     {
         const double observed = std::fabs(bodyVx) / std::fabs(_lastFwdJoy);
@@ -628,14 +1233,97 @@ void Navigator::update(double localX, double localY, double localYaw,
         }
     }
 
-    const double gain = (_params.joyGainAdaptEnable && _joyGain > 1e-3)
-                            ? _joyGain : _params.joyLinearScale;
-    double fwdJoy = clamp(fwdCmd / gain, -1.0, 1.0);
+    // 单位语义：m/s 模式 gain 恒 1.0（m/s 进 m/s 出，不做换算）；
+    // 归一化摇杆模式才用自适应反算出来的增益。
+    double gain = _params.joyLinearScale;
+    if (_params.joyCmdIsMps)
+        gain = 1.0;
+    else if (_params.joyGainAdaptEnable && _joyGain > 1e-3)
+        gain = _joyGain;
+
+    // 归一化模式上限是 1.0；m/s 模式上限是服务端限速，否则 2.0m/s 会被砍成 1.0
+    const double kFwdCmdMax = _params.joyCmdIsMps ? qMax(_maxSpeed, 1.0) : 1.0;
+    double fwdJoy = clamp(fwdCmd / gain, -kFwdCmdMax, kFwdCmdMax);
     double turnJoy = clamp(turnRate / _params.joyTurnScale, -1.0, 1.0);
 
-    // MATRiX 死区补偿：想动的输出抬到 minAxisOut 之上
-    fwdJoy = applyAxisDeadzone(fwdJoy);
-    turnJoy = applyAxisDeadzone(turnJoy);
+    // ---- 转向指令斜率限制（只在 PP 直行段生效）----
+    // 现场（2026-11-25 15:53 直线段）：陀螺实测 ±60°/s、约每秒翻转一次，
+    // 轨迹走成蛇形。除了限速过高，另一半原因是误差反号时转向指令瞬间从
+    // +0.73 跳到 -0.73，腿足惯性跟不上，于是又过冲回来 —— 闭环里这就是极限环。
+    // 限斜率后每拍只动 joyTurnRateLimit，环路增益被时间常数压住，环收敛。
+    // 原地对准/旋转阶段不限（那里需要快速起转）。
+    if (_params.joyTurnRateLimit > 0.0 && _lastTurnJoyValid && _phase == Phase_Move)
+    {
+        const double step = _params.joyTurnRateLimit;
+        turnJoy = clamp(turnJoy, _lastTurnJoy - step, _lastTurnJoy + step);
+    }
+    _lastTurnJoy = turnJoy;
+    _lastTurnJoyValid = true;
+
+    // ---- 指令与实跑偏差告警 ----
+    if ((now - _satWarnMs) > 3000)
+    {
+        if (_params.joyCmdIsMps)
+        {
+            // m/s 模式：指令已超 1m/s 而实测仍卡在 1.0 附近 → 狗端多半还在当摇杆用。
+            if (std::fabs(fwdCmd) > 1.10 && std::fabs(bodyVx) < 1.05)
+            {
+                _satWarnMs = now;
+                qWarning().noquote() << QStringLiteral(
+                    "[Nav] 指令 %1m/s 但实测只有 %2m/s：狗端可能仍把速度轴 clamp 在 1.0"
+                    "（按归一化摇杆处理）。请确认狗端 SetRemote 的线速度单位")
+                    .arg(fwdCmd, 0, 'f', 2).arg(bodyVx, 0, 'f', 2);
+            }
+        }
+        else if (gain > 1e-3)
+        {
+            const double capV = gain;   // 满摇杆能兑现的 m/s
+            if (std::fabs(fwdCmd) > capV * 1.05 && std::fabs(bodyVx) < capV * 0.95)
+            {
+                _satWarnMs = now;
+                qWarning().noquote() << QStringLiteral(
+                    "[Nav] 速度饱和：请求 %1m/s，摇杆满量程仅约 %2m/s，实测 %3m/s"
+                    " —— 终端已打满，再快需改狗端摇杆映射或改用 vel 速度指令")
+                    .arg(fwdCmd, 0, 'f', 2).arg(capV, 0, 'f', 2).arg(bodyVx, 0, 'f', 2);
+            }
+        }
+    }
+
+    // MATRiX 死区补偿：想动的输出抬到门限之上
+    //   前进轴用 minAxisOut（0.22，腿足低速驱动需要较大指令量）
+    //   转向轴用 minAxisOutTurn（0.06，转向灵敏，抬太高会左右摆头）
+    // 例外：原地转正期间前进量只有 rotateCreepFwd（0.05），若按 0.22 抬上去
+    // 就变成 0.16m/s 的实走，转 90° 会多走 0.3~0.5m，轨迹又歪回去。
+    // 这时前进轴只抬到转向死区量级（0.06，约 0.045m/s，够让狗端进 walk）。
+    fwdJoy = _alignCreepActive ? applyAxisDeadzoneTurn(fwdJoy)
+                               : applyAxisDeadzone(fwdJoy);
+    turnJoy = applyAxisDeadzoneTurn(turnJoy);
+
+    // ============================================================
+    // 【输出限幅 + 单一控制】——默认关闭，已恢复多轴并行控制
+    // 现在前后与转向可以同时输出，不再互相压制。
+    // 限幅与单一控制保留为可选开关（改 ini 即生效，无需改代码）：
+    //   Nav/JoyMaxOut=1.00        → 不做单轴限幅（<0.999 才启用）
+    //   Nav/JoySingleControl=false → 不压前进（true 才回到"转向压前进"）
+    // 注：原先的"前进保底 kJoyFwdMin=0.12"已删除，
+    //     小前进量是否真能驱动腿足交给 MinAxisOut 死区补偿处理。
+    // ============================================================
+    if (!_params.joyCmdIsMps && _params.joyMaxOut < 0.999)
+    {
+        const double kJoyMax = _params.joyMaxOut;
+        fwdJoy  = clamp(fwdJoy,  -kJoyMax, kJoyMax);
+        turnJoy = clamp(turnJoy, -kJoyMax, kJoyMax);
+    }
+
+    if (_params.joySingleControl)
+    {
+        const double turnAbs = std::fabs(turnJoy);
+        if (turnAbs > 0.20)
+        {
+            const double w = qMin((turnAbs - 0.20) / 0.50, 1.0);
+            fwdJoy *= (1.0 - 0.65 * w);
+        }
+    }
 
     _lastFwdJoy = fwdJoy;
     emit remoteCommand(fwdJoy, turnJoy);

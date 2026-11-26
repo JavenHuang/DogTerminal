@@ -62,6 +62,13 @@ public:
     // 地图参考变更：融合偏移属旧参考，必须清空；重启判据的里程计基准也一并作废
     void onMapRefReset();
 
+    // 真正生效的航向零位：mapreset 时把当时的差分 yaw 记成零位，之后
+    // mapYaw = 差分yaw - 零位。面板/上报只认这个值，不再显示融合模块里那套
+    // "b/α"（融合在 UseForPose=false 时不参与位姿，显示出来只会误导现场）。
+    void setMapYawZero(double rad, bool valid) { _mapYawZeroRad = rad; _mapYawZeroValid = valid; }
+    double mapYawZeroRad() const { return _mapYawZeroRad; }
+    bool mapYawZeroValid() const { return _mapYawZeroValid; }
+
     // 任务边界同步：导航开始/结束时各喂一次，融合只在边沿吸附（段内不跟踪）
     void setNavActive(bool active);
 
@@ -99,6 +106,8 @@ private:
 
     // ---- 观测状态 ----
     bool   _rtkSeen = false;
+    bool   _mapYawZeroValid = false;   // mapreset 标定的航向零位是否就绪
+    double _mapYawZeroRad = 0.0;       // mapreset 时的差分 yaw（之后差分角度减它）
     bool   _rtkOriginValid = false;
     quint32 _rtkFrames = 0;
     double _rtkX = 0.0;

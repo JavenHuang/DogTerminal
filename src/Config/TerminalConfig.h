@@ -15,6 +15,10 @@ struct TerminalConfig
 {
     // ---- 终端标识 ----
     quint32 terminalId;          // 终端ID（唯一，路由键用）
+    // 取得 SDK 控制权后自动下发的速度档位：0=慢速 1=中速 2=快速
+    // 遥控器有三档而 SDK 默认停在慢速档，摇杆满量程只有 ~1.2m/s，
+    // 服务端下发 2.0 也追不上去。默认 fast。
+    int     dogSpeedLevel;       // [Dog] SpeedLevel=slow|normal|fast
 
     // ---- 日志（文件始终按 LogLevel 记录；控制台由 LogConsole 单独控制）----
     // Level：debug|info|warn|error|off，低于该级别的日志不写文件（默认 debug=全写）
@@ -56,6 +60,12 @@ struct TerminalConfig
     int acquireRetryMs;          // 控制权申请重试周期 ms
     int dogHeartbeatMs;          // 默认50
     int dogTimeoutMs;            // 默认5000
+    // 上行降载：控制流（remote）在跑时，周期心跳降到"最小间隔 ms"。
+    // 现状 heartbeat 50ms + remote 50ms 两条并行 → 运动时 40pps；
+    // 200 → 运动中 remote 20Hz + 心跳 5Hz = 25pps；1000 → 21pps；0 → 关闭（回到 40pps）。
+    // 之所以不彻底停发心跳：不知道狗端判离线的心跳超时阈值，留低频保活最稳。
+    // 现场若发现"狗端判终端离线/控制权被回收"，先把它调大或设 0 一键回退。
+    int dogHeartbeatYieldMs;     // 默认200
     bool autoAcquireControl;     // 连接后自动申请SDK控制权
     int dogAutoRecoverMs;        // 链路自愈周期 ms（0=关闭）：状态包中断后重发申请控制权
     int dogAutoRecoverMax;       // 链路自愈最多尝试次数（0=不限）
@@ -70,6 +80,15 @@ struct TerminalConfig
 
     // ---- 地图坐标（局部 ↔ 本地地图）----
     MapTransform::Params mapParams;
+    // [Map] RequireReference（默认 true）：地图坐标模式下，参考未建立时拒绝任务。
+    // 服务端下发的是地图坐标，而 toLocal 在 isActive()==false 时是"直接返回原值"
+    // （MapTransform.cpp L160），等于把地图坐标当局部坐标用：位置差一个原点平移、
+    // 绝对旋转的"地图 yaw"被当"局部 yaw"。现场 14:20:43 那次旋转正是踩在这里
+    // ——地图参考未建立，服务端 0° 被当成局部 0°，而当时狗实际朝向 −168°，
+    // 要转 168°，满舵 20s 只转了 26° 后原地打滑停住，控制器还在按自漂的航向
+    // 算 remaining，永远收敛不了。
+    // 置 false 可退回"不检查"的老行为（差分坏掉、只想用纯里程计兜底时）。
+    bool mapRequireReference = true;
 
     // ---- 位姿质量（yaw 稳定化）----
     bool yawStabilize;          // yaw 零偏在线估计 + 跳变抑制
@@ -108,7 +127,16 @@ struct TerminalConfig
     // 狗每拍收到一帧摇杆量后随即失去刷新 → 走走停停。
     // 新增独立控制节拍，按固定周期用最近一次状态推进导航并续发遥控量。
     int navCtrlTickMs;           // 控制节拍周期 ms（默认 50 = 20 Hz）
-    int navCtrlStaleStopMs;      // 状态包中断超过该值(ms)则暂停导航盲发（默认 3000，0=不限制）
+    int navCtrlStaleStopMs;      // 状态包中断超过该值(ms)则判"降级"：不再用狗端速度量（默认 3000）
+    // 降级之后还能盲走多久：现场实测狗端 SDK 状态推流会被 20Hz 遥控流挤掉 3~7s，
+    // 而这段时间差分（MQ 通道）一直正常、导航位姿完全可信，停一次就报废整个任务。
+    // 所以只要差分还在，就继续走；只有"差分也断流"或"连续这么久没有任何狗包"才停输出。
+    int navDogSilenceLostMs;     // 状态包停推的硬失联容差 ms（默认 8000，0=只按差分断流判）
+    // 降级窗口里的前进量缩放（默认 0.4）：停推期间位姿只剩"差分跨格"的阶梯
+    // （格点 0.61×0.42m，格内冻结），全速前进时一个格点只对应 0.3s 位移，
+    // 闭环还没看到动就已经冲过一格，表现是"冲一下顿一下"。压低前进量让
+    // 一个格点约对应 1s 行走，阶梯滞后相对位移就小了。1.0=不降速。
+    double navDegradedSpeedScale;
 
     // ---- 差分(RTK)绝对位姿（服务器约 200ms 下发一次）----
     // 第一阶段只做"接收 → 换算 → 比对 → 打印"，不参与导航与上报，
@@ -170,11 +198,10 @@ struct TerminalConfig
     double rtkAnchorMaxSpreadM;  // 窗口内允许的最大散布 m（默认 0.30，超限弃窗）
     int    rtkAnchorMinStillMs;  // 停稳持续多久才开始取窗 ms（默认 1200）
     double rtkAnchorMinApplyM;   // 修正量小于该值不动位姿 m（默认 0.12，防抖）
-    double rtkAnchorBootMoveM;   // 估计"差分系→地图系"转角所需的最小段长 m（默认 1.2）
     // ---- 差分位置跟随（PosFollow）----
-    // 现场决定：位置以差分为准。差分只有 0.61×0.42m 格点的精度，但它是真值、
-    // 不漂；里程计的价值只是"格点内推进"。true 时差分数值每变一次就把位姿
-    // 钉回差分推算位置（与静置锚点同一套基准/转角换算），同格冻结时不跟随。
+    // 现场口径：位置以差分为准。差分坐标是绝对真值、不漂，只是上报间隔不确定；
+    // 里程计的价值只是"差分没更新时在格点内推进"。true 时差分每来一个新值就
+    // 把位姿钉到"基准 + 差分位移"。
     bool   rtkPosFollow = true;  // [Rtk] PosFollow（默认 true；只装 RTK 且位姿走 dr 时生效）
     // 差分航向跟随（2026-11-16 现场口径）：标定后差分角度即地图朝向，
     // 每个差分帧都把局部 yaw 钉到差分地图角（mapYawToLocalYaw），帧间陀螺桥接。
@@ -185,17 +212,15 @@ struct TerminalConfig
     // 现场实测：差分在相邻格点间来回跳，单帧出现过 2.0~3.2m 整段跳；断流 1.5~3.0s
     // 多次。此时位姿只能靠里程计推，继续走就是把误差走成实位移。命中判据就零速
     // 停在原地、任务不取消，差分恢复（连续 N 帧落在同一格）后一次性落地并继续。
+    // 2026-11-23 断流阈值 3000 → 8000：现场 4 次断流全部在 3.00~3.05s，卡在阈值上
+    // 被停车，直接导致"走走停停"。差分源本身在抖（188 那台），3s 太紧。
     bool   rtkGuardStop = true;       // [Rtk] GuardStop（默认 true）
-    int    rtkGuardStaleMs = 2000;    // 多久没新差分帧算断流（默认 2000ms）
+    int    rtkGuardStaleMs = 8000;    // 多久没新差分帧算断流（默认 8000ms；对准阶段×3）
     double rtkGuardJumpM = 0.8;       // 单帧差分跳多少米算"坐标跳动"（默认 0.8m）
     int    rtkGuardRecoverFrames = 3; // 连续多少拍值不变算恢复（默认 3）
 
-    // ---- 任务前方向门控 + 到点复核修正段 ----
-    // 方向门控：mapreset 把"当时狗体朝向"当 0°(正东)，狗没摆正就整帧转了
-    // （日志实测差分与地图 yaw 差中位 −99°）。方向闭环完成前收到的目的地，
-    // 反变换到局部坐标会整体指向错方向 → 兜圈。true 时直接拒收。
-    bool   rtkRequireAlign = false;   // [Rtk] RequireAlignBeforeTask（默认 false=只告警）
-    // 到点复核：到点先等一个静置锚点把位姿钉准，再按残差决定补一小段。
+    // ---- 到点复核修正段 ----
+    // 到点先等一次差分结算把位姿钉准，再按残差决定补一小段。
     // 差分单点精度只有 ±0.2~0.3m，只靠到达半径判定经常落点差 0.4m 以上。
     bool   navArriveVerify = false;   // [Nav] ArriveVerify（默认 false，现场验证后再开）
     double navArriveResidualM = 0.15; // 残差门限 m（默认 0.15）

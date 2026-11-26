@@ -46,12 +46,16 @@ public:
         double  biasAvgDeg = 0.0;
         double  rtkX = 0.0, rtkY = 0.0, rtkYawDeg = 0.0;
 
-        // 航向零位 b
+        // 航向零位 b（融合模块内部量：UseForPose=false 时不参与位姿，只留作诊断）
         bool   zeroValid = false;
         bool   zeroPending = false;
         bool   zeroFromLine = false;
         double bDeg = 0.0;
         double bSpreadDeg = 0.0;
+
+        // 真正生效的航向零位：mapreset 时记录的差分 yaw（之后差分角度都减它）
+        bool   yawZeroValid = false;
+        double yawZeroDeg = 0.0;
 
         // k / α 标定
         bool   calibValid = false;
@@ -65,7 +69,8 @@ public:
         // 位姿
         bool   hasMap = false;
         bool   hasFused = false;
-        double mapX = 0.0, mapY = 0.0, mapYawDeg = 0.0;
+        double mapX = 0.0, mapY = 0.0, mapYawDeg = 0.0;       // 校准后的地图坐标/角度
+        double odomX = 0.0, odomY = 0.0, odomYawDeg = 0.0;    // 狗上报的原始局部坐标/角度
         double fusedX = 0.0, fusedY = 0.0, fusedYawDeg = 0.0;
         double fusedVsRtkM = 0.0;
         double fusedVsRtkYawDeg = 0.0;
