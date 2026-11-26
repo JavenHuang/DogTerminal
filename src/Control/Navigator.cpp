@@ -550,8 +550,9 @@ void Navigator::applyArriveDecay(double &vDes, double dist) const
 {
     // 前瞻量同样计入收油：位姿滞后 1~1.5s，等到 dist 真的进收油段，
     // 狗其实已经更近，减速窗口就错过了 → 只能一路踩到圆边再急停。
-    const double lead = (_params.arriveLeadSec > 0.0 && _closeV > 0.0)
-                            ? _params.arriveLeadSec * _closeV : 0.0;
+    // 速度源与到点判定一致（_leadSpeed：优先里程计，其次 dist 差分估计）
+    const double lead = (_params.arriveLeadSec > 0.0 && _leadSpeed > 0.0)
+                            ? _params.arriveLeadSec * _leadSpeed : 0.0;
     const double distEff = dist - lead;
 
     const double decayStart = _params.stopArriveRadiusMul * _arriveRadius;
@@ -682,7 +683,7 @@ void Navigator::computePurePursuit(double dx, double dy, double yaw,
 }
 
 void Navigator::update(double localX, double localY, double localYaw,
-                       double bodyVx, double yawRate)
+                       double bodyVx, double yawRate, double odomSpeed)
 {
     if (_phase == Phase_Idle)
         return;
@@ -800,8 +801,11 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 断流后单帧补 1.8~2.9m）。直接用 dist 判"进 0.5m 圆"，终端以为还差
     // 0.5m 时狗已经又走了 0.5~0.8m —— 现场就是"每次任务都超过终点"。
     //
-    // 这里用 dist 的帧间变化率估接近速度，再乘 ArriveLeadSec 得到提前量：
-    // 速度越快越早判到点；末段收油把速度降下来后，前瞻量自然收缩，不会欠冲。
+    // 提前量优先用 odomSpeed（NavBridge 给的"过去 1 秒里程计位移"）：
+    //   里程计是当下真值，不受差分断流影响，量出来就是"这 1 秒实际走了多远"。
+    //   退回 dist 帧间差时（无里程计）要防住断流补帧造成的假加速：
+    //   那一下 dist 会一次性掉 1.8~2.9m，除出 50m/s 的速度，前瞻瞬间顶到上限,
+    //   现场表现就是任务 4/5 剩余 1.4m/1.0m 就停车（欠冲 0.5~1m）。
     // ============================================================
     const qint64 tLead = QDateTime::currentMSecsSinceEpoch();
     if (_prevDistValid && _prevDistMs > 0)
@@ -811,8 +815,11 @@ void Navigator::update(double localX, double localY, double localYaw,
         {
             double rawV = (_prevDistRaw - dist) / dtL;
             if (rawV > 3.0) rawV = 3.0;
-            if (rawV < -1.0) rawV = -1.0;
-            _closeV = 0.70 * _closeV + 0.30 * rawV;
+            // 只接受"接近"。dist 变大（断流恢复/重锚/换点）一律跳过这一拍：
+            // 让它进平滑器会把 _closeV 拉成负数，之后 lead 一直是 0（实测 task6
+            // 跑了 13 秒前瞻还是 0.00，就是这么来的）。
+            if (rawV > -0.30)
+                _closeV = 0.70 * _closeV + 0.30 * rawV;
         }
     }
     _prevDistRaw = dist;
@@ -820,12 +827,16 @@ void Navigator::update(double localX, double localY, double localYaw,
     _prevDistValid = true;
 
     double leadM = 0.0;
-    if (_params.arriveLeadSec > 0.0 && _closeV > 0.0)
     {
-        leadM = _params.arriveLeadSec * _closeV;
-        const double leadCap = qMin(1.0, 0.80 * dist);   // 兜底，避免前瞻吃掉整段
-        if (leadM > leadCap)
-            leadM = leadCap;
+        const double vLead = (odomSpeed > 0.05) ? odomSpeed : _closeV;
+        _leadSpeed = vLead;
+        if (_params.arriveLeadSec > 0.0 && vLead > 0.0)
+        {
+            leadM = _params.arriveLeadSec * vLead;
+            const double leadCap = qMin(1.0, 0.80 * dist);   // 兜底，避免前瞻吃掉整段
+            if (leadM > leadCap)
+                leadM = leadCap;
+        }
     }
     const double distJudge = dist - leadM;
 

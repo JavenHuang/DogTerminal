@@ -326,7 +326,24 @@ void NavBridge::stepFromCache()
         _yawLpfInit = true;
     }
 
-    _navigator.update(nx, ny, nyaw, vx, yawRate);
+    // 到点前瞻的速度源：过去 1 秒的里程计位移（窗口正好 1 秒，数值即 m/s）。
+    // 位姿是 1~1.5s 前的差分，而里程计是当下真值 —— 用它量"这段时间实际走了
+    // 多远"比拿 dist 帧间差估速度稳得多：差分断流补帧会让 dist 一次性掉 1.8~2.9m,
+    // 除出几十 m/s，前瞻被顶到上限，任务就停在离终点 1m 开外（实测 task4/task5）。
+    double odomSpeed = 0.0;
+    {
+        double oax = 0.0, oay = 0.0, obx = 0.0, oby = 0.0;
+        if (odomAt(now, &oax, &oay) && odomAt(now - 1000, &obx, &oby))
+        {
+            odomSpeed = std::hypot(oax - obx, oay - oby);
+            // 1 秒走 3m 以上只可能是里程计重锚/坐标跳变，不是真速度：
+            // 直接放弃这一拍，让 Navigator 退回 dist 差分估计
+            if (odomSpeed > 3.0)
+                odomSpeed = 0.0;
+        }
+    }
+
+    _navigator.update(nx, ny, nyaw, vx, yawRate, odomSpeed);
     // 任务边界同步：导航开始前/结束后各让差分吸附一次，段内不再跟踪（见 Rtk/SyncOnlyOnTask）
     _rtk.setNavActive(_navigator.isActive());
 }

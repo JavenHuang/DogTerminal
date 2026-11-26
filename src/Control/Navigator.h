@@ -302,8 +302,12 @@ public:
 public slots:
     // 由主控制器按狗状态更新周期调用（局部坐标）
     // localYaw 直接采用原始 imu.rpy[2]；yawRate 仅作转向闭环阻尼项。
+    // odomSpeed：过去 1 秒的里程计位移量（m/s），用于到点前瞻。
+    //   localX/localY 来自差分，滞后 1~1.5s；而里程计是当下真值，用它量出
+    //   "这段时间实际走了多远"，比用 dist 帧间差估速度可靠得多。
+    //   传 0 表示没有里程计，退回 dist 差分估计。
     void update(double localX, double localY, double localYaw,
-                double bodyVx, double yawRate);
+                double bodyVx, double yawRate, double odomSpeed = 0.0);
 
 signals:
     // 遥控量输出（joystick 归一化值）
@@ -362,7 +366,8 @@ private:
     // ---- 到点前瞻用的接近速度（由 dist 的帧间变化率估计，20Hz 平滑）----
     // 不用 bodyVx：状态包 1Hz + 300ms 时效后大部分时间是 0，前瞻会失效。
     // 位姿本身是连续推进的（DrPose 每拍增量），所以 dist 的变化率可用。
-    double _closeV = 0.0;          // m/s，靠近为正
+    double _closeV = 0.0;          // m/s，靠近为正（dist 帧间差估出的接近速度）
+    double _leadSpeed = 0.0;       // m/s，本拍用于前瞻的速度源（优先 odomSpeed）
     double _prevDistRaw = 0.0;
     qint64 _prevDistMs = 0;
     bool   _prevDistValid = false;
