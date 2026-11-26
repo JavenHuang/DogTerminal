@@ -204,6 +204,7 @@ bool TerminalConfig::load(const QString &iniPath)
     poseMaxGapSec = s.value("Pose/MaxFrameGapSec", 3.0).toDouble();
     poseDispAssist = s.value("Pose/DispHdgAssist", true).toBool();
     poseExternalYawRef = s.value("Pose/ExternalYawRef", true).toBool();
+    poseExtRejectPersistN = qBound(0, s.value("Pose/ExtRejectPersistN", 6).toInt(), 100);
     poseDispMinDist = s.value("Pose/DispHdgMinDist", 0.8).toDouble();
     poseDispMinSpeed = s.value("Pose/DispHdgMinSpeed", 0.12).toDouble();
     poseDispCorrectDeg = s.value("Pose/DispHdgCorrectDeg", 15.0).toDouble();
@@ -274,6 +275,8 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.alignCreepSpeed      = s.value("Nav/AlignCreepSpeed", 0.25).toDouble();
     // 对准段是否走"纯原地转"（转起来后 forward 归零，只留起转脉冲）
     navParams.alignPureRotate       = s.value("Nav/AlignPureRotate", true).toBool();
+    // 直行自转抑制：指令没让转、狗却在转时按 -k·yawRate 补反舵（0=关闭）
+    navParams.spinDampK             = qBound(0.0, s.value("Nav/SpinDampK", 0.6).toDouble(), 5.0);
     // MATRiX/UE 摇杆轴死区补偿：|axis| < 0.2 的输入会被仿真器丢弃
     navParams.minAxisOut           = s.value("Nav/MinAxisOut", 0.22).toDouble();
     navParams.minAxisOutTurn       = s.value("Nav/MinAxisOutTurn", 0.06).toDouble();

@@ -31,6 +31,8 @@ void YawStabilizer::forceReference(double localYawRad)
     _yawCorrected = y;
     _yawGyro = y;
     _extBias = 0.0;          // 建基准这一瞬陀螺链与真值重合，偏置归零
+    _extRejectSameN = 0;     // 基准刷新后"连续超门限"计数重来
+    _extRejectSign = 0;
     _lastRawYaw = y;
     _yawInit = true;
     _yawSuspect = false;
@@ -68,19 +70,59 @@ void YawStabilizer::applyExternalCorrection(double localYawRad, bool fastTurn)
     const double rejectRad = (fastTurn ? 120.0 : 45.0) / kRadToDeg;
     if (errAbs > rejectRad)
     {
-        ++_extRejectCount;
-        const qint64 now = nowMs();
-        if ((now - _extLastLogMs) > 3000)
+        // 【持续性判据】单帧超门限仍然按野值丢弃，但"连续同号超门限"就不是
+        // 野值了——差分不会连着好几个周期在同一个方向上撒谎，那是陀螺链真漂了。
+        //
+        // 现场 16:35 段的教训：狗满速自转（turnJoy≈0、gyro_z 达 63°/s、10 秒
+        // 转了 180°），差分残差 -46°~-92° 连续 11~13 帧全被这里挡掉，于是
+        // 稳定yaw 与陀螺yaw 差到 26~48°，导航拿这个错航向算 headingErr ≈0 →
+        // 不给舵 → 狗一路自转，直线走成半径约 1.8m 的大圆弧。
+        //
+        // 所以连续 N 帧后认定是真实漂移，按正常速率（gain 0.10、单帧 ≤1.5°）
+        // 慢慢拉回，不一次性吃掉 err，避免野值变成朝向跳变。
+        const int sgn = (err >= 0.0) ? 1 : -1;
+        if (sgn == _extRejectSign)
+            ++_extRejectSameN;
+        else
         {
-            _extLastLogMs = now;
-            qWarning().noquote()
-                << QStringLiteral("[Pose] 差分航向残差 %1° 超过门限 %2°，本帧不校"
-                                  "（累计 %3 帧）：疑似差分野值或延时估计错误")
-                       .arg(err * kRadToDeg, 0, 'f', 1)
-                       .arg(rejectRad * kRadToDeg, 0, 'f', 0)
-                       .arg(_extRejectCount);
+            _extRejectSign = sgn;
+            _extRejectSameN = 1;
         }
-        return;
+        ++_extRejectCount;
+
+        const int persistN = _cfg.poseExtRejectPersistN;
+        if (persistN <= 0 || _extRejectSameN < persistN)
+        {
+            const qint64 now = nowMs();
+            if ((now - _extLastLogMs) > 3000)
+            {
+                _extLastLogMs = now;
+                qWarning().noquote()
+                    << QStringLiteral("[Pose] 差分航向残差 %1° 超过门限 %2°，本帧不校"
+                                      "（累计 %3 帧，连续同号 %4 帧）：疑似差分野值或延时估计错误")
+                           .arg(err * kRadToDeg, 0, 'f', 1)
+                           .arg(rejectRad * kRadToDeg, 0, 'f', 0)
+                           .arg(_extRejectCount)
+                           .arg(_extRejectSameN);
+            }
+            return;
+        }
+        const qint64 now2 = nowMs();
+        if ((now2 - _extLastLogMs) > 3000)
+        {
+            _extLastLogMs = now2;
+            qWarning().noquote()
+                << QStringLiteral("[Pose] 差分航向残差 %1° 连续 %2 帧同号超门限 %3°"
+                                  " → 判为真实漂移（非野值），按 1.5°/帧 拉回")
+                       .arg(err * kRadToDeg, 0, 'f', 1)
+                       .arg(_extRejectSameN)
+                       .arg(rejectRad * kRadToDeg, 0, 'f', 0);
+        }
+    }
+    else
+    {
+        _extRejectSameN = 0;
+        _extRejectSign = 0;
     }
 
     // 增益：快转期几乎不校（差分滞后 1~2s，校了等于把航向拉回过去）；

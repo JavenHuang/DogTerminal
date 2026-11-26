@@ -101,6 +101,11 @@ struct TerminalConfig
     // 绝对朝向由差分帧经 YawStabilizer::forceReference() 每帧钉入，
     // 帧间只靠陀螺积分桥接；标定只在开机做一次，运行期不重标定。
     bool   poseExternalYawRef;
+    // 差分航向残差"持续性"判据：单帧超门限按野值丢弃，但连续 N 帧同号超限
+    // 就不是野值而是陀螺链真漂了，必须按 1.5°/帧慢慢拉回，否则导航航向
+    // 与实际差几十度、headingErr 算出来≈0，狗满速自转也没人管（16:35 段）。
+    // 0 = 关闭（回到"超门限一律丢弃"的旧行为）。
+    int    poseExtRejectPersistN = 6;   // [Pose] ExtRejectPersistN（默认 6 帧 ≈ 1.6s）
     double poseDispMinDist;     // 直线位移窗口长度（m）
     double poseDispMinSpeed;    // 进入窗口的最小速度（m/s）
     double poseDispCorrectDeg;  // 轻度修正门限（度）

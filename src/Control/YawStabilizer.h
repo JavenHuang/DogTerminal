@@ -91,6 +91,8 @@ private:
     // 外部真值偏置：输出 = _yawGyro + _extBias。差分只改这里，不改陀螺链。
     double _extBias = 0.0;
     int _extRejectCount = 0;      // 因 |err| 超过野值门限而未应用的帧数
+    int _extRejectSameN = 0;      // 连续"同号超门限"的帧数（持续性判据）
+    int _extRejectSign = 0;       // 上一次超门限残差的符号（+1/-1）
     qint64 _extLastLogMs = 0;     // 野值/大残差告警节流
     bool _yawSuspect = false;     // 航向基准可疑（检测到跳变且尚无位移证据）
     qint64 _suspectSinceMs = 0;

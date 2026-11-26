@@ -1352,6 +1352,24 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 归一化模式上限是 1.0；m/s 模式上限是服务端限速，否则 2.0m/s 会被砍成 1.0
     const double kFwdCmdMax = _params.joyCmdIsMps ? qMax(_maxSpeed, 1.0) : 1.0;
     double fwdJoy = clamp(fwdCmd / gain, -kFwdCmdMax, kFwdCmdMax);
+
+    // ============================================================
+    // 【直行自转抑制】现场 16:35:44–56 的铁证：forwardJoy=2（满速 2m/s）、
+    // turnJoy 全程 0~0.06，而狗体 gyro_z 从 -10 爬到 +63°/s、10 秒自转约 180°，
+    // 轨迹走成半径约 1.8m（= v/ω）的大圆弧 —— 这就是"走直线走成圆弧"。
+    //
+    // 高速 walk 步态下左右腿不同步，狗会自己打转；而航向反馈（差分 3.8Hz +
+    // YawStabilizer 限速 1.5°/帧）滞后 0.5~2s，等它纠回来弧已经画完。
+    // 这里加一层纯内环：指令本来没让人转（|turnRate| 很小）、狗却在转，
+    // 就按实测角速度反号补舵。只在直行段生效，正常转向时不动它。
+    // ============================================================
+    if (_params.spinDampK > 0.0 && std::fabs(turnRate) < 0.15
+        && std::fabs(yawRate) > (8.0 * PI / 180.0))
+    {
+        turnRate = clamp(turnRate - _params.spinDampK * yawRate,
+                         -_params.maxTurnRate, _params.maxTurnRate);
+    }
+
     double turnJoy = clamp(turnRate / _params.joyTurnScale, -1.0, 1.0);
 
     // ---- 转向指令斜率限制（只在 PP 直行段生效）----

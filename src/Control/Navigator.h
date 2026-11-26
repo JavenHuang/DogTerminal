@@ -79,6 +79,10 @@ public:
         // 的圆弧（位移 0.8m），观感是"边走边转、不是原地转"。
         // 1 = 纯原地（转起来后 fwd=0），0 = 旧行为（恒定 creep 边走边转）
         bool alignPureRotate;         // 默认 true
+        // 直行自转抑制：指令几乎没让转（|turnRate|<0.15rad/s）、狗却在转
+        // （|yawRate|>8°/s）时按 -k·yawRate 补反舵。0 = 关闭。
+        // 现场 16:35：满速 2m/s + gyro_z 63°/s → 半径 1.8m 的大圆弧。
+        double spinDampK;             // 默认 0.6
         // MATRiX/UE 摇杆轴死区：|axis|<0.2 的输入被仿真器直接丢弃
         double minAxisOut;            // 最小有效摇杆量（默认 0.22）
         // 转向轴单独的死区下限：转向指令远比前进灵敏，用 0.22 会把正常的小修正
@@ -216,6 +220,7 @@ public:
             , allowBackward(true)
             , alignCreepSpeed(0.25)
             , alignPureRotate(true)
+            , spinDampK(0.6)
             , minAxisOut(0.22)
                     , minAxisOutTurn(0.06)
             , rotateCreepFwd(0.25)
