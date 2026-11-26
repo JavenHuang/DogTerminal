@@ -249,6 +249,8 @@ void NavBridge::stepFromCache()
     double vx = _st.vx;
     double yawRate = _st.yawRate;
     const qint64 now = nowMs();
+    // 每拍留一份纯里程计位姿（差分延时估计与"过去→此刻"补偿都要用）
+    pushOdomSample(now);
     const bool dogStale = (_st.ms > 0)
         && (_cfg.navCtrlStaleStopMs > 0)
         && ((now - _st.ms) > static_cast<qint64>(_cfg.navCtrlStaleStopMs));
@@ -327,6 +329,70 @@ void NavBridge::stepFromCache()
     _navigator.update(nx, ny, nyaw, vx, yawRate);
     // 任务边界同步：导航开始前/结束后各让差分吸附一次，段内不再跟踪（见 Rtk/SyncOnlyOnTask）
     _rtk.setNavActive(_navigator.isActive());
+}
+
+// ============================================================
+// 纯里程计位姿历史（环形缓冲）
+// 只在 stepFromCache() 每拍推进时写一份，写的是狗体原始 odom.position，
+// 不掺任何差分校正 —— 差分延时估计必须拿"未被真值拉过"的轨迹去对齐。
+// ============================================================
+void NavBridge::pushOdomSample(qint64 now)
+{
+    if (!_dog)
+        return;
+    const DogOdom &odom = _dog->odom();
+    if (!odom.valid)
+        return;
+    // 控制节拍 20Hz、状态包路径也走这里，同一毫秒会重复写两份，跳过过密的
+    if (_odomRingLastMs > 0 && (now - _odomRingLastMs) < 12)
+        return;
+
+    _odomRing[_odomRingHead].ms = now;
+    _odomRing[_odomRingHead].x  = static_cast<double>(odom.position[0]);
+    _odomRing[_odomRingHead].y  = static_cast<double>(odom.position[1]);
+    _odomRingHead = (_odomRingHead + 1) % kOdomRingN;
+    if (_odomRingCount < kOdomRingN)
+        ++_odomRingCount;
+    _odomRingLastMs = now;
+}
+
+bool NavBridge::odomAt(qint64 targetMs, double *x, double *y) const
+{
+    if (_odomRingCount <= 0 || !x || !y)
+        return false;
+
+    // 环里按时间升序（写满后 head 指向最旧），线性插值取 targetMs 时刻位姿
+    int prevIdx = -1;
+    for (int k = 0; k < _odomRingCount; ++k)
+    {
+        const int i = (_odomRingHead - _odomRingCount + k + kOdomRingN * 2) % kOdomRingN;
+        const qint64 t = _odomRing[i].ms;
+        if (t >= targetMs)
+        {
+            if (prevIdx < 0)
+            {
+                // 目标早于全部历史：只能用最旧样本
+                *x = _odomRing[i].x;
+                *y = _odomRing[i].y;
+                return true;
+            }
+            const OdomSample &a = _odomRing[prevIdx];
+            const OdomSample &b = _odomRing[i];
+            const double span = static_cast<double>(b.ms - a.ms);
+            const double f = (span > 1e-9)
+                                 ? static_cast<double>(targetMs - a.ms) / span : 0.0;
+            *x = a.x + (b.x - a.x) * f;
+            *y = a.y + (b.y - a.y) * f;
+            return true;
+        }
+        prevIdx = i;
+    }
+
+    // 目标晚于全部历史：用最新样本
+    const int lastIdx = (_odomRingHead - 1 + kOdomRingN) % kOdomRingN;
+    *x = _odomRing[lastIdx].x;
+    *y = _odomRing[lastIdx].y;
+    return true;
 }
 
 bool NavBridge::rtkFresh(qint64 now) const

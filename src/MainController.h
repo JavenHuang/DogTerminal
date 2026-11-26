@@ -152,6 +152,27 @@ private:
     // mapreset 时把当前差分 yaw 读数记为零位：之后差分报的角度都减这个零位，
     // 等于"mapreset 那一刻的差分朝向 = 地图 0°"。开机标定一次，运行期不再改。
     double _rtkYawZero = 0.0;
+    // 差分航向的"自身角速度"：用来判这份真值是不是在描述一次快速转动。
+    // 不能拿 _st.yawRate 判——状态包 1Hz + 300ms 时效后大部分时间是 0，
+    // 快转时反而被判成"慢速"，于是强校，正是要避免的情形。
+    double _yfPrevYaw = 0.0;
+    qint64 _yfPrevMs = 0;
+    bool   _yfSeen = false;
+    // 位置跟随的偏移速率限用"上次修正时刻"算 dt（差分帧周期不恒定）
+    qint64 _rkCorrMs = 0;
+
+    // ---- 差分延时 τ 在线估计 ----
+    // 差分帧描述的是 t-τ 时刻的真值（实测 τ 1~2s，帧周期 0.26~0.37s 还会漂）。
+    // 拿"过去的位移"当"此刻的位移"，会把 v·τ 的滞后永久写进位姿：
+    // 2m/s × 1.3s ≈ 2.6m，导航据此判"还没到"，于是一路冲过终点再回头。
+    // 估计方法：把差分相邻两帧的位移，和里程计在 τ 窗口内的位移对齐，
+    // 扫 τ∈[0,3]s 取残差平方和最小者；只有明显优于 τ=0 才采信。
+    double _rtkDelaySec = 0.0;
+    qint64 _rkPrevFixMs = 0;
+    double _rkPrevFixX = 0.0;
+    double _rkPrevFixY = 0.0;
+    qint64 _rtkDelayLogMs = 0;
+    void updateRtkDelay(double ax, double ay, qint64 fixMs);
 
     // ---- 差分异常 → 先停车（[Rtk] GuardStop=true）----
     // 现场实测（11-16 两份日志）：差分位置会在相邻格点间来回跳（同一段行走 x 在
@@ -169,8 +190,11 @@ private:
     bool   _rkGuardSeen = false;
     // 每拍调用（20Hz）：断流 / 单帧跳格 → 停车；连续稳定 → 恢复
     void updateRtkGuard();
-    // 把位姿钉到差分推算位置（基准 + 转角换算），返回是否真的修正了位姿
-    bool applyRtkFollowTo(double ax, double ay);
+    // 把位姿钉到差分推算位置（基准 + 转角换算），返回是否真的修正了位姿。
+    // odomDx/odomDy：从 t-τ 到 t 的里程计位移，用来把"延迟的真值"接回此刻
+    // （pose(t) = RTK(t-τ) + [odom(t) - odom(t-τ)]）。τ 未知/为 0 时传 0，
+    // 行为与旧版一致。
+    bool applyRtkFollowTo(double ax, double ay, double odomDx = 0.0, double odomDy = 0.0);
     // 每收到一帧差分（已被跳变门控接受）调用一次
     void syncRtkFollow();
     // 取消某任务"待发布的到点复核结果"：新任务抢占时调用，

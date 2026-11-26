@@ -638,7 +638,7 @@ void MainController::applyRtkAnchor(double ax, double ay, double mapX, double ma
 // 把位姿钉到差分推算位置：基准（平移）+ 差分位移
 // 返回 true 表示位姿真的被修正了（_st/_dr 已同步）
 // ============================================================
-bool MainController::applyRtkFollowTo(double ax, double ay)
+bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, double odomDy)
 {
     double mx = 0.0;
     double my = 0.0;
@@ -679,8 +679,12 @@ bool MainController::applyRtkFollowTo(double ax, double ay)
 
     const double drx = ax - _rkBaseRtkX;
     const double dry = ay - _rkBaseRtkY;
-    const double tx = _rkBaseMapX + drx;
-    const double ty = _rkBaseMapY + dry;
+    // 差分帧描述的是 t-τ 时刻（τ 由 updateRtkDelay 在线估）。目标位置必须
+    // 加上"从 t-τ 到现在走掉的 odomDx/odomDy"，否则位姿永久落后 v·τ：
+    // 2m/s × 1.3s ≈ 2.6m，导航据此以为"还没到"，于是一路冲过终点再转头回来。
+    // τ 估成 0 时这两项为 0，退化成旧行为。
+    const double tx = _rkBaseMapX + drx + odomDx;
+    const double ty = _rkBaseMapY + dry + odomDy;
     const double ex = tx - mx;
     const double ey = ty - my;
     const double err = std::sqrt(ex * ex + ey * ey);
@@ -689,18 +693,23 @@ bool MainController::applyRtkFollowTo(double ax, double ay)
     // 地图），地图坐标就整体偏离差分绝对值一个常量，之后每帧 err 又只有
     // 0.x m、照样"钉得动"，偏移永远不会被发现（实测固化 5.3m，导航按偏移
     // 后的位置算剩余距离，一直以为没到点，就是现场"总跑过头"）。
+    // 跟随策略：偏移一阶滤波 + 速率限，取代原来的"每帧最多 0.60m"限幅。
     //
-    // 跟随策略（顺畅优先，不做"死区 + 突跳"）：
-    //   <0.15m        → 格点量化噪声，不动位姿
-    //   0.15m ~ 1.5m  → 按比例连续软纠：每帧往差分拉一部分，位姿平滑收敛，
-    //                   打滑漂移被持续抑制，不会"漂到门限再跳一次"
-    //   ≥1.5m         → 里程计已彻底不可信，直接把差分位置给狗，
-    //                   不停车、不取消任务、不重置基准
-    const double kHardFollowM = 1.5;
+    // 为什么不能用 0.60m/帧：差分帧周期实测 0.26~0.37s，0.60m/帧 折合 1.6~2.3m/s
+    // 的修正速率，现场表现就是位姿瞬移（15:04:31 一帧 y 从 -22.96 跳到 -22.22，
+    // 0.74m），导航剩余距离随之突变，狗跟着甩一次舵。
+    // 而差分本身滞后 1~2s，这份值描述的是"过去"，瞬移等于把过去的位置当此刻用。
+    //
+    // 现在的口径：
+    //   <0.15m         格点量化噪声，不动
+    //   0.15m ~ 3.0m   一阶趋近（τ=0.8s）+ 速率上限 0.35m/s，平滑收敛
+    //   ≥3.0m          里程计已彻底不可信（实测出现过 613m 差），只能硬对齐
     const double kSoftBase    = 0.15;
-    const double kSoftGain    = 0.45;
+    const double kHardFollowM = 3.0;
+    const double kTauSec      = 0.8;
+    const double kMaxCorrRate = 0.35;
 
-    if (err < 0.15)
+    if (err < kSoftBase)
     {
         _rkFollowValid = true;
         _rkFollowX = ax;
@@ -708,21 +717,29 @@ bool MainController::applyRtkFollowTo(double ax, double ay)
         return false;
     }
 
-    double kFix = 1.0;
-    if (err < kHardFollowM)
+    double corr = 0.0;
+    if (err >= kHardFollowM)
     {
-        kFix = kSoftBase + kSoftGain * (err - 0.15);
-        if (kFix < 0.15) kFix = 0.15;
-        if (kFix > 0.85) kFix = 0.85;
+        corr = err;                       // 不钳位，一次对齐
     }
+    else
+    {
+        const qint64 tCorr = nowMs();
+        double dtSec = 0.26;              // 差分典型帧周期
+        if (_rkCorrMs > 0 && tCorr > _rkCorrMs)
+            dtSec = static_cast<double>(tCorr - _rkCorrMs) / 1000.0;
+        if (dtSec > 0.5)
+            dtSec = 0.5;                  // 断流后首帧不放大步长
+        _rkCorrMs = tCorr;
 
-    // 单次修正量限幅：DrPose 把 odom 跳变帧整帧丢弃（实测 3 分钟丢 5 帧共 3.69m），
-    // 位姿会落后好几米；若一次性拉回，位姿瞬移、导航方向突变，现场表现为轨迹上
-    // 突然一条斜穿直线。这里每次最多补 0.60m，剩余误差下一帧继续，1s 内平滑追平。
-    const double kMaxCorrectionM = 0.60;
-    double corr = err * kFix;
-    if (corr > kMaxCorrectionM)
-        corr = kMaxCorrectionM;
+        const double frac = 1.0 - std::exp(-dtSec / kTauSec);
+        corr = err * frac;
+        const double cap = kMaxCorrRate * dtSec;
+        if (corr > cap)
+            corr = cap;
+        if (corr > err)
+            corr = err;
+    }
     const double ux = (err > 1e-9) ? (ex / err) : 0.0;
     const double uy = (err > 1e-9) ? (ey / err) : 0.0;
     const double kx = mx + ux * corr;
@@ -731,8 +748,8 @@ bool MainController::applyRtkFollowTo(double ax, double ay)
     if (err >= kHardFollowM)
     {
         qWarning().noquote()
-            << QStringLiteral("[Anchor] 差分偏差 %1m ≥ %2m（里程计已不可信），"
-                              "直接把差分位置给狗：地图(%3, %4) → 差分(%5, %6)")
+            << QStringLiteral("[Anchor] 差分偏差 %1m ≥ %2m（里程计已彻底不可信），"
+                              "一次性对齐：地图(%3, %4) → 差分(%5, %6)")
                    .arg(err, 0, 'f', 2).arg(kHardFollowM, 0, 'f', 2)
                    .arg(mx, 0, 'f', 2).arg(my, 0, 'f', 2)
                    .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2);
@@ -779,15 +796,31 @@ void MainController::syncRtkFollow()
     if (!_rtk->lastFix(&ax, &ay, &fixMs, &ayaw))
         return;
 
-    // 差分航向 = 绝对真值：每个差分帧都把局部 yaw 钉到差分地图角，
-    // 与位置是否跨格、是否开启 PosFollow 无关（同格冻结时角度仍照常钉）。
-    // 帧间由陀螺积分桥接。mapreset 时当前差分 yaw 已记为零位，这里先减零位再换算。
+    // 差分航向：延迟 1~2s 的绝对真值，只能用来"校准陀螺链的偏置"，
+    // 不能每帧赋给当前朝向。赋值等于把 t-τ 的角度搬到 t：狗以 55°/s 转向时，
+    // 误差就是 55×1.3≈71°；而陀螺链自漂只有约 2.6°/s，1.3s 才 3.4°。
+    // 帧间由 YawStabilizer 的陀螺积分桥接，这里只推进偏置。
     if (_cfg.rtkYawFollow && _map.hasReference())
     {
         const double mapYaw = DogProtocol::radStd(ayaw - _rtkYawZero);
         const double localYaw = _map.mapYawToLocalYaw(mapYaw);
-        _yaw->forceReference(localYaw);
-        _st.yaw = localYaw;
+
+        // fastTurn 用"差分自身角速度"判，不用 _st.yawRate：
+        // 状态包 1Hz + 300ms 时效，快转时反而会读到 0，导致误判成慢速强校。
+        const qint64 nowY = (fixMs > 0) ? fixMs : nowMs();
+        bool fastTurn = false;
+        if (_yfSeen && (nowY - _yfPrevMs) > 50)
+        {
+            const double dtY = static_cast<double>(nowY - _yfPrevMs) / 1000.0;
+            const double dyawRad = DogProtocol::radStd(ayaw - _yfPrevYaw);
+            fastTurn = std::fabs(dyawRad / dtY) > (5.0 * M_PI / 180.0);
+        }
+        _yfPrevYaw = ayaw;
+        _yfPrevMs = nowY;
+        _yfSeen = true;
+
+        _yaw->applyExternalCorrection(localYaw, fastTurn);
+        _st.yaw = _yaw->yaw();
     }
 
     // 位置跟随：仅在 PosFollow 且位姿走 dr 时生效（角度路径已在上面独立完成）
@@ -795,6 +828,9 @@ void MainController::syncRtkFollow()
         return;
 
     const qint64 nowFix = fixMs > 0 ? fixMs : nowMs();
+
+    // τ 在线估计：差分帧描述的是 t-τ，先把 τ 估出来才能把"过去的真值"接回此刻
+    updateRtkDelay(ax, ay, nowFix);
 
     // 同格冻结：差分值没动就不碰位姿，交给 DrPose 推进
     if (_rkGuardSeen
@@ -808,7 +844,115 @@ void MainController::syncRtkFollow()
     _rkGuardLastY = ay;
     _rkGuardLastChangeMs = nowFix;
 
-    applyRtkFollowTo(ax, ay);
+    // 把"t-τ 的真值"接回此刻：pose(t) = RTK(t-τ) + [odom(t) - odom(t-τ)]
+    // τ≈0 时两项为 0，退化成旧行为，所以这一改动在 τ 未估出来前是安全的。
+    double odomDx = 0.0;
+    double odomDy = 0.0;
+    if (_rtkDelaySec > 0.02 && _nav)
+    {
+        const qint64 tDelay = nowFix - static_cast<qint64>(_rtkDelaySec * 1000.0);
+        double ox0 = 0.0, oy0 = 0.0, ox1 = 0.0, oy1 = 0.0;
+        if (_nav->odomAt(tDelay, &ox0, &oy0) && _nav->odomAt(nowFix, &ox1, &oy1))
+        {
+            odomDx = ox1 - ox0;
+            odomDy = oy1 - oy0;
+        }
+    }
+
+    applyRtkFollowTo(ax, ay, odomDx, odomDy);
+}
+
+// ============================================================
+// 差分延时 τ 在线估计
+//
+// 原理：差分相邻两帧的位移 dR 是"真实走过的位移"，只是它发生在 t-τ 窗口。
+// 而里程计在 (t-τ-dtFix, t-τ) 窗口内的位移 dO(τ) 应当与 dR 相等。
+// 所以扫 τ∈[0,3]s，取 ‖dO(τ) - dR‖² 最小的那个 τ。
+//
+// 为什么必须用纯 odom 而不是融合位姿：融合位姿已经被差分校正过，
+// 拿它去对齐差分等于自反馈，估出来恒接近 0。
+//
+// 采信条件：最优残差必须明显优于 τ=0（<60%）。匀速直线时 τ 本来不可辨识，
+// 这时候宁可不改，也不要被量化锯齿推着乱跳。
+// ============================================================
+void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
+{
+    if (!_nav || fixMs <= 0)
+        return;
+
+    if (_rkPrevFixMs > 0 && fixMs > _rkPrevFixMs)
+    {
+        const double dtFix = static_cast<double>(fixMs - _rkPrevFixMs) / 1000.0;
+        if (dtFix >= 0.05 && dtFix <= 2.5)
+        {
+            const double dxR = ax - _rkPrevFixX;
+            const double dyR = ay - _rkPrevFixY;
+            const double dR  = std::sqrt(dxR * dxR + dyR * dyR);
+
+            // 位移太小：格点量化（0.61×0.42m）的噪声压过信号，不估
+            if (dR >= 0.20)
+            {
+                // 先算 τ=0 的基线残差，作为"要不要采信"的比较基准
+                double res0 = 1e18;
+                {
+                    double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+                    if (_nav->odomAt(fixMs, &x0, &y0)
+                        && _nav->odomAt(fixMs - static_cast<qint64>(dtFix * 1000.0), &x1, &y1))
+                    {
+                        const double rx = (x1 - x0) - dxR;
+                        const double ry = (y1 - y0) - dyR;
+                        res0 = rx * rx + ry * ry;
+                    }
+                }
+
+                double bestTau = _rtkDelaySec;
+                double bestRes = 1e18;
+                for (int k = 0; k <= 30; ++k)
+                {
+                    const double tau = 0.1 * k;
+                    double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+                    if (!_nav->odomAt(fixMs - static_cast<qint64>(tau * 1000.0), &x0, &y0))
+                        continue;
+                    if (!_nav->odomAt(fixMs - static_cast<qint64>((tau + dtFix) * 1000.0),
+                                      &x1, &y1))
+                        continue;
+                    const double rx = (x1 - x0) - dxR;
+                    const double ry = (y1 - y0) - dyR;
+                    const double r2 = rx * rx + ry * ry;
+                    if (r2 < bestRes)
+                    {
+                        bestRes = r2;
+                        bestTau = tau;
+                    }
+                }
+
+                if (bestRes < res0 * 0.6)
+                {
+                    // 指数平滑（0.85/0.15）：单帧估计算受格点锯齿影响很大，
+                    // 下标取太激进会让 τ 逐帧跳，补偿量跟着抖，位姿反而更晃。
+                    _rtkDelaySec = 0.85 * _rtkDelaySec + 0.15 * bestTau;
+                }
+
+                const qint64 now = nowMs();
+                if (bestRes < 1e17 && (_rtkDelayLogMs == 0 || (now - _rtkDelayLogMs) >= 10000))
+                {
+                    _rtkDelayLogMs = now;
+                    qInfo().noquote()
+                        << QStringLiteral("[Rtk] 延时估计 τ=%1s（最优残差 %2m / τ=0 残差 %3m，"
+                                          "本帧差分位移 %4m，帧间隔 %5s）")
+                               .arg(_rtkDelaySec, 0, 'f', 2)
+                               .arg(std::sqrt(bestRes), 0, 'f', 3)
+                               .arg(res0 < 1e17 ? std::sqrt(res0) : -1.0, 0, 'f', 3)
+                               .arg(dR, 0, 'f', 2)
+                               .arg(dtFix, 0, 'f', 3);
+                }
+            }
+        }
+    }
+
+    _rkPrevFixMs = fixMs;
+    _rkPrevFixX = ax;
+    _rkPrevFixY = ay;
 }
 
 // ============================================================

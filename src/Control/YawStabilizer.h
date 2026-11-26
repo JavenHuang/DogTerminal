@@ -44,7 +44,28 @@ public:
     // 外部真值接管航向（差分标定后角度即绝对真值）：把局部 yaw 直接钉到指定值，
     // 并重置陀螺连续性状态（连续推算、raw 对齐、运动窗口）。此后 update() 从该值
     // 继续陀螺积分桥接；运行期不再触发位移重建/raw 重锚/可疑裁决。
+    // 【只用于"建参考/静止对齐"这一瞬】逐帧喂差分请用 applyExternalCorrection()。
     void forceReference(double localYawRad);
+
+    // 外部真值逐帧校准（差分延迟 1~2s 时必须走这条，不能再用 forceReference）。
+    //
+    // 结构：内部维护两条量——
+    //   _yawGyro   纯陀螺积分链（永不被人为赋值打断，只有 forceReference 建基准时对齐一次）
+    //   _extBias   差分相对陀螺链的偏置（缓慢吸收零偏与累积漂移）
+    //   输出 _yawCorrected = _yawGyro + _extBias
+    //
+    // 为什么不直接赋值：差分帧描述的是 t-τ（τ≈1~2s）。狗以 55°/s 转向时，
+    // 直接把 t-τ 的角度赋给当前朝向，等于把航向拉回过去 55×1.3≈71°。
+    // 实测 14:50 那段 headingErr 恒 -118°、turnJoy 满舵而 gyro 只有 0.3°/s，
+    // 一部分就来自这种滞后。陀螺链自漂约 2.6°/s，1.3s 只有 3.4°，远小于 71°。
+    //
+    // fastTurn = 调用方按 |yawRate| 判定（>5°/s 视为快转）。快转期几乎不校，
+    // 慢速/静止期正常收敛。|err|>45° 视为差分野值，不校也不惩罚。
+    void applyExternalCorrection(double localYawRad, bool fastTurn);
+
+    // 诊断量（只读）：偏置与因野值被拒的次数
+    double externalBias() const { return _extBias; }
+    int externalRejectCount() const { return _extRejectCount; }
 
     // 诊断量（只读）：陀螺积分推算的连续 yaw、静止锁状态、航向是否待校核
     double gyroYaw() const { return _yawGyro; }
@@ -67,6 +88,10 @@ private:
     double _lastRawYaw = 0.0;
     double _gyroAccum = 0.0;      // 自上次 raw yaw 变化以来的陀螺积分 rad
     double _yawGyro = 0.0;        // 陀螺积分推算的连续 yaw（raw 停更/突变时保持连续性）
+    // 外部真值偏置：输出 = _yawGyro + _extBias。差分只改这里，不改陀螺链。
+    double _extBias = 0.0;
+    int _extRejectCount = 0;      // 因 |err| 超过野值门限而未应用的帧数
+    qint64 _extLastLogMs = 0;     // 野值/大残差告警节流
     bool _yawSuspect = false;     // 航向基准可疑（检测到跳变且尚无位移证据）
     qint64 _suspectSinceMs = 0;
     qint64 _lastYawMs = 0;

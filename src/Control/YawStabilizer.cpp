@@ -30,12 +30,73 @@ void YawStabilizer::forceReference(double localYawRad)
     const double y = DogProtocol::radStd(localYawRad);
     _yawCorrected = y;
     _yawGyro = y;
+    _extBias = 0.0;          // 建基准这一瞬陀螺链与真值重合，偏置归零
     _lastRawYaw = y;
     _yawInit = true;
     _yawSuspect = false;
     _gyroAccum = 0.0;
     _mwActive = false;
     _dispYawValid = false;
+}
+
+void YawStabilizer::applyExternalCorrection(double localYawRad, bool fastTurn)
+{
+    if (!_cfg.poseExternalYawRef)
+    {
+        // 非外部真值模式：没有"陀螺链 + 偏置"的分层结构，沿用旧的每帧硬钉，
+        // 保持 Rtk/YawFollow 单独打开时的原有行为。
+        forceReference(localYawRad);
+        return;
+    }
+    if (!_yawInit)
+    {
+        forceReference(localYawRad);
+        return;
+    }
+
+    const double target = DogProtocol::radStd(localYawRad);
+    const double cur = DogProtocol::radStd(_yawGyro + _extBias);
+    const double err = DogProtocol::radStd(target - cur);
+    const double errAbs = std::fabs(err);
+
+    // 野值门限：差分与陀螺链差得离谱，只可能是差分野值或 τ 估错。
+    // 实测这份日志里出现过差分 yaw 单帧跳 78°、坐标跳 613m 的情况，
+    // 这种帧绝不能进偏置估计，否则一帧就把航向拉偏几十度。
+    // 快转期放宽到 120°：快转时 err 本来就可能很大（延迟所致），而那时 gain
+    // 只有 0.02，采信它也不会把朝向拽走；门限卡 45° 反而会让快转期完全不校，
+    // 陀螺漂移只能一路累积到转向结束。
+    const double rejectRad = (fastTurn ? 120.0 : 45.0) / kRadToDeg;
+    if (errAbs > rejectRad)
+    {
+        ++_extRejectCount;
+        const qint64 now = nowMs();
+        if ((now - _extLastLogMs) > 3000)
+        {
+            _extLastLogMs = now;
+            qWarning().noquote()
+                << QStringLiteral("[Pose] 差分航向残差 %1° 超过门限 %2°，本帧不校"
+                                  "（累计 %3 帧）：疑似差分野值或延时估计错误")
+                       .arg(err * kRadToDeg, 0, 'f', 1)
+                       .arg(rejectRad * kRadToDeg, 0, 'f', 0)
+                       .arg(_extRejectCount);
+        }
+        return;
+    }
+
+    // 增益：快转期几乎不校（差分滞后 1~2s，校了等于把航向拉回过去）；
+    // 慢速/静止期 τ≈0.5s 收敛（20Hz 下每帧 0.10）。单帧步长再钳 ±3°，
+    // 保证即使 err 很大也不会造成朝向跳变。
+    const double gain = fastTurn ? 0.02 : 0.10;
+    double stepB = gain * err;
+    const double maxStep = 1.5 / kRadToDeg;   // 单帧偏置上限 1.5°（20Hz ≈ 30°/s 等效），不拽朝向
+    if (stepB > maxStep)
+        stepB = maxStep;
+    else if (stepB < -maxStep)
+        stepB = -maxStep;
+
+    _extBias = DogProtocol::radStd(_extBias + stepB);
+    if (!_staticLocked)
+        _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
 }
 
 void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
@@ -170,14 +231,15 @@ void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
 
     // ---- 外部真值接管航向（差分标定后角度即绝对真值）----
     // 不再做 raw 仲裁 / 可疑标记 / 位移方向重建：那些等于运行期重标定角度。
-    // 帧间只靠陀螺积分桥接；绝对朝向由 forceReference() 每个差分帧钉入。
+    // 帧间只靠陀螺积分桥接；差分帧由 applyExternalCorrection() 校准偏置，
+    // 不直接改写 _yawGyro（陀螺链必须连续，才谈得上"用狗体算、差分延时校准"）。
     if (_cfg.poseExternalYawRef)
     {
         _lastRawYaw = raw;
         _gyroAccum = 0.0;
         _yawSuspect = false;
         if (!_staticLocked)
-            _yawCorrected = _yawGyro;
+            _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
         return;
     }
 

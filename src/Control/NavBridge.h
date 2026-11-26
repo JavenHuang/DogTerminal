@@ -61,6 +61,32 @@ public:
     double &velTurnRef() { return _velTurn; }
     double &velShiftRef() { return _velShift; }
 
+    // ============================================================
+    // 纯里程计位姿历史（环形缓冲，约 6s）
+    //
+    // 用途：差分的值描述的是 t-τ 时刻（τ 实测 1~2s，帧周期 0.26~0.37s 还会漂）。
+    // 要把"过去的真值"接回"此刻"，必须知道从 t-τ 到 t 走了多少：
+    //     pose(t) = RTK(t-τ) + [odom(t) - odom(t-τ)]
+    // 同时 τ 本身也要靠"差分位移 ↔ 里程计位移"的对齐来在线估。
+    // 两点都要一份纯 odom 的历史，不能拿已融合位姿（那已被 RTK 校正过，
+    // 自反馈会把 τ 估成 0）。
+    // ============================================================
+    bool odomAt(qint64 targetMs, double *x, double *y) const;
+
+private:
+    struct OdomSample
+    {
+        qint64 ms;
+        double x;
+        double y;
+    };
+    static const int kOdomRingN = 256;   // ~6s @40Hz
+    OdomSample _odomRing[kOdomRingN];
+    int _odomRingHead = 0;               // 下一个写入位置
+    int _odomRingCount = 0;
+    qint64 _odomRingLastMs = 0;
+    void pushOdomSample(qint64 now);
+
 private:
     const TerminalConfig &_cfg;
     Navigator &_navigator;
