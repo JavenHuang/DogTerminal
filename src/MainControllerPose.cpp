@@ -421,6 +421,32 @@ bool MainController::tryAutoMapReset(double localX, double localY)
 
 bool MainController::resetMapReference(double localX, double localY, double localYaw)
 {
+    // ============================================================
+    // 【本次启动只标定一次】用户口径（2026-11-27）：
+    //   终端运行时由它自己检查差分稳定性并自动标定一次；此后任何再次标定
+    //   （包括服务器周期性下发的 mapreset/0x15）一律拒绝，只告警。
+    //
+    // 为什么必须拦住：UIEDC 的标定面板是 10 秒一轮，如果在运行期反复接受
+    // mapreset，等于每 10 秒把原点、航向零位、refYaw 整体重写一次——
+    // 地图系朝向每次换一个常量，差分零位又跟着换，表现为"越走越偏"、
+    // "直线走出大圆弧"（位姿与目标点不在同一个坐标系里）。
+    //
+    // 需要重标定 → 重启终端，启动时重新走一遍"差分稳定"判据。
+    // ============================================================
+    if (_autoCalibDone)
+    {
+        static qint64 s_lastRejectDoneMs = 0;
+        const qint64 tNow = nowMs();
+        if ((tNow - s_lastRejectDoneMs) > 5000)
+        {
+            s_lastRejectDoneMs = tNow;
+            qWarning().noquote()
+                << QStringLiteral("[Map] 本次启动已标定，拒绝再次标定（只告警、不改参考）"
+                                  "—— 需要重标定请重启终端");
+        }
+        return false;
+    }
+
     // 现场流程：终端启动 → 朝东 → 差分上报几帧 → mapreset（差分坐标给狗、差分角度记 0°）。
     // 所以差分启用时，建参考必须有新鲜差分帧。拿不到就**不建**，绝不再建
     // origin=(0,0)/零位=0 的假参考：那种参考会让地图整体偏一个常量，之后每帧
@@ -507,6 +533,9 @@ bool MainController::resetMapReference(double localX, double localY, double loca
                 "建议先停稳再下发 mapreset").arg(_st.speed, 0, 'f', 2);
         }
     }
+    // 标定成功即上锁：本次启动之后任何重标定请求都被函数开头的守卫挡掉。
+    // （tryAutoMapReset 里自己也置一次，冗余无害；这里覆盖服务器手发 mapreset 的路径。）
+    _autoCalibDone = true;
     return true;
 }
 

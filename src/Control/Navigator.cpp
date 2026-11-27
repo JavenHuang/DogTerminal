@@ -259,11 +259,13 @@ void Navigator::start(quint32 taskId, double localX, double localY,
     _targetY = localY;
     // 速度/到达半径：采用调用方传入的服务端下发值；
     // 传 0 表示服务端没给，回落终端配置默认值。
-    // 【速度额外加终端上限】CommandRouter 已经钳过一次，这里兜第二道：
-    // 现场 11-27 日志 "限速2.00" 说明这道上限在两道关都没兜住。
+    // 【2026-11-27 口径变更】Nav/MaxLinearSpeed=0 → 不钳，服务端要 2m/s 就按 2m/s；
+    // 非 0 时才作为第二道安全上限。两条都为空时兜底 1.0，避免 _maxSpeed=0 导致不动。
     _maxSpeed = (maxSpeed > 0.0) ? maxSpeed : _params.maxLinearSpeed;
     if (_params.maxLinearSpeed > 0.0 && _maxSpeed > _params.maxLinearSpeed)
         _maxSpeed = _params.maxLinearSpeed;
+    if (_maxSpeed <= 0.0)
+        _maxSpeed = 1.0;
     _arriveRadius = (arriveRadius > 0.0) ? arriveRadius : _params.arriveRadiusDefault;
     _timeoutMs = timeoutMs;
     _startMs = QDateTime::currentMSecsSinceEpoch();

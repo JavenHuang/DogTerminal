@@ -263,6 +263,8 @@ private:
     // 重建地图参考（尺度从 YawStabilizer 取，参考变更后仍沿用）
     // 差分启用时必须"差分帧新鲜"才建得成，否则返回 false 且不改任何状态
     bool resetMapReference(double localX, double localY, double localYaw) override;
+    // 标定只做一次：成功即 _autoCalibDone=true，之后 Router 拒收一切重标定
+    bool mapReferenceLocked() const override { return _autoCalibDone; }
     bool rtkFixFresh(qint64 *ageMs) const override;
     // 启动自动标定：等差分"停稳且不漂"再建参考，替代人工 mapreset。
     // 返回 true 表示本次调用完成了标定（调用方据此打一条日志）。

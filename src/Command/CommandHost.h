@@ -30,6 +30,12 @@ public:
     // 差分没到就建参考，origin/零位只能暂记 0，之后整张地图偏一个常量，改不回来。
     virtual bool resetMapReference(double localX, double localY, double localYaw) = 0;
 
+    // 本次启动是否已完成地图参考标定。
+    // 口径：终端启动后自己检查差分稳定性、自动标定一次；成功即上锁。
+    // 上锁后 Router 侧一律拒收 mapreset/mapline，只回 FAILED + 告警，
+    // 不再执行（避免 UIEDC 10s 一轮的标定面板把坐标系反复重写）。
+    virtual bool mapReferenceLocked() const = 0;
+
     // 差分帧是否新鲜（差分未启用时恒 true，判据不适用）。
     // ageMs 出参给"已多少 ms 没更新"的提示用，可为 nullptr。
     virtual bool rtkFixFresh(qint64 *ageMs) const = 0;

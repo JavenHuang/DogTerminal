@@ -196,9 +196,12 @@ void MainController::maybeFinishArriveVerify(qint64 nowMs)
                    .arg(_cfg.navArriveMaxFix - _avFixLeft)
                    .arg(_cfg.navArriveFixRadiusM, 0, 'f', 2)
                    .arg(_avFixLeft);
-        // 修正段用小速度：到达半径只有 0.1m，按巡航 0.8m/s 冲进去必然过冲、
+        // 修正段用小速度：到达半径只有 0.1m，按巡航速度冲进去必然过冲、
         // 再反向找点，来回蹭几次就把复核窗口耗掉。0.35m/s 时单帧位移 1.7cm。
-        const double fixSpeed = qMin(_navigator->params().maxLinearSpeed, 0.35);
+        // 【注意】MaxLinearSpeed 现在可为 0（= 不钳、按服务端值），不能直接拿来取 min，
+        // 否则 0 会让补段速度变 0、狗原地卡死。只在配置为正时才参与取小。
+        const double cfgCap = _navigator->params().maxLinearSpeed;
+        const double fixSpeed = (cfgCap > 0.0) ? qMin(cfgCap, 0.35) : 0.35;
         _navigator->start(_avTaskId, tx, ty, fixSpeed,
                           _cfg.navArriveFixRadiusM, 30000);
         return;

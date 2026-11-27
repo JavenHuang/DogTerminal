@@ -156,13 +156,17 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
 
     // 速度与到达半径：服务端下发值优先，下发 0（或负值）视为"用终端默认"。
     //
-    // 【速度例外：终端上限必须生效】到达半径可以放宽（服务端要 0.3m 就照办），
-    // 但线速度不能——服务端下发 2.00 时原来直接采用，ini 的 Nav/MaxLinearSpeed
-    // 完全没被用上。现场 11-27 16:26/16:32 日志里 "[Nav] 输出 forwardJoy= 2"
-    // 就是 2.0m/s 真指令：满速 walk 步态左右腿不同步，狗会自己打转
-    // （弧半径 v/ω ≈ 1.8m），直线走成一个大圈。这里与终端上限取小值。
+    // 【2026-11-27 口径变更：速度不再被终端上限压】
+    // 现场要求"服务端下发多少就执行多少，例如 2m/s"。所以
+    //   Nav/MaxLinearSpeed = 0  → 完全不钳，直接采用服务端值；
+    //   Nav/MaxLinearSpeed > 0  → 仍作为安全上限钳位（原行为）。
+    // 这里保留钳位代码但默认走"不钳"路径，现场想限速只改 ini，不用改代码。
+    // 风险提示：满速 walk 步态左右腿不同步时狗会自转（弧半径 v/ω≈1.8m），
+    // 表现为"直线走成大圈"；那是步态/机械层面，终端只能靠控制律部分补偿。
     double maxSpeed = (cmd.maxSpeed > 0.0) ? cmd.maxSpeed
                                           : _cfg.navParams.maxLinearSpeed;
+    if (maxSpeed <= 0.0)
+        maxSpeed = 1.0;                  // 服务端与 ini 都没给：兜底 1.0
     const double capSpeed = _cfg.navParams.maxLinearSpeed;
     if (capSpeed > 0.0 && maxSpeed > capSpeed)
         maxSpeed = capSpeed;
@@ -339,9 +343,12 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
             return;
         }
     }
-    // 速度上限与终端配置取小值（理由见 handleMoveCmd 同段注释）
+    // 速度：服务端下发多少就执行多少（Nav/MaxLinearSpeed=0 时完全不钳，
+    // 非 0 时仍作为安全上限；理由与 handleMoveCmd 同段注释一致）
     double maxSpeed = (cmd.maxSpeed > 0.0) ? cmd.maxSpeed
                                           : _cfg.navParams.maxLinearSpeed;
+    if (maxSpeed <= 0.0)
+        maxSpeed = 1.0;                  // 服务端与 ini 都没给：兜底 1.0
     const double capSpeed = _cfg.navParams.maxLinearSpeed;
     if (capSpeed > 0.0 && maxSpeed > capSpeed)
         maxSpeed = capSpeed;
@@ -578,6 +585,17 @@ void CommandRouter::handleMapCalibCmd(const QByteArray &body)
     {
     case DogProtocol::MC_RESET:
     {
+        // 【标定只做一次】启动时由终端自己按"差分稳定"判据自动标定；成功即上锁。
+        // 之后服务器再下发 mapreset（UIEDC 的标定面板 10s 一轮）一律拒收、只告警。
+        // 反复重标定会让原点/零位/refYaw 每 10 秒换一套，表现为"越走越偏、直线画大弧"。
+        if (_host.mapReferenceLocked())
+        {
+            qWarning().noquote()
+                << QStringLiteral("[Map] 参考重建被拒绝: 本次启动已标定（只允许启动时自动标定一次）");
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                            QStringLiteral("本次启动已标定，不再接受重标定（需重标定请重启终端）"));
+            return;
+        }
         if (!_cfg.mapParams.enabled)
         {
             qWarning().noquote() << "[Map] 参考重建被拒绝: 地图坐标未启用（[Map] Enabled）";
@@ -639,6 +657,16 @@ void CommandRouter::handleMapCalibCmd(const QByteArray &body)
     case DogProtocol::MC_CHECK_LINE:
     {
         const bool checkOnly = (cmd.action == DogProtocol::MC_CHECK_LINE);
+        // 直线标定会改写 Scale 与 refYaw（等于旋转地图系），同属"重标定"。
+        // 已标定后一律拒收；MAPCHECK 只做预检不改状态，仍放行给 UI 看结果。
+        if (!checkOnly && _host.mapReferenceLocked())
+        {
+            qWarning().noquote()
+                << QStringLiteral("[Map] 直线标定被拒绝: 本次启动已标定（运行期不再重标定）");
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                            QStringLiteral("本次启动已标定，不再接受重标定（需重标定请重启终端）"));
+            return;
+        }
         if (!_dog->isConnected() || !odom.valid)
         {
             qWarning().noquote() << "[Map] 直线标定被拒绝: 里程计尚未就绪"
