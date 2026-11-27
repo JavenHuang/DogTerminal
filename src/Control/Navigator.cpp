@@ -806,10 +806,17 @@ void Navigator::update(double localX, double localY, double localYaw,
         int skip = 0;
         if (_path.size() >= 2)
         {
-            _path[0] = QPointF(localX, localY);
-            // 首点已经就是狗位置，不需要再判"是否越过"——原来从 0 开始判，
-            // dA=0 必然命中 passRadius，无条件裁掉 1 点，把下面的判据一起带偏。
-            skip = 1;
+            const QPointF &p0 = _path.at(0);
+            const double d0 = std::hypot(p0.x() - localX, p0.y() - localY);
+            // 【只在首点就在脚下时才替换】2026-11-27 17:44 现场：3 点路径被无条件
+            // 把 path[0] 拍成狗当前位置并裁掉，等于丢掉服务端第一个航点；首点若在
+            // 狗前方 1~3m，狗就直接朝第二个点斜切 —— 起点横偏、走不直。
+            // 口径：d0 ≤ 0.50m 才算"站在首点上"，替换并裁掉；否则老老实实先走到首点。
+            if (d0 <= 0.50)
+            {
+                _path[0] = QPointF(localX, localY);
+                skip = 1;
+            }
         }
         while (skip + 1 < _path.size())
         {
@@ -855,7 +862,15 @@ void Navigator::update(double localX, double localY, double localYaw,
     // ============================================================
     bool turnedAtWaypoint = false;
     if (_pathMode)
-        advancePath(localX, localY, yaw, turnedAtWaypoint);
+    {
+        // 【位姿野值不推进航点】2026-11-27 17:44:40 实例：差分位置单帧跳 1.05m，
+        // 把"离末点还有 5.3m"判成"已过点"，任务直接从第 1 点切到第 2 点。
+        // 与到达判定里的 stepSane 同一规则：本帧位移 >0.60m 视为野值，跳过本拍切点。
+        const bool stepSaneAdv = (!_prevPosValid)
+                                 || (std::hypot(localX - _prevX, localY - _prevY) <= 0.60);
+        if (stepSaneAdv)
+            advancePath(localX, localY, yaw, turnedAtWaypoint);
+    }
 
     // ============================================================
     // 【横向偏差 e（Stanley 项入参）】当前位置到「上一航点 A → 当前目标 B」

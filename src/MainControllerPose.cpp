@@ -770,10 +770,58 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
     // 狗一路满速冲过终点 —— 这就是"走错且超出终点很多"。
     // 1.5m/s ≈ 狗的实际最高速，保证修正不会落后于漂移；它仍不构成瞬移
     // （0.26s 帧周期 = 0.39m/帧，小于差分格点 0.61m），一阶项负责平滑。
+    // ============================================================
+    // 【运动段门控】2026-11-27 17:44 现场：狗在走的时候，位姿每结算一次被拽
+    // 0.18~1.55m，方位角随之瞬变，turnJoy 一秒内满舵反向两次（-1 → +1），
+    // 狗只能左右扭，轨迹成了"圆弧叠锯齿"；差分单帧跳 1.05m/1.55m 时更明显。
+    // 口径改成：
+    //   ① 对准段（原地转）：完全冻结位置修正 —— 修正一挪位姿，方位角就变，
+    //      对准永远收不进去（17:44:29 那次 5 秒只从 -61.7° 收到 -7.7°）；
+    //   ② 运动中（导航 active、已起步、速度 >0.15m/s）：位置由里程计主导，
+    //      差分只慢修（0.35m/s ≈ 0.17m/帧），单帧步长 >0.60m 判野值/串源，
+    //      整帧按"重锚"吸收（基准前移、位姿不动），绝不把 1m 的跳当位移用；
+    //   ③ 停稳（速度 ≤0.15m/s 或导航不 active）：沿用原分档，1.5m/s 追平 ——
+    //      这是停稳锚点与到点复核要用的那条路。
+    // ============================================================
+    const bool navActive = (_navigator && _navigator->isActive());
+    const bool aligning  = (navActive && _navigator->isAligning());
+    const bool moving    = (navActive && !aligning && _st.speed > 0.15);
+
+    if (aligning)
+        return false;   // 对准段冻结：位姿连续，方位角才稳定
+
+    if (moving)
+    {
+        double stepM = 0.0;
+        if (_rkFollowValid)
+            stepM = std::hypot(ax - _rkFollowX, ay - _rkFollowY);
+        if (stepM > 0.60)
+        {
+            // 重锚式吸收：误差归零、位姿不动，这段位移由里程计承担
+            _rkBaseRtkX = ax;
+            _rkBaseRtkY = ay;
+            _rkBaseMapX = mx;
+            _rkBaseMapY = my;
+            _rkFollowValid = true;
+            _rkFollowX = ax;
+            _rkFollowY = ay;
+            const qint64 tLog = nowMs();
+            if (_rkHardLogMs == 0 || (tLog - _rkHardLogMs) >= 2000)
+            {
+                _rkHardLogMs = tLog;
+                qWarning().noquote()
+                    << QStringLiteral("[Anchor] 运动段差分单帧跳 %1m（门限 0.60m）："
+                                      "判野值/串源，本帧重锚吸收，位姿不被拽走")
+                           .arg(stepM, 0, 'f', 2);
+            }
+            return false;
+        }
+    }
+
     const double kSoftBase    = 0.15;
     const double kHardFollowM = 3.0;
     const double kTauSec      = 0.8;
-    const double kMaxCorrRate = 1.50;
+    const double kMaxCorrRate = moving ? 0.35 : 1.50;
 
     if (err < kSoftBase)
     {
@@ -797,7 +845,7 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
             dtHard = 0.5;
         _rkCorrMs = tHard;
         corr = err;
-        const double capHard = 1.5 * dtHard;
+        const double capHard = kMaxCorrRate * dtHard;
         if (corr > capHard)
             corr = capHard;
     }

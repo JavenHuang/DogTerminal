@@ -259,9 +259,10 @@ void MainController::initChannels()
             if (_cfg.rtkAnchorRest)
                 qInfo().noquote()
                     << QStringLiteral("[Rtk] 停稳锚点（AnchorMode=rest）：停稳 ≥%1ms 后取 %2 帧中值"
-                                      "（窗口散布 ≤%3m 才采信），仅用于到点复核确认落点；"
-                                      "位置与航向每帧由差分直钉，移动中不停车、不重锚，"
-                                      "修正 ≥%4m 才应用")
+                                      "（窗口散布 ≤%3m 才采信），用于到点复核确认落点与停稳纠偏；"
+                                      "移动段位置由里程计主导，差分只慢修（0.35m/s），"
+                                      "单帧步长 >0.60m 判野值/串源并按重锚吸收，对准段完全冻结；"
+                                      "停稳段修正 ≥%4m 才应用")
                            .arg(_cfg.rtkAnchorMinStillMs)
                            .arg(_cfg.rtkAnchorWindow)
                            .arg(_cfg.rtkAnchorMaxSpreadM, 0, 'f', 2)
