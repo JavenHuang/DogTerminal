@@ -59,9 +59,24 @@ public:
     // 实测 14:50 那段 headingErr 恒 -118°、turnJoy 满舵而 gyro 只有 0.3°/s，
     // 一部分就来自这种滞后。陀螺链自漂约 2.6°/s，1.3s 只有 3.4°，远小于 71°。
     //
-    // fastTurn = 调用方按 |yawRate| 判定（>5°/s 视为快转）。快转期几乎不校，
-    // 慢速/静止期正常收敛。|err|>45° 视为差分野值，不校也不惩罚。
+    // 【延迟对齐版】fixMs = 这一帧差分数据实际描述的时刻（t-τ）。
+    //
+    // 比较对象必须是"同一时刻"的两条量：
+    //     err = rtkYaw(t-τ) − (gyroYaw(t-τ) + bias)
+    // 而不是 rtkYaw(t-τ) − (gyroYaw(t) + bias)。后者把 t-τ→t 这段真实转动
+    // 也算进了残差里：30°/s 转弯、τ=1.3s 时 err 凭空多出 39°，会被野值门限
+    // 挡掉或按慢速拉回，结果航向永久滞后 τ 秒——现场表现就是"转弯画大弧"。
+    // 对齐之后，残差只剩陀螺漂移 + 差分自身误差（合计约 1.5°）。
+    //
+    // fastTurn = 调用方按差分自身角速度判定（>5°/s）。对齐后快转期也可以正常
+    // 收敛，所以 gain 不再降到 0.02；门限仍用于挡真正的野值帧。
+    void applyExternalCorrection(double localYawRad, qint64 fixMs, bool fastTurn);
+
+    // 兼容旧调用：不带时刻时按"当前陀螺值"比较（等价于未做延迟对齐）。
     void applyExternalCorrection(double localYawRad, bool fastTurn);
+
+    // 取 fixMs 时刻的陀螺链航向（相邻样本线性插值）。历史不够/时刻超出范围返回 false。
+    bool gyroYawAt(qint64 fixMs, double *outRad) const;
 
     // 诊断量（只读）：偏置与因野值被拒的次数
     double externalBias() const { return _extBias; }
@@ -113,6 +128,20 @@ private:
     qint64 _mwStartMs = 0;
 
     double _calibScale = 1.0;     // 持久化的直线标定尺度
+
+    // ---- 陀螺链航向历史（延迟对齐用）----
+    // 差分的值是 t-τ 时刻的，要拿"t-τ 时刻的陀螺航向"跟它比。
+    // 128 槽 @20~50Hz ≈ 2.5~6s，覆盖现场 1.0~1.3s 的延迟并留余量。
+    struct GyroYawSample
+    {
+        qint64 ms = 0;
+        double yaw = 0.0;
+    };
+    static const int kGyroHistN = 128;
+    GyroYawSample _gyroHist[kGyroHistN];
+    int  _gyroHistHead = 0;       // 下一个写入位置
+    int  _gyroHistCount = 0;
+    void pushGyroHist(qint64 ms, double yawRad);
 };
 
 #endif  // YAW_STABILIZER_H

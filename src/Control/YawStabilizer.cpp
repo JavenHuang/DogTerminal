@@ -39,9 +39,98 @@ void YawStabilizer::forceReference(double localYawRad)
     _gyroAccum = 0.0;
     _mwActive = false;
     _dispYawValid = false;
+    // 航向基准刚被重设：历史里全是旧基准下的值，与新的陀螺链不同坐标系，
+    // 必须清空并只留当前这一帧，否则差分对齐会拿"旧基准的 yaw"去比。
+    _gyroHistHead = 0;
+    _gyroHistCount = 0;
+    pushGyroHist(nowMs(), y);
+}
+
+// ============================================================
+// 陀螺链航向历史（延迟对齐）
+//
+// 差分报告的 yaw 是 t-τ 时刻的真值。要把它当成"偏置校准"而不是"直接赋值"，
+// 就必须拿同一时刻的陀螺值去比较：
+//     err = rtkYaw(t-τ) − (gyroYaw(t-τ) + bias)
+// 拿 gyroYaw(t) 去比，残差里会混进 t-τ→t 的真实转动（30°/s × 1.3s ≈ 39°），
+// 于是快转期被野值门限挡掉、慢速期按 1.5°/帧 慢拉，航向永久滞后 τ 秒。
+// ============================================================
+void YawStabilizer::pushGyroHist(qint64 ms, double yawRad)
+{
+    const double y = DogProtocol::radStd(yawRad);
+    if (_gyroHistCount > 0)
+    {
+        const int last = (_gyroHistHead + kGyroHistN - 1) % kGyroHistN;
+        // 同一毫秒重复写（状态包与控制节拍同拍）：更新最后一槽，避免环被重复样本塞满
+        if (_gyroHist[last].ms >= ms)
+        {
+            _gyroHist[last].ms = ms;
+            _gyroHist[last].yaw = y;
+            return;
+        }
+    }
+    _gyroHist[_gyroHistHead].ms = ms;
+    _gyroHist[_gyroHistHead].yaw = y;
+    _gyroHistHead = (_gyroHistHead + 1) % kGyroHistN;
+    if (_gyroHistCount < kGyroHistN)
+        ++_gyroHistCount;
+}
+
+bool YawStabilizer::gyroYawAt(qint64 fixMs, double *outRad) const
+{
+    if (!outRad || _gyroHistCount <= 0)
+        return false;
+
+    const int oldest = (_gyroHistHead - _gyroHistCount + kGyroHistN * 2) % kGyroHistN;
+    const int newest = (_gyroHistHead + kGyroHistN - 1) % kGyroHistN;
+    const qint64 tOld = _gyroHist[oldest].ms;
+    const qint64 tNew = _gyroHist[newest].ms;
+
+    // 超出历史范围：比最旧还旧（延迟超过缓冲长度）或比最新还新（时钟抖动），
+    // 都视为不可用，由调用方退回当前陀螺值。
+    if (fixMs < tOld - 100 || fixMs > tNew + 100)
+        return false;
+    if (fixMs <= tOld)
+    {
+        *outRad = _gyroHist[oldest].yaw;
+        return true;
+    }
+    if (fixMs >= tNew)
+    {
+        *outRad = _gyroHist[newest].yaw;
+        return true;
+    }
+
+    // 相邻样本线性插值，跨 ±180° 走短弧
+    int prevIdx = oldest;
+    for (int k = 0; k < _gyroHistCount; ++k)
+    {
+        const int i = (oldest + k) % kGyroHistN;
+        if (_gyroHist[i].ms >= fixMs)
+        {
+            const GyroYawSample &a = _gyroHist[prevIdx];
+            const GyroYawSample &b = _gyroHist[i];
+            const double span = static_cast<double>(b.ms - a.ms);
+            const double d = DogProtocol::radStd(b.yaw - a.yaw);
+            const double f = (span > 1e-9)
+                                 ? static_cast<double>(fixMs - a.ms) / span : 1.0;
+            *outRad = DogProtocol::radStd(a.yaw + d * f);
+            return true;
+        }
+        prevIdx = i;
+    }
+    *outRad = _gyroHist[newest].yaw;
+    return true;
 }
 
 void YawStabilizer::applyExternalCorrection(double localYawRad, bool fastTurn)
+{
+    // 不带时刻 → 用当前陀螺值比较（未做延迟对齐，等价旧行为）。
+    applyExternalCorrection(localYawRad, 0, fastTurn);
+}
+
+void YawStabilizer::applyExternalCorrection(double localYawRad, qint64 fixMs,
+                                            bool fastTurn)
 {
     if (!_cfg.poseExternalYawRef)
     {
@@ -57,7 +146,11 @@ void YawStabilizer::applyExternalCorrection(double localYawRad, bool fastTurn)
     }
 
     const double target = DogProtocol::radStd(localYawRad);
-    const double cur = DogProtocol::radStd(_yawGyro + _extBias);
+    // 【延迟对齐】拿差分帧时刻的陀螺航向做基准，而不是当前陀螺航向。
+    // 取不到历史（刚启动/断线）时退回当前值，此时门限仍能兜住大残差。
+    double gyroAtFix = 0.0;
+    const bool histOk = (fixMs > 0) && gyroYawAt(fixMs, &gyroAtFix);
+    const double cur = DogProtocol::radStd((histOk ? gyroAtFix : _yawGyro) + _extBias);
     const double err = DogProtocol::radStd(target - cur);
     const double errAbs = std::fabs(err);
 
@@ -125,20 +218,22 @@ void YawStabilizer::applyExternalCorrection(double localYawRad, bool fastTurn)
         _extRejectSign = 0;
     }
 
-    // 增益：快转期几乎不校（差分滞后 1~2s，校了等于把航向拉回过去）；
-    // 慢速/静止期 τ≈0.5s 收敛（20Hz 下每帧 0.10）。单帧步长再钳 ±3°，
-    // 保证即使 err 很大也不会造成朝向跳变。
-    const double gain = fastTurn ? 0.02 : 0.10;
+    // 增益：已经做了延迟对齐，残差里不再混"t-τ→t 的真实转动"，只剩
+    // 陀螺漂移 + 差分自身误差，所以快转期也允许正常收敛（旧实现降到 0.02
+    // 是因为没对齐、err 里凭空多出 30~40°，一校就把航向拉回过去）。
+    // 20Hz 下 gain 0.10 → τ≈0.5s 收敛；单帧上限 3°，避免一帧把朝向拽跳。
+    const double gain = 0.10;
     double stepB = gain * err;
-    const double maxStep = 1.5 / kRadToDeg;   // 单帧偏置上限 1.5°（20Hz ≈ 30°/s 等效），不拽朝向
+    const double maxStep = 3.0 / kRadToDeg;
     if (stepB > maxStep)
         stepB = maxStep;
     else if (stepB < -maxStep)
         stepB = -maxStep;
 
     _extBias = DogProtocol::radStd(_extBias + stepB);
-    if (!_staticLocked)
-        _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
+    // 静止锁定时也要更新输出：锁定时 _yawGyro 已经不推进，输出随 bias 变化
+    // 等于"静止时也把差分指出的常值偏差修掉"；不更新会把旧偏差一直锁住。
+    _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
 }
 
 void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
@@ -270,6 +365,9 @@ void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
     _gyroAccum += g;
     if (!_staticLocked)
         _yawGyro = DogProtocol::radStd(_yawGyro + g);
+    // 陀螺链航向入库：差分帧到达时要用"t-τ 时刻"的值做比较（见 gyroYawAt）。
+    // 放在推进之后，样本值才与时间戳同时刻。
+    pushGyroHist(now, _yawGyro);
 
     // ---- 外部真值接管航向（差分标定后角度即绝对真值）----
     // 不再做 raw 仲裁 / 可疑标记 / 位移方向重建：那些等于运行期重标定角度。
@@ -280,8 +378,8 @@ void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
         _lastRawYaw = raw;
         _gyroAccum = 0.0;
         _yawSuspect = false;
-        if (!_staticLocked)
-            _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
+        // 静止锁定时条件也要更新：_yawGyro 停推、bias 仍在校，输出应跟上 bias
+        _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
         return;
     }
 

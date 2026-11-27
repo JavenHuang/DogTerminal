@@ -826,7 +826,11 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
     const double kSoftBase    = 0.15;
     const double kHardFollowM = 3.0;
     const double kTauSec      = 0.8;
-    const double kMaxCorrRate = moving ? 0.35 : 1.50;
+    // 运动段 0.35 → 0.60：位姿已经带上 τ=0.8s 的里程计补偿（见 syncRtkFollow），
+    // 这里的 err 是"补偿之后剩下的残差"，不再是以前那种"整个 1.3m 延迟滞后"。
+    // 0.60m/s × 0.26s 帧周期 ≈ 0.16m/帧，仍然远小于差分格点 0.61m，不会瞬移；
+    // 但收敛时间从 1.4~2.9s 缩到 0.8~1.7s，运动中积累的横向偏差能被吃掉。
+    const double kMaxCorrRate = moving ? 0.60 : 1.50;
 
     if (err < kSoftBase)
     {
@@ -957,8 +961,30 @@ void MainController::syncRtkFollow()
         _yfPrevMs = nowY;
         _yfSeen = true;
 
-        _yaw->applyExternalCorrection(localYaw, fastTurn);
+        // 【延迟对齐】lastFix 给的是"收到这一帧的时刻"，不是数据描述的时刻：
+        // 这一帧描述的是 t-τ。所以交给 YawStabilizer 的时刻要退掉 τ，
+        // 它内部才会拿"t-τ 时刻的陀螺航向"去比，残差只剩漂移。
+        // 不这么做时残差里混着 t-τ→t 的真实转动（30°/s × 1.3s ≈ 39°），
+        // 快转期会被野值门限挡掉，航向永久滞后 τ 秒（转弯走成大圆弧）。
+        const qint64 yawFixMs = nowY - static_cast<qint64>(_rtkDelaySec * 1000.0);
+        _yaw->applyExternalCorrection(localYaw, yawFixMs, fastTurn);
         _st.yaw = _yaw->yaw();
+
+        // 诊断：报告"差分帧龄 + τ + 偏置 + 当前航向"。编排正常时偏置应在 ±3° 内
+        // 缓慢变化（只吸收陀螺漂移）；若偏置持续被 3°/帧 顶着走，说明 τ 估小了。
+        const qint64 nowD = nowMs();
+        if (_rkYawAlignLogMs == 0 || (nowD - _rkYawAlignLogMs) >= 5000)
+        {
+            _rkYawAlignLogMs = nowD;
+            qInfo().noquote()
+                << QStringLiteral("[Rtk] 航向对齐：差分(t-τ)地图 %1° · τ=%2s · "
+                                  "帧龄 %3ms · 偏置 %4° · 当前航向 %5°")
+                       .arg(mapYaw * kRadToDeg, 0, 'f', 1)
+                       .arg(_rtkDelaySec, 0, 'f', 2)
+                       .arg(nowD - nowY)
+                       .arg(_yaw->externalBias() * kRadToDeg, 0, 'f', 2)
+                       .arg(_yaw->yaw() * kRadToDeg, 0, 'f', 1);
+        }
     }
 
     // 位置跟随：仅在 PosFollow 且位姿走 dr 时生效（角度路径已在上面独立完成）
@@ -1067,13 +1093,15 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                         if (dR > 0.25 && dO > 0.25)
                         {
                             const double sRatio = dR / dO;
-                            // 实测 15:50 段差分 1.37m/s、里程计只积出 0.91m/s（0.66 倍），
-                            // 所以接受区间必须放到 0.70~1.50，收紧到 1.30 会一帧都采信不到。
-                            if (sRatio > 0.70 && sRatio < 1.50)
+                            // 【上限放到 3.0】现场四足打滑严重：机体系 vx 报 0.78~1.28m/s，
+                            // 而位置每秒只动 0.12~0.50m，真实/里程计比值 1.5~6.5。
+                            // 原来上限 1.50 等于"明知打滑只补一半"，延迟补偿永远少补
+                            // 0.5~1.0m，横向误差就压不进 1m。
+                            if (sRatio > 0.70 && sRatio < 3.00)
                             {
                                 _odomScale = 0.98 * _odomScale + 0.02 * sRatio;
                                 if (_odomScale < 0.70) _odomScale = 0.70;
-                                if (_odomScale > 1.50) _odomScale = 1.50;
+                                if (_odomScale > 3.00) _odomScale = 3.00;
                             }
                         }
                     }
@@ -1100,15 +1128,17 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                     }
                 }
 
-                // 采信条件（两条都要满足）：
+                // 采信条件（三条都要满足）：
                 // 1) 相对改善：最优残差必须明显优于 τ=0（<60%）；
-                // 2) 绝对残差：最优残差必须 <0.15m，才算"真的对齐上了"。
-                //    只看相对改善是这轮实测的坑：odom 与差分位移本身就差
-                //    0.8~1.4m（本机日志 15:03 段），此时 τ 完全不可辨识，
-                //    偶发一帧蹭到 3~7% 的改善就把 τ 往前推一格，结果 τ 从
-                //    0.32 一路漂到 2.02，补偿量越推越大、反而把位姿往前带偏。
+                // 2) 绝对残差：最优残差必须 <0.15m，才算"真的对齐上了"；
+                // 3) 【τ 合理区间 0.5~2.2s】现场实测这条链路的延迟是 1.0~1.3s。
+                //    bestTau 落在 0 附近不是"没有延迟"，而是"不可辨识"：
+                //    打滑时里程计位移是差分位移的一个比例缩放，任何 τ 都拟合得上，
+                //    最优点就随机落在 0~0.3。采信它等于把补偿关掉，位姿立刻落后 1m+。
+                //    落在 3.0 也不对：那是断流补帧被当成了"延迟很长"。
                 const bool accept = (bestRes < res0 * 0.6)
-                                    && (std::sqrt(bestRes) < 0.15);
+                                    && (std::sqrt(bestRes) < 0.15)
+                                    && (bestTau >= 0.5) && (bestTau <= 2.2);
                 if (accept)
                 {
                     // 指数平滑（0.85/0.15）：单帧估计算受格点锯齿影响很大，
@@ -1116,6 +1146,9 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                     _rtkDelaySec = 0.85 * _rtkDelaySec + 0.15 * bestTau;
                     _rtkDelayLastAcceptMs = nowMs();
                 }
+                // 无论采信与否，都不允许跌破链路常数下限（见函数尾部说明）
+                if (_rtkDelaySec < 0.80)
+                    _rtkDelaySec = 0.80;
 
                 const qint64 now = nowMs();
                 if (bestRes < 1e17 && (_rtkDelayLogMs == 0 || (now - _rtkDelayLogMs) >= 10000))
@@ -1138,16 +1171,20 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
     _rkPrevFixX = ax;
     _rkPrevFixY = ay;
 
-    // 长期估不出来就慢慢忘掉：20s 内一次都没采信，说明当前 odom 质量根本
-    // 支撑不了 τ 辨识，让 τ 缓慢回落到 0，比留着一个虚高值（2.0s）安全。
+    // 【τ 不许归零】现场已实测这条链路的延迟就是 1.0~1.3s（狗走了 1 秒多之后
+    // 差分才报出刚才的坐标）。原来"20s 没采信就 ×0.98 衰减到 0"的做法会让补偿
+    // 整段失效：位姿永久落后 v·τ≈1~1.3m，导航据此判"还没到"就一路冲过头。
+    // 现在宁可留一个保守下限，也不退回"不补偿"：
+    //   · 采信到过 → 只在超过下限时缓慢回落
+    //   · 从未采信 → 直接给下限（这一秒多的滞后是链路常数，不是待估量）
+    const double kDelayFloorSec = 0.80;
     const qint64 nowTail = nowMs();
-    if (_rtkDelaySec > 1e-3
-        && (_rtkDelayLastAcceptMs == 0
-            || (nowTail - _rtkDelayLastAcceptMs) > 20000))
+    if (_rtkDelayLastAcceptMs == 0 || (nowTail - _rtkDelayLastAcceptMs) > 20000)
     {
-        _rtkDelaySec *= 0.98;
-        if (_rtkDelaySec < 0.05)
-            _rtkDelaySec = 0.0;
+        if (_rtkDelaySec > kDelayFloorSec)
+            _rtkDelaySec = qMax(kDelayFloorSec, _rtkDelaySec * 0.98);
+        else
+            _rtkDelaySec = kDelayFloorSec;
     }
 }
 

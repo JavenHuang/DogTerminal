@@ -158,6 +158,7 @@ private:
     double _yfPrevYaw = 0.0;
     qint64 _yfPrevMs = 0;
     bool   _yfSeen = false;
+    qint64 _rkYawAlignLogMs = 0;     // 航向延迟对齐诊断日志限流
     // 位置跟随的偏移速率限用"上次修正时刻"算 dt（差分帧周期不恒定）
     qint64 _rkCorrMs = 0;
 
@@ -167,7 +168,9 @@ private:
     // 2m/s × 1.3s ≈ 2.6m，导航据此判"还没到"，于是一路冲过终点再回头。
     // 估计方法：把差分相邻两帧的位移，和里程计在 τ 窗口内的位移对齐，
     // 扫 τ∈[0,3]s 取残差平方和最小者；只有明显优于 τ=0 才采信。
-    double _rtkDelaySec = 0.0;
+    // 初值取 0.80s：现场这条链路"狗走了 1 秒多之后差分才报出刚才的坐标"是常数，
+    // 不是待估量。从 0 起步会让开头几十秒都在"不补偿"状态下跑偏。
+    double _rtkDelaySec = 0.80;
     qint64 _rkPrevFixMs = 0;
     double _rkPrevFixX = 0.0;
     double _rkPrevFixY = 0.0;

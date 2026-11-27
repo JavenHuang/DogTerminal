@@ -636,10 +636,11 @@ void Navigator::computePurePursuit(double dx, double dy, double yaw,
     const double vRef = qMax(std::fabs(bodyVx), 0.30);
     double ld = _params.ppLookaheadK * vRef + _params.ppLookaheadMin;
     ld = clamp(ld, _params.ppLookaheadMin, _params.ppLookaheadMax);
-    // 短段/末段钳制：前视距离不得超过剩余距离的 80%（下限 0.6m）。
-    // 原写法下限用 ppLookaheadMin(1.5m)：只要 dist<1.5，ld 仍取 1.5，
-    // 前视点落到当前段之外 → 曲率律开始"绕"，2 点路径上表现为收尾画小圆弧。
-    ld = qMin(ld, qMax(dist * 0.80, 0.60));
+    // 短段/末段钳制：前视距离不得超过剩余距离的 60%（下限 0.50m）。
+    // 原写法上限 0.80×dist、下限 0.60：2 点路径上收尾仍会画小圆弧。
+    // 【2026-11-27】再收到 0.60×dist：横向误差要求 ≤1m，前视越长、切内线越狠，
+    // 转弯半径 v/ω 越大，实测 1.8m 前视下弯道横向外溢 0.3~0.5m。
+    ld = qMin(ld, qMax(dist * 0.60, 0.50));
 
     // --- 目标方位角（局部系，与 yaw 同向）---
     const double alpha = radStd(std::atan2(dy, dx) - yaw);
@@ -687,6 +688,13 @@ void Navigator::computePurePursuit(double dx, double dy, double yaw,
     //     与"移动期间不停车"一致：只降速，不输出零速。
     const double brakeScale = clamp(1.0 - 0.70 * absSin, 0.30, 1.0);
     vNom = qMin(vNom, _maxSpeed * brakeScale);
+
+    // --- 横距大时主动降速（打滑抑制）---
+    // 现场实测打滑率 40%~85%：机体系 vx 报 0.78~1.28m/s，位置每秒只动 0.12~0.50m。
+    // 打滑率随速度恶化，而补延迟位移全靠里程计，所以"越快越补不回来"。
+    // 横距 >0.8m 时把速度压到 0.60m/s，打滑比值能从 6.5 降到 2~3，横向更容易收回 1m 内。
+    if (_params.kCte > 0.0 && _cteValid && std::fabs(_cteM) > 0.80)
+        vNom = qMin(vNom, 0.60);
 
     if (vNom < _params.minCreepSpeed)
         vNom = qMin(_params.minCreepSpeed, _maxSpeed);  // 至少给个能走起来的速度
@@ -1209,14 +1217,12 @@ void Navigator::update(double localX, double localY, double localYaw,
                 && (QDateTime::currentMSecsSinceEpoch() - _startMs > _params.alignStartTimeoutMs);
             // 短段跳过起步转正：剩余 ≤2.5m 的段，转正 2~3s 往往比走完还慢
             // （现场 1.13m 的段花了 9s，其中转正占掉 1/3），观感就是"左走走右走走"。
-            // 偏差不到 60° 时直接交给 PP 边走边纠；偏差极大仍先转正，避免画大弧。
-            // 例外：偏差超过"原地转弯"阈值（Nav/PathTurnStopDeg，默认 45°）时，
-            // 短段也必须先转正 —— 2m 的段带着 70° 偏差冲出去，PP 会把直段走成弧，
-            // 现场表现就是"转弯不到目标点"。
+            // 【2026-11-27 60° → 15°】60° 太松：2m 段带 50° 偏差冲出去，PP 只能把
+            // 直段走成弧，横向必然超 1m。精度优先，20° 以上一律先转正再走。
             const bool bigTurn =
                 std::fabs(headingErr) > _params.pathTurnStopRad;
             const bool shortSegSkip =
-                !bigTurn && dist <= 2.5 && std::fabs(headingErr) < (60.0 * PI / 180.0);
+                !bigTurn && dist <= 2.5 && std::fabs(headingErr) < (15.0 * PI / 180.0);
             if (!alignTimeout && !shortSegSkip
                 && std::fabs(headingErr) > _params.alignStartToleranceDeg * PI / 180.0)
             {
