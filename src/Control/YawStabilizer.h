@@ -115,6 +115,17 @@ private:
     bool _staticLocked = false;
     bool _gyroFallbackLogged = false;   // 已提示过"imu 无 gyro 字段、改用里程计角速度"
 
+    // ---- IMU 帧去重（狗端会连续推同一份 imu_info，raw/gyro/quat 逐位相同）----
+    // 旧实现每收到一帧都按 (gyroZ*dt) 积分一次，同一个冻结的 -55°/s 连乘 3 帧
+    // 就能把航向推掉 165°（现场"稳定yaw 一帧内掉 52.5°、而 raw 三帧不动"）。
+    // 现在用"上一新帧的 raw"做帧间差推进，内容相同的帧一律不推进。
+    double _lastFrameRawYaw = 0.0;
+    double _lastFrameGz = 0.0;
+    double _lastFrameQw = 0.0;
+    bool   _frameInit = false;
+    qint64 _dupLogMs = 0;         // 重复帧告警节流
+    qint64 _dupFrameCount = 0;    // 累计重复帧数
+
     // 位移方向校验：直线前进窗口
     bool _dispYawValid = false;
     double _dispYaw = 0.0;        // 最近一次有效直线位移方向（局部坐标，rad）

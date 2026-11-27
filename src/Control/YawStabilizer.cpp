@@ -320,7 +320,8 @@ void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
             return;
         }
     }
-    _lastYawMs = now;
+    // 注意：_lastYawMs 只在"确认是新 IMU 帧"之后才推进（见下方 newFrame 分支），
+    // 重复帧不推进，这样 dt 恒为真实帧间隔，而不是 20Hz 控制节拍的 50ms。
 
     // 航向角速度来源：优先 IMU gyro；固件不发 gyro 字段（gyroField=false，例如老版本
     // imu_info 只有 rpy/quat/acc）时退回里程计的机体角速度 omegaBody[2]，两者都是绕 z 的角速度。
@@ -328,6 +329,7 @@ void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
     const double gyroZ = imu.gyroField
                              ? static_cast<double>(imu.gyro[2])
                              : (odom.valid ? static_cast<double>(odom.omegaBody[2]) : 0.0);
+
     if (!imu.gyroField && !_gyroFallbackLogged)
     {
         _gyroFallbackLogged = true;
@@ -386,11 +388,66 @@ void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
         _st.staticSinceMs = now;
     }
 
-    // ---- 连续传播：陀螺积分推进，不依赖 raw 是否更新 ----
+    // ---- 帧去重：只认"新帧" ----
+    // 狗端 imu_info 会连续推同一份数据（raw/gyro/quat 逐位相同），而 onDogStateData
+    // 每收到一帧都按 dt≈1s 累加一次：一个冻结的 -55.18°/s 连乘 3 帧就能把航向推掉
+    // 165°，而 raw yaw 三帧纹丝不动（现场 18:40:46/47/48 正是这条，稳定yaw
+    // 171.98°→119.45°→64.46°，导航随即满舵画弧）。
+    // 新口径：内容与上一帧完全相同的一律不推进；新帧推进量取 raw 帧间差
+    //（1Hz 采样下这才是真实转角），gyro 只用于零偏估计与两帧之间的插值。
+    const bool newFrame = !_frameInit
+                          || std::fabs(raw - _lastFrameRawYaw) > 1e-9
+                          || std::fabs(gyroZ - _lastFrameGz) > 1e-9
+                          || std::fabs(static_cast<double>(imu.quat[0]) - _lastFrameQw) > 1e-9;
+
+    if (!newFrame)
+    {
+        ++_dupFrameCount;
+        if (now - _dupLogMs >= 5000)
+        {
+            _dupLogMs = now;
+            qInfo().noquote()
+                << QStringLiteral("[Pose] IMU 重复帧累计 %1 帧未推进航向"
+                                  "（狗端姿态包未刷新：raw=%2° gyro=%3°/s）")
+                       .arg(_dupFrameCount)
+                       .arg(DogProtocol::radStd(raw) * kRadToDeg, 0, 'f', 2)
+                       .arg(gyroZ * kRadToDeg, 0, 'f', 2);
+        }
+        _yawCorrected = _cfg.poseExternalYawRef
+                            ? DogProtocol::radStd(_yawGyro + _extBias)
+                            : _yawGyro;
+        return;
+    }
+
+    const double dRaw = _frameInit ? DogProtocol::radStd(raw - _lastFrameRawYaw) : 0.0;
+    _lastFrameRawYaw = raw;
+    _lastFrameGz = gyroZ;
+    _lastFrameQw = static_cast<double>(imu.quat[0]);
+    _frameInit = true;
+    _dupFrameCount = 0;
+    _lastYawMs = now;   // 只有新帧才推进 dt 基准
+
     // 零偏仅在合理范围内扣除，异常估计（如刚起步的 ±2°/s）不参与，避免反而带偏
     double biasRate = _st.yawBias;
     if (std::fabs(biasRate) > 1.0)
         biasRate = 0.0;
+
+    // ---- 外部真值接管航向（差分标定后角度即绝对真值）----
+    // 绝对朝向由差分钉入 _extBias；帧间推进用 raw 帧间差（狗体 IMU 已由狗端融合，
+    // 1Hz 采样下 30~90° 的真实转角只有帧间差能还原，gyro 单点矩形积分必错）。
+    if (_cfg.poseExternalYawRef)
+    {
+        _yawGyro = DogProtocol::radStd(_yawGyro + dRaw);
+        _gyroAccum = 0.0;
+        _yawSuspect = false;
+        _lastRawYaw = raw;
+        // 陀螺链航向入库：差分帧到达时要用"t-τ 时刻"的值做比较（见 gyroYawAt）
+        pushGyroHist(now, _yawGyro);
+        _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
+        return;
+    }
+
+    // ---- 连续传播：陀螺积分推进（仅新帧，dt 为真实帧间隔）----
     const double g = (gyroZ - biasRate) * dt;
     _gyroAccum += g;
     if (!_staticLocked)
@@ -398,20 +455,6 @@ void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
     // 陀螺链航向入库：差分帧到达时要用"t-τ 时刻"的值做比较（见 gyroYawAt）。
     // 放在推进之后，样本值才与时间戳同时刻。
     pushGyroHist(now, _yawGyro);
-
-    // ---- 外部真值接管航向（差分标定后角度即绝对真值）----
-    // 不再做 raw 仲裁 / 可疑标记 / 位移方向重建：那些等于运行期重标定角度。
-    // 帧间只靠陀螺积分桥接；差分帧由 applyExternalCorrection() 校准偏置，
-    // 不直接改写 _yawGyro（陀螺链必须连续，才谈得上"用狗体算、差分延时校准"）。
-    if (_cfg.poseExternalYawRef)
-    {
-        _lastRawYaw = raw;
-        _gyroAccum = 0.0;
-        _yawSuspect = false;
-        // 静止锁定时条件也要更新：_yawGyro 停推、bias 仍在校，输出应跟上 bias
-        _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
-        return;
-    }
 
     const bool rawChanged = (std::fabs(raw - _lastRawYaw) > 1e-9);
     if (!rawChanged)

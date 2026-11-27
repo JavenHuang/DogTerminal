@@ -139,6 +139,7 @@ private:
     float _currentYaw = 0.0f;
     bool _hasMoveCmd = false;
     qint64 _lastCmdLogMs = 0;   // 指令日志节流（30Hz 全量打印会让日志爆炸）
+    QString _lastCmdPayload;    // 上一次实际下发的 payload（变化立即回显，便于判断"发了但狗没执行"）
 
     // 位置差分测速：部分 MATRiX 版本 rt/odom 的 twist 恒为 0，
     // 只能用位置差分兜底，否则 Navigator 速度闭环反馈失效

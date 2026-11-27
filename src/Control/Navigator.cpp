@@ -280,6 +280,8 @@ void Navigator::start(quint32 taskId, double localX, double localY,
     _prevDistMs = 0;
     _alignKickMs = 0;
     _alignNoMoveMs = 0;
+    _alignStallMs = 0;
+    _alignStallLogMs = 0;
     // 状态机收敛：新任务抢占时统一重置平滑器缓存，避免上一任务的
     // 加减速状态残留到新方向上（典型 bug：反向大转向瞬间速度仍沿旧方向）
     _vDesPrev = 0.0;
@@ -1300,6 +1302,37 @@ void Navigator::update(double localX, double localY, double localYaw,
                     && std::fabs(turnRate) < kickRate)
                 {
                     turnRate = (headingErr >= 0.0 ? 1.0 : -1.0) * kickRate;
+                }
+
+                // ---- 满舵无响应检测（只告警，不自动改动作）----
+                // 现场 18:39 段：turnJoy 饱和 1 连发 12s，gyro_z 恒 -0.2°/s、
+                // raw yaw 12 秒只漂 2.6°、位置 0.00m —— 指令已发出、狗体没执行。
+                // 日志里原本没有任何提示，只能人工逐行比对才发现，补一条明确告警，
+                // 与 [MatrixDog] 下发回显对照即可判定是"终端没发"还是"狗端没执行"。
+                const double turnNorm = (_params.maxTurnRate > 1e-6)
+                                            ? std::fabs(turnRate) / _params.maxTurnRate : 0.0;
+                const bool cmdSaturated = (turnNorm >= 0.95);
+                const bool noRotation = std::fabs(yawRate) < (2.0 * PI / 180.0);
+                if (cmdSaturated && noRotation)
+                {
+                    if (_alignStallMs == 0)
+                        _alignStallMs = now;
+                }
+                else
+                {
+                    _alignStallMs = 0;
+                }
+                if (_alignStallMs != 0 && (now - _alignStallMs) >= 3000
+                    && (now - _alignStallLogMs) >= 5000)
+                {
+                    _alignStallLogMs = now;
+                    qWarning().noquote()
+                        << QStringLiteral("[Nav] 满舵无响应 task%1：舵量饱和已 %2s，"
+                                          "狗体角速度仅 %3°/s（指令在发、狗体不转："
+                                          "查狗端 stand/walk 状态或 MATRiX 与 SDK 双控抢权）")
+                               .arg(_taskId)
+                               .arg((now - _alignStallMs) / 1000.0, 0, 'f', 1)
+                               .arg(std::fabs(yawRate) * kRad2Deg, 0, 'f', 2);
                 }
             }
             else

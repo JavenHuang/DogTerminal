@@ -346,6 +346,47 @@ void NavBridge::stepFromCache()
     _navigator.update(nx, ny, nyaw, vx, yawRate, odomSpeed);
     // 任务边界同步：导航开始前/结束后各让差分吸附一次，段内不再跟踪（见 Rtk/SyncOnlyOnTask）
     _rtk.setNavActive(_navigator.isActive());
+
+    // ============================================================
+    // 【满舵无响应 · 只唤醒不重标定】
+    // 现场 18:39 段：turnJoy 饱和 1 连发 12s，狗体 gyro_z 恒 -0.2°/s、raw yaw 12 秒
+    // 只漂 2.6°、位置 0.00m —— 遥控帧在发（上行 remote=20pps）、狗端没执行，
+    // 怀疑 stand/jointlock 状态把 walk 分量吞掉（MATRiX 需 forward≠0 才走）。
+    // 处置：只重发一次 CMD_MOVE_MODE（MatrixDogClient 内部会切回 walk action），
+    // 不碰地图参考、不碰标定、不碰速度上限；10s 内最多一次，避免和步态打架。
+    // ============================================================
+    if (_navigator.isActive())
+    {
+        const bool turnSaturated = (std::fabs(_pendTurn) >= 0.95);
+        const bool bodyFrozen = (std::fabs(_st.yawRate) < (2.0 * 3.14159265358979 / 180.0))
+                                && (std::fabs(_st.vx) < 0.05);
+        if (turnSaturated && bodyFrozen)
+        {
+            if (_stallMs == 0)
+                _stallMs = nowMs();
+        }
+        else
+        {
+            _stallMs = 0;
+        }
+        if (_stallMs != 0 && (nowMs() - _stallMs) >= 3000
+            && (nowMs() - _stallWakeMs) >= 10000)
+        {
+            _stallWakeMs = nowMs();
+            _stallMs = 0;
+            _dog->sendCmd(Zsibot::CMD_MOVE_MODE);
+            qWarning().noquote()
+                << QStringLiteral("[Nav] 满舵 3s 无响应 → 重发移动模式唤醒一次"
+                                  "（turn=%1 yawRate=%2°/s vx=%3m/s）")
+                       .arg(_pendTurn, 0, 'f', 2)
+                       .arg(_st.yawRate * 57.2957795, 0, 'f', 2)
+                       .arg(_st.vx, 0, 'f', 2);
+        }
+    }
+    else
+    {
+        _stallMs = 0;
+    }
 }
 
 // ============================================================
@@ -363,6 +404,22 @@ void NavBridge::pushOdomSample(qint64 now)
     // 控制节拍 20Hz、状态包路径也走这里，同一毫秒会重复写两份，跳过过密的
     if (_odomRingLastMs > 0 && (now - _odomRingLastMs) < 12)
         return;
+
+    // 帧去重：狗端 odom_info 实为 1Hz，20Hz 节拍里同一帧被重复投递（位置/速度逐位相同）。
+    // 旧实现把这些重复帧都写进环，环里塞满同一坐标，odomAt() 线性插值退化成
+    // "位置冻结"——日志里"vx=1.60 但 |Δ|=0.00m 连续两帧"就是这一现象。
+    // 位置与最新样本一致时不写，只推进时间基准，静置时环里保留 1 个有效点。
+    if (_odomRingCount > 0)
+    {
+        const int lastIdx = (_odomRingHead - 1 + kOdomRingN) % kOdomRingN;
+        const double dxSame = static_cast<double>(odom.position[0]) - _odomRing[lastIdx].x;
+        const double dySame = static_cast<double>(odom.position[1]) - _odomRing[lastIdx].y;
+        if (std::fabs(dxSame) < 1e-4 && std::fabs(dySame) < 1e-4)
+        {
+            _odomRingLastMs = now;
+            return;
+        }
+    }
 
     _odomRing[_odomRingHead].ms = now;
     _odomRing[_odomRingHead].x  = static_cast<double>(odom.position[0]);

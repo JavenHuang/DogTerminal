@@ -399,6 +399,9 @@ private:
     // 对准段"完全不动"计时：既没转也没走超过 1.5s 就把脉冲 creep 改成持续 creep，
     // 否则腿足静摩擦破不开，对准必然超时（现场整段 30s 零位移）
     qint64 _alignNoMoveMs = 0;
+    // 满舵无响应检测（只告警，不自动改动作）：舵量饱和但狗体不转持续多久
+    qint64 _alignStallMs = 0;
+    qint64 _alignStallLogMs = 0;
     double _prevDistRaw = 0.0;
     qint64 _prevDistMs = 0;
     bool   _prevDistValid = false;

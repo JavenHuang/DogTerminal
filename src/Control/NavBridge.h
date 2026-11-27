@@ -117,6 +117,9 @@ private:
     bool _pendValid = false;     // 自上一拍以来是否收到过新的导航输出
     bool _pendRtkHold = false;   // 待发这一拍是否应改发零速（差分异常）
     qint64 _pendMs = 0;          // 最新一次导航输出的时刻（用于判"缓存过期"）
+    // 满舵无响应自愈：满舵且完全不动持续多久 / 上次唤醒时刻（10s 内只唤醒一次）
+    qint64 _stallMs = 0;
+    qint64 _stallWakeMs = 0;
     // 上一拍导航是否在跑：用于识别"导航结束边沿"，在边沿上明确停一次，
     // 否则只靠缓存发送时，任务结束/取消后狗会保持最后一条非零遥控量。
     bool _navWasActive = false;

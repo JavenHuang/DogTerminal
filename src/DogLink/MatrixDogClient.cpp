@@ -591,14 +591,27 @@ void MatrixDogClient::sendAction(const QString &action, double forward, double l
         .arg(QString::number(lateral, 'g', 10))
         .arg(QString::number(yaw, 'g', 10));
     const QByteArray data = payload.toUtf8();
-    _socket->writeDatagram(data, QHostAddress(_dogIp), _sendPort);
+    const qint64 sentBytes = _socket->writeDatagram(data, QHostAddress(_dogIp), _sendPort);
+    const bool sent = (sentBytes == data.size());
 
-    // 30Hz 全量打印会产出上万行日志，这里限流到 500ms 一条
-    if (action != QStringLiteral("stand")) {
-        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-        if (nowMs - _lastCmdLogMs >= 500) {
-            _lastCmdLogMs = nowMs;
-            qDebug() << "[MatrixDog] sendAction:" << data;
+    // ---- 下发回显（现场取证用）----
+    // release 构建下 qDebug 不落盘，日志里看不到"终端到底把什么发给了狗"，
+    // 遇到"满舵 12 秒狗一步不动"就无法区分"终端没发"和"狗端没执行"。
+    // 这里改走 qInfo：payload 变化立即打一条，其余节流到 500ms，约 2 行/秒。
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const bool changed = (payload != _lastCmdPayload);
+    if (changed || (nowMs - _lastCmdLogMs) >= 500)
+    {
+        _lastCmdLogMs = nowMs;
+        _lastCmdPayload = payload;
+        qInfo().noquote() << QStringLiteral("[MatrixDog] 下发 %1 -> %2:%3")
+                                  .arg(payload)
+                                  .arg(_dogIp)
+                                  .arg(_sendPort);
+        if (!sent)
+        {
+            qWarning().noquote() << QStringLiteral("[MatrixDog] 下发失败（writeDatagram 返回 false）：%1")
+                                        .arg(payload);
         }
     }
 }
