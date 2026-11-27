@@ -54,6 +54,8 @@ bool RtkJumpGate::accept(double &cx, double &cy, double yawRad, qint64 recvMs,
                                  < (30.0 / kRadToDeg));
         _posJumpRun = sameDir ? (_posJumpRun + 1) : 1;
         _posJumpAngRad = angNow;
+        if (recvMs > 0)
+            _posJumpLastMs = recvMs;
 
         if (_posJumpRun >= kPosJumpConfirmN)
         {
@@ -83,7 +85,16 @@ bool RtkJumpGate::accept(double &cx, double &cy, double yawRad, qint64 recvMs,
     }
     else
     {
-        _posJumpRun = 0;
+        // 【不要一帧"正常"就把计数清零】现场 11-27 的钳制日志全是"连续同向 1/3"：
+        // 断流补报与正常帧交替出现（超限 0.98m → 正常 0.3m → 超限 0.95m …），
+        // 原实现每遇到一帧正常就清零，计数永远到不了 3，于是**每一帧都被钳制**，
+        // 位姿永远追不上差分（[Anchor] 偏差从 1.2m 滚到 3.24m，还引出主动停车）。
+        // 改为时间窗：2 秒内没有再出现超限，才清零。
+        if ((recvMs > 0) && (_posJumpLastMs > 0)
+            && ((recvMs - _posJumpLastMs) > 2000))
+        {
+            _posJumpRun = 0;
+        }
     }
 
     // ============================================================

@@ -155,10 +155,17 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
     // 狗的摆放，属于现场摆位；运行期不纠正、不重标定。
 
     // 速度与到达半径：服务端下发值优先，下发 0（或负值）视为"用终端默认"。
-    // 不再对下发值做上限/下限截断——服务端要 1.0m/s、0.3m 到达，终端就照办，
-    // 终端只负责在服务端没给（0）时回落到配置文件。
-    const double maxSpeed = (cmd.maxSpeed > 0.0) ? cmd.maxSpeed
-                                                 : _cfg.navParams.maxLinearSpeed;
+    //
+    // 【速度例外：终端上限必须生效】到达半径可以放宽（服务端要 0.3m 就照办），
+    // 但线速度不能——服务端下发 2.00 时原来直接采用，ini 的 Nav/MaxLinearSpeed
+    // 完全没被用上。现场 11-27 16:26/16:32 日志里 "[Nav] 输出 forwardJoy= 2"
+    // 就是 2.0m/s 真指令：满速 walk 步态左右腿不同步，狗会自己打转
+    // （弧半径 v/ω ≈ 1.8m），直线走成一个大圈。这里与终端上限取小值。
+    double maxSpeed = (cmd.maxSpeed > 0.0) ? cmd.maxSpeed
+                                          : _cfg.navParams.maxLinearSpeed;
+    const double capSpeed = _cfg.navParams.maxLinearSpeed;
+    if (capSpeed > 0.0 && maxSpeed > capSpeed)
+        maxSpeed = capSpeed;
     double arriveRadius = (cmd.arriveRadius > 0.0)
                               ? cmd.arriveRadius
                               : _navigator.params().arriveRadiusDefault;
@@ -332,8 +339,12 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
             return;
         }
     }
-    const double maxSpeed = (cmd.maxSpeed > 0.0) ? cmd.maxSpeed
-                                                 : _cfg.navParams.maxLinearSpeed;
+    // 速度上限与终端配置取小值（理由见 handleMoveCmd 同段注释）
+    double maxSpeed = (cmd.maxSpeed > 0.0) ? cmd.maxSpeed
+                                          : _cfg.navParams.maxLinearSpeed;
+    const double capSpeed = _cfg.navParams.maxLinearSpeed;
+    if (capSpeed > 0.0 && maxSpeed > capSpeed)
+        maxSpeed = capSpeed;
     double arriveRadius = (cmd.arriveRadius > 0.0)
                               ? cmd.arriveRadius
                               : _navigator.params().arriveRadiusDefault;

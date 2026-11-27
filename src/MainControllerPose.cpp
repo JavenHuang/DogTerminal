@@ -324,7 +324,16 @@ bool MainController::tryAutoMapReset(double localX, double localY)
     _autoCalibLastFrames = frames;
 
     static const int    kWinFrames    = 18;
-    static const double kYawRangeRad  = 2.0 * M_PI / 180.0;
+    // 【稳定性判据 2.0° → 3.5°】现场 2026-11-27 16:27~16:32：狗静止时差分航向
+    // 在 -156.16° ~ -159.53° 之间抖（极差 3.4°），2.0° 判据永远不满足，参考
+    // 建不起来 → 所有路径/旋转任务全被"地图参考未建立"拒绝，狗一步都走不了。
+    // 3.5° 是"静止抖动 + 一点点真实漂移"的实测包络；参考朝向最多偏 1~2°，
+    // 4m 段上横向影响 < 0.14m，远小于"任务全被拒"的代价。
+    static const double kYawRangeRad  = 3.5 * M_PI / 180.0;
+    // 【清窗阈值与稳定判据分开】原实现只要任意一帧偏离首帧超 2° 就整窗重开，
+    // 等于"一帧抖动毁掉 17 帧样本"。实测 3.4° 的抖动会让窗口永远重建。
+    // 现在只有偏离超过 6°（狗真转了 / 野值）才清窗重开。
+    static const double kYawJumpRad   = 6.0 * M_PI / 180.0;
     static const double kPosRangeM    = 0.15;
 
     if (_autoCalibN <= 0)          // 开窗
@@ -343,7 +352,7 @@ bool MainController::tryAutoMapReset(double localX, double localY)
 
     const double dYaw = std::remainder(ryaw - _autoCalibYawBase, 2.0 * M_PI);
     const bool jumped =
-        (std::fabs(dYaw) > kYawRangeRad)
+        (std::fabs(dYaw) > kYawJumpRad)
         || (std::fabs(rx - _autoCalibXMin) > kPosRangeM)
         || (std::fabs(rx - _autoCalibXMax) > kPosRangeM)
         || (std::fabs(ry - _autoCalibYMin) > kPosRangeM)
@@ -394,12 +403,13 @@ bool MainController::tryAutoMapReset(double localX, double localY)
         return true;
     }
 
-    // 长时间等不到稳定：只在超过 90s 且 5s 节流时告警一次，不改任何状态
-    if ((now - _autoCalibStartMs) > 90000 && (now - _autoCalibWarnMs) > 5000)
+    // 长时间等不到稳定：只在超过 30s 且 5s 节流时告警一次，不改任何状态
+    // （原 90s 太长：现场重启后等 90 秒才知道建不起来，等于白等）。
+    if ((now - _autoCalibStartMs) > 30000 && (now - _autoCalibWarnMs) > 5000)
     {
         _autoCalibWarnMs = now;
         qWarning().noquote() << QStringLiteral(
-            "[Map] 等差分稳定中 %1s：样本 %2/%3 帧 · 航向极差 %4°（需 ≤2.0°）"
+            "[Map] 等差分稳定中 %1s：样本 %2/%3 帧 · 航向极差 %4°（需 ≤3.5°）"
             " 位置极差 %5/%6m（需 ≤0.15m） —— 狗被遥控拖着走会一直等；也可手动下发 mapreset")
             .arg((now - _autoCalibStartMs) / 1000)
             .arg(_autoCalibN).arg(kWinFrames)

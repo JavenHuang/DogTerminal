@@ -55,6 +55,7 @@ private:
     enum { kPosJumpConfirmN = 3 };  // 连续同向超限帧数才确认是真位移
     int    _posJumpRun = 0;          // 连续同向超限已有多少帧（0=未超限）
     double _posJumpAngRad = 0.0;     // 上一次超限的位移方向
+    qint64 _posJumpLastMs = 0;       // 最近一次超限时刻（时间窗清零用）
     qint64 _posJumpLogMs = 0;        // 日志节流
     qint64 _yawJumpLogMs = 0;        // 航向诊断日志节流
 };
