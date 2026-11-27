@@ -785,7 +785,12 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
     // ============================================================
     const bool navActive = (_navigator && _navigator->isActive());
     const bool aligning  = (navActive && _navigator->isAligning());
-    const bool moving    = (navActive && !aligning && _st.speed > 0.15);
+    // 【判据不能看 _st.speed】2026-11-27 17:56 现场：状态包只有 1Hz，打滑时
+    // 推算速度常在 0.12~0.25m/s 之间，用 >0.15 判"在走"会让一半帧误判成
+    // 静止，于是走 1.5m/s 分支：一次任务里结算 52 次、单次 0.75~1.67m，
+    // 位姿仍被拽走 —— 这一轮比上一轮更差就是这个原因。
+    // 口径：导航在跑、且不在对准段，就是运动段，与速度读数无关。
+    const bool moving    = (navActive && !aligning);
 
     if (aligning)
         return false;   // 对准段冻结：位姿连续，方位角才稳定
