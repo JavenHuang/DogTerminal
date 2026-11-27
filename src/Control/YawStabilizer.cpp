@@ -145,6 +145,36 @@ void YawStabilizer::applyExternalCorrection(double localYawRad, qint64 fixMs,
         return;
     }
 
+    // ============================================================
+    // 【快转期冻结偏置】2026-11-27 18:22 现场（任务1 原地右转 118°）：
+    // 差分 yaw 在快转时是"延迟 1s+ 的台阶"——单帧从 115.6° 跳 166.9°、
+    // 再跳 -148.4°，每帧 51°。τ 被钉在 0.80s（在线估没采信，真实延迟约
+    // 1.2~1.3s），延迟对齐差 0.4~0.5s，50°/s 下就是 25° 的假残差。
+    //
+    // 逐帧按 gain 0.10 采信的结果：bias 在 20 秒内从 -0.00° 被拖到 -24.99°，
+    // 之后所有航向整体偏 25°，日志里三代 yaw 全部分离
+    // （稳定 59° / 陀螺 81° / raw 47°），导航满舵来回摆、turnJoy 一秒翻几次。
+    //
+    // 口径：快转期完全不动 bias（只按陀螺刷新输出）；直线段（yawRate <5°/s）
+    // 仍按 gain 0.10 正常收敛，陀螺自漂 2.6°/s 在 1~2 秒内被吃掉。
+    // 转弯通常 <2s，冻结期由陀螺积分承担，误差 <3°，比"偏 25°"好两个量级。
+    // ============================================================
+    if (fastTurn)
+    {
+        static qint64 s_lastFastFreezeLogMs = 0;
+        const qint64 nowF = nowMs();
+        if ((nowF - s_lastFastFreezeLogMs) > 5000)
+        {
+            s_lastFastFreezeLogMs = nowF;
+            qInfo().noquote()
+                << QStringLiteral("[Pose] 快转期冻结差分航向偏置（当前偏置 %1°）："
+                                  "差分在转动时是延迟台阶，逐帧采信会把台阶当漂移")
+                       .arg(_extBias * kRadToDeg, 0, 'f', 1);
+        }
+        _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
+        return;
+    }
+
     const double target = DogProtocol::radStd(localYawRad);
     // 【延迟对齐】拿差分帧时刻的陀螺航向做基准，而不是当前陀螺航向。
     // 取不到历史（刚启动/断线）时退回当前值，此时门限仍能兜住大残差。

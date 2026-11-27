@@ -113,8 +113,9 @@ bool MapTransform::calibrateLineVD(double vLocalX, double vLocalY,
     // odom 系与 IMU 系同轴（真狗数据验证：前进时机体位移方位角=IMU yaw），无 90° 偏置
     const double thetaL = std::atan2(dy, dx);
     const double predHeading = radStd(_refYaw - thetaL);
-    // 目标位移方向：地图角 = atan2(南分量, 东分量)
-    const double desHeading = std::atan2(dMy, dMx);
+    // 目标位移方向：地图角 = atan2(-南分量, 东分量)
+    // （地图 y 轴朝北，heading 是罗盘角 90°=南，所以 y 取负）
+    const double desHeading = std::atan2(-dMy, dMx);
     const double phi = radStd(desHeading - predHeading);
 
     const double absPhi = std::fabs(phi);
@@ -172,8 +173,17 @@ void MapTransform::toMap(double localX, double localY, double localYaw,
     // 地图角：0=东，顺时针为正（反射变换 T：W 角 θ -> 地图角 refYaw-θ，T 自逆）
     const double heading = radStd(_refYaw - thetaL);
 
+    // 【位置轴 y 取负】地图位置轴与差分同轴（ENU：x 东、y 北），但 heading 是
+    // 罗盘角（顺时针，90°=正南）。两者口径不同：heading=90° 时位移应落在 y
+    // 减小的方向（向南），所以 sin 项必须取负。
+    //
+    // 2026-11-27 18:22 现场铁证（原来写成 +sin，直接导致"直线走成反方向"）：
+    //   · 差分位移 (+0.19, -0.36)（向东、向南），y 在减小；
+    //   · 同一时刻里程计走 +sin 给出 地图 y 从 -9.24 增到 -8.17（向北）；
+    //   → 里程计与差分 y 方向相反 180°，位姿被两股力对冲钉住，导航以为没动，
+    //     forwardJoy 一路给到 2 满速，狗冲出去、轨迹乱走。
     if (mapX) *mapX = _params.originX + r * std::cos(heading);
-    if (mapY) *mapY = _params.originY + r * std::sin(heading);
+    if (mapY) *mapY = _params.originY - r * std::sin(heading);
     if (mapYaw) *mapYaw = localYawToMapYaw(localYaw);
 }
 
@@ -188,11 +198,15 @@ void MapTransform::toLocal(double mapX, double mapY, double mapYaw,
         return;
     }
 
-    const double mx = mapX - _params.originX;
-    const double my = mapY - _params.originY;
-    const double rMap = std::sqrt(mx * mx + my * my);
+    // 与 toMap 互逆：位置轴 y 朝北、heading 是罗盘角（顺时针、90°=南），
+    // 所以 map 相对原点的 (dx, dy) 转回 heading 时 y 要取负：
+    //   toMap:   dx =  r*cos(h),  dy = -r*sin(h)
+    //   toLocal: h  = atan2(-dy, dx)
+    const double dxm = mapX - _params.originX;
+    const double dym = mapY - _params.originY;
+    const double rMap = std::sqrt(dxm * dxm + dym * dym);
     // 地图角（0=东，顺时针为正）
-    const double heading = std::atan2(my, mx);
+    const double heading = std::atan2(-dym, dxm);
     // 局部系内方向（逆时针为正）；T 自逆：theta = refYaw - heading
     const double thetaL = radStd(_refYaw - heading);
     const double r = (_scale > 1e-9) ? (rMap / _scale) : rMap;

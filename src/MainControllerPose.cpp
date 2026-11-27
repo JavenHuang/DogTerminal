@@ -1062,10 +1062,36 @@ void MainController::syncRtkFollow()
         double ox0 = 0.0, oy0 = 0.0, ox1 = 0.0, oy1 = 0.0;
         if (_nav->odomAt(tDelay, &ox0, &oy0) && _nav->odomAt(nowFix, &ox1, &oy1))
         {
-            // 缩放到差分尺度：里程计和差分不是同一把尺子（实测差 20%~30%），
-            // 直接拿 odom 增量补时间对齐，每秒就会少/多走 0.4m，误差越积越大。
-            odomDx = (ox1 - ox0) * _odomScale;
-            odomDy = (oy1 - oy0) * _odomScale;
+            // 【坐标旋转】odomAt 给的是狗体局部坐标（x=前、y=左、逆时针正），
+            // 而 tx/ty 是地图坐标（x=东、y=南、顺时针正）。直接把局部增量加到
+            // 地图上等于"不管狗朝哪都当前进方向是东"，狗一转向位移就错向。
+            // 2026-11-27 18:22 现场：原地右转 118° 期间里程计增量被原样加到地图，
+            // 位姿被推去西北，与真实朝向（南偏西）差 180°。
+            //
+            // 变换与 MapTransform::toMap 同口径（反射）：位移长 r、局部角 θ=atan2(dy,dx)，
+            // 地图方位 = refYaw - θ。τ 窗口内假设朝向基本不变（1.3s，2m/s 走 2.6m、转<30°）。
+            const double rdx = ox1 - ox0;
+            const double rdy = oy1 - oy0;
+            const double rlenRaw = std::sqrt(rdx * rdx + rdy * rdy);
+
+            // 【原地转冻结】原地转身不产生位移，但足端打滑会让里程计报出 1m 级虚位移
+            // （实测 6 秒原地转 118°，里程计 1.48m、差分只有 0.41m）。此时把增量清零，
+            // 位置完全交给差分，不让打滑噪声推进位姿。
+            const bool spinInPlace = _st.valid
+                                     && (std::fabs(_st.yawRate) > 0.40)
+                                     && (std::fabs(_st.vx) < 0.15);
+
+            if (rlenRaw > 1e-6 && !spinInPlace && _map.hasReference())
+            {
+                const double rlen = rlenRaw * _odomScale;
+                const double thetaL = std::atan2(rdy, rdx);
+                // 与 MapTransform::toMap 同口径：地图角是罗盘角（顺时针），
+                // 但地图位置轴 y 朝北，所以 y 分量取负 —— dy = -r*sin(heading)。
+                const double heading = std::atan2(std::sin(_map.refYaw() - thetaL),
+                                                  std::cos(_map.refYaw() - thetaL));
+                odomDx = rlen * std::cos(heading);
+                odomDy = -rlen * std::sin(heading);
+            }
         }
     }
 

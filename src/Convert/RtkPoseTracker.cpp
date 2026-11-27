@@ -86,9 +86,13 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     if (yawNormDeg > _rtkYawMaxDeg) _rtkYawMaxDeg = yawNormDeg;
 
     // 安装偏置：天线相位中心 → 狗体中心（机体系 前/左 → 地图系）
-    // 地图系下机头单位向量 = (cos, sin)，机左单位向量 = (sin, -cos)（y 轴指南）
+    // 【y 轴口径】地图系位置轴是 ENU（x 东、y 北），与差分的 (x, y) 完全同轴，
+    // 所以这里位置的 y 不需要任何翻转 —— 镜像发生在 MapTransform 的
+    // "极坐标→直角"一步（heading 是顺时针罗盘角，sin 项要取负）。
+    // 2026-11-27 18:22 现场已确认：差分 y 减小（向南）时地图 y 也必须减小。
     const double ax = _cfg.rtkAntennaX;
     const double ay = _cfg.rtkAntennaY;
+
     // 不是 const：位置门控在超门限时会把 cx/cy 钳制后再放行（见 RtkJumpGate）
     double cx = cmd.x - ax * std::cos(yawMap) - ay * std::sin(yawMap);
     double cy = cmd.y - ax * std::sin(yawMap) + ay * std::cos(yawMap);
@@ -145,7 +149,7 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     {
         _rtkOriginValid = true;
         qInfo().noquote() << QStringLiteral(
-            "[Rtk] 首帧差分位姿已接收 id=%1 ENU(%2, %3) yaw=%4°")
+            "[Rtk] 首帧差分位姿已接收 id=%1 ENU(%2, %3) yaw=%4°（位置轴与地图同轴，y 无需翻转）")
             .arg(cmd.diffId)
             .arg(cx, 0, 'f', 3).arg(cy, 0, 'f', 3)
             .arg(degNorm360(yawMap * kRadToDeg), 0, 'f', 1);
