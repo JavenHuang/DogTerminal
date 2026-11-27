@@ -116,6 +116,7 @@ void Navigator::startPath(quint32 taskId, const QVector<QPointF> &localPoints,
     _prevDistValid = false;
     _prevDistMs = 0;
     _alignKickMs = 0;
+    _alignNoMoveMs = 0;
 
     qInfo().noquote() << QStringLiteral(
         "[Navigator] 启动路径任务 %1：%2 点 首点(%3, %4) 末点(%5, %6) "
@@ -189,7 +190,8 @@ bool Navigator::advancePath(double localX, double localY, double localYaw, bool 
         // 不清掉接近速度就会算出假前瞻，下一个点可能一开局就被判"到了"。
         _closeV = 0.0;
         _prevDistValid = false;
-        _alignKickMs = 0;   // 换点会进对准段，起转脉冲计时重来
+        _alignKickMs = 0;
+    _alignNoMoveMs = 0;   // 换点会进对准段，起转脉冲计时重来
 
         // 转正判据：用"两段路径的夹角"，不是"当前朝向 vs 下一点方位角"。
         // 后者会被走偏污染——狗被推到一侧时方位角凭空变大，现场出现过
@@ -275,6 +277,7 @@ void Navigator::start(quint32 taskId, double localX, double localY,
     _prevDistValid = false;
     _prevDistMs = 0;
     _alignKickMs = 0;
+    _alignNoMoveMs = 0;
     // 状态机收敛：新任务抢占时统一重置平滑器缓存，避免上一任务的
     // 加减速状态残留到新方向上（典型 bug：反向大转向瞬间速度仍沿旧方向）
     _vDesPrev = 0.0;
@@ -941,7 +944,15 @@ void Navigator::update(double localX, double localY, double localYaw,
                 leadM = leadCap;
         }
     }
-    const double distJudge = dist - leadM;
+    // ============================================================
+    // 【到达判定不得吃掉前瞻】2026-11-27 17:17 现场：dist=1.517m 而
+    // "进入到达半径(0.50m)，剩余1.517m（前瞻1.20m）已停车" —— distJudge
+    // = 1.517 − 1.20 = 0.317 ≤ 0.5，于是把"离终点还有 1.5m"判成到了。
+    // 前瞻的物理意义是"现在开始减速，滑行到位"，不是"已经到位"。
+    // 到达判定一律用真实剩余距离 dist；前瞻只喂减速曲线（leadM 继续算，
+    // 仅供日志与收油参考）。
+    // ============================================================
+    const double distJudge = dist;
 
     // 收油衰减的距离：整段路径必须按“到终点”的距离算。
     // 若沿用 dist（到当前航点），每过一个中间点都会触发减速到 minCreep，
@@ -1215,17 +1226,38 @@ void Navigator::update(double localX, double localY, double localYaw,
                 if (_params.alignPureRotate)
                 {
                     const double yawDeg = std::fabs(yawRate) * kRad2Deg;
+                    // 【完全不动】既没转（|yawRate|<2°/s）也没走（|bodyVx|<0.03），
+                    // 说明 0.3s/1.2s 的脉冲 creep 破不开静摩擦。
+                    // 16:40:42 段实测：turnJoy=-1 连发 12s、forward 只在脉冲窗给
+                    // 0.375，陀螺始终 -0.2°/s、bodyVx=0、位置一动不动 → 对准 12s
+                    // 超时，带 91° 偏差进 PP，再被"空转脱困"归零前进量 → 又 8s 超时，
+                    // 整段 30s 没有任何位移。这里连续 1.5s 无运动就改持续 creep，
+                    // 一旦转起来/走起来立刻回到脉冲口径。
+                    if (yawDeg < 2.0 && std::fabs(bodyVx) < 0.03)
+                    {
+                        if (_alignNoMoveMs == 0)
+                            _alignNoMoveMs = now;
+                    }
+                    else
+                    {
+                        _alignNoMoveMs = 0;
+                    }
+                    const bool needContinuous =
+                        _alignNoMoveMs != 0 && (now - _alignNoMoveMs) > 1500;
                     if (yawDeg > 20.0)
                     {
                         vDesRaw = 0.0;
                         _alignKickMs = 0;
                     }
+                    else if (needContinuous)
+                    {
+                        vDesRaw = _params.rotateCreepFwd;
+                    }
                     else
                     {
-                        const qint64 nowK = QDateTime::currentMSecsSinceEpoch();
                         if (_alignKickMs == 0)
-                            _alignKickMs = nowK;
-                        vDesRaw = (((nowK - _alignKickMs) % 1200) < 300)
+                            _alignKickMs = now;
+                        vDesRaw = (((now - _alignKickMs) % 1200) < 300)
                                        ? _params.rotateCreepFwd : 0.0;
                     }
                 }
@@ -1332,7 +1364,12 @@ void Navigator::update(double localX, double localY, double localYaw,
     {
         const bool spin = std::fabs(turnRate) >= _params.ppStuckTurnMin
                        && vDesRaw >= _params.ppStuckFwdMin
-                       && std::fabs(bodyVx) <= _params.ppStuckVxMax;
+                       && std::fabs(bodyVx) <= _params.ppStuckVxMax
+                       // 【必须真的在转】判据原来看的是"指令转向量"，
+                       // 16:40:58 段狗既没走也没转（yawRate≈0），指令 turnJoy=-1
+                       // 照样被判成"原地空转"→ 前进量归零 → 更转不动。
+                       // 空转的定义是"转得起来、走不出去"，必须用实测角速度。
+                       && std::fabs(yawRate) >= _params.ppStuckTurnMin;
         if (spin)
         {
             if (_stuckSinceMs == 0)
@@ -1370,7 +1407,12 @@ void Navigator::update(double localX, double localY, double localYaw,
             }
             else
             {
-                vDesRaw = 0.0;   // 关键：前进量清零，不再画小圈
+                // 前进量不能给 0：本平台 forward=0 时腿足不执行转向
+                //（16:40 段 forward=0 + 满舵 12s，位置与 yaw 完全不动）。
+                // 用最小 creep 维持 walk，让它真的能拧到目标朝向。
+                vDesRaw = (_params.rotateCreepHoldFwd > 0.0)
+                              ? _params.rotateCreepHoldFwd
+                              : _params.rotateCreepFwd;
                 turnRate = (headingErr >= 0.0 ? 1.0 : -1.0) * _params.maxTurnRate;
             }
         }
@@ -1451,11 +1493,23 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 这里加一层纯内环：指令本来没让人转（|turnRate| 很小）、狗却在转，
     // 就按实测角速度反号补舵。只在直行段生效，正常转向时不动它。
     // ============================================================
-    if (_params.spinDampK > 0.0 && std::fabs(turnRate) < 0.15
-        && std::fabs(yawRate) > (8.0 * PI / 180.0))
+    if (_params.spinDampK > 0.0 && std::fabs(yawRate) > (8.0 * PI / 180.0))
     {
-        turnRate = clamp(turnRate - _params.spinDampK * yawRate,
-                         -_params.maxTurnRate, _params.maxTurnRate);
+        // 【2026-11-27 改判据：从"指令为零才管"改成"角速度差额反馈"】
+        // 原条件 |turnRate| < 0.15 意味着"只有指令不想转时才抑制自转"。
+        // 现场 17:16:53–17:17:08 实测 headingErr 一直有 ±10°，P 项就给出
+        // turnRate 0.24~0.55，条件从不成立 —— 这一层等于从来没运行过，
+        // 而狗体 gyro 已达 ±48~56°/s，以约 4m 半径画弧，8.8m 直线走成 11.9m。
+        //
+        // 改成"期望角速度 - 实测角速度"的差额反馈：只要实测角速度和我们要的
+        // 对不上，就按差额补。这样舵量上限（maxTurnRate 1.1rad/s = 63°/s）
+        // 才真正压得住 50°/s 级别的自转。
+        const double rateErr = turnRate - yawRate;      // 期望 - 实测
+        if (std::fabs(rateErr) > (4.0 * PI / 180.0))
+        {
+            turnRate = clamp(turnRate + _params.spinDampK * rateErr,
+                             -_params.maxTurnRate, _params.maxTurnRate);
+        }
     }
 
     double turnJoy = clamp(turnRate / _params.joyTurnScale, -1.0, 1.0);

@@ -396,6 +396,9 @@ private:
     double _cteM = 0.0;
     bool   _cteValid = false;
     qint64 _alignKickMs = 0;       // 对准段"起转脉冲"计时（纯原地转模式下用）
+    // 对准段"完全不动"计时：既没转也没走超过 1.5s 就把脉冲 creep 改成持续 creep，
+    // 否则腿足静摩擦破不开，对准必然超时（现场整段 30s 零位移）
+    qint64 _alignNoMoveMs = 0;
     double _prevDistRaw = 0.0;
     qint64 _prevDistMs = 0;
     bool   _prevDistValid = false;
