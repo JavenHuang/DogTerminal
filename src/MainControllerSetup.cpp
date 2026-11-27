@@ -253,20 +253,34 @@ void MainController::initChannels()
                        .arg(fp.offStaticSpeed, 0, 'f', 2).arg(fp.offSlowYawRateDeg, 0, 'f', 1)
                        .arg(500);
             if (_cfg.rtkYawFollow)
-                qInfo().noquote() << "[Rtk] 差分航向每帧钉入（YawFollow=true），mapreset 标定零位后绝对跟随";
+            {
+                if (_cfg.poseExternalYawRef)
+                    qInfo().noquote()
+                        << "[Rtk] 差分航向每帧校准陀螺偏置（YawFollow=true + ExternalYawRef=true），"
+                           "已做延迟对齐：残差 = 差分(t-τ) − [陀螺(t-τ) + 偏置]，航向不再滞后 τ 秒";
+                else
+                    qInfo().noquote()
+                        << "[Rtk] 差分航向每帧钉入（YawFollow=true），mapreset 标定零位后绝对跟随"
+                           "——注意 ExternalYawRef=false 时这是每帧硬钉，转弯会滞后 τ 秒";
+            }
             else if (!fp.useRtkYaw)
                 qInfo().noquote() << "[Rtk] 航向不采信差分（YawFromRtk=false），朝向只走里程计 + 标定转角";
             if (_cfg.rtkAnchorRest)
                 qInfo().noquote()
                     << QStringLiteral("[Rtk] 停稳锚点（AnchorMode=rest）：停稳 ≥%1ms 后取 %2 帧中值"
                                       "（窗口散布 ≤%3m 才采信），用于到点复核确认落点与停稳纠偏；"
-                                      "移动段位置由里程计主导，差分只慢修（0.35m/s），"
+                                      "移动段位置由里程计主导，差分只慢修（0.60m/s），"
                                       "单帧步长 >0.60m 判野值/串源并按重锚吸收，对准段完全冻结；"
                                       "停稳段修正 ≥%4m 才应用")
                            .arg(_cfg.rtkAnchorMinStillMs)
                            .arg(_cfg.rtkAnchorWindow)
                            .arg(_cfg.rtkAnchorMaxSpreadM, 0, 'f', 2)
                            .arg(_cfg.rtkAnchorMinApplyM, 0, 'f', 2);
+            // 【延迟补偿口径】启动时回显一次，方便现场核对"补偿到底有没有开"
+            if (_cfg.rtkPosFollow)
+                qInfo().noquote()
+                    << QStringLiteral("[Rtk] 延迟补偿：τ 初值/下限 0.80s（在线估 0.5~2.2s，不归零）"
+                                      " · 里程计尺度上限 3.00（补打滑） · 位置 = 差分(t-τ) + 里程计增量");
             if (fp.autoZeroYaw)
                 qInfo().noquote()
                     << QStringLiteral("[Rtk] 零位策略：建参考后自动取差分航向零位 b（静止 %1ms、%2 帧；"
