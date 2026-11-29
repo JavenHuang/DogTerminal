@@ -244,6 +244,41 @@ void MainController::onDogStateData()
     // 原始 odom.position 直接进入导航；朝向用稳定后的 yaw；gyro[2] 仅作转向阻尼
     // 这里是"状态更新即推进一拍"的快路径；持续节拍由 onControlTick() 负责，
     // 两处走同一入口 NavBridge::stepFromCache()，避免两套算法分叉。
+    //
+    // 【2026-11-29 位置/速度指纹去重】
+    // 实测状态包约 113Hz（[Link] 10s 体检 1133 帧），但 odom/imu 的实际刷新
+    // 远低于这个数：同一份位置与机体速度会被反复送进来。原做法是每来一包就
+    // Navigator::update 一次，等于同一份位姿一秒算上百遍。频率本身不改结论，
+    // 但它把 smoothVDes 的 dt 挤到 10ms 以下、触发"dt<0.01 当 0.05"的放大，
+    // 起步加速度被抬成 8.5m/s²（见 Navigator::smoothVDes 注释）。
+    // 指纹相同 -> 本拍不重算，交给 20Hz 控制节拍兜底（超时、停车、边沿判定
+    // 都在 NavBridge::tick() 里，不受这里 return 影响）。
+    {
+        const bool fpSame = _navFpInit
+            && std::fabs(poseX - _navFpX) < 1e-4
+            && std::fabs(poseY - _navFpY) < 1e-4
+            && std::fabs(static_cast<double>(odom.vBody[0]) - _navFpVx) < 1e-4;
+        if (fpSame)
+        {
+            ++_navFpDupCount;
+            const qint64 fpNow = nowMs();
+            if (_navFpLogMs == 0 || (fpNow - _navFpLogMs) >= 5000)
+            {
+                _navFpLogMs = fpNow;
+                qInfo().noquote()
+                    << QStringLiteral("[Pose] 状态包位置/速度未变，本拍跳过导航重算"
+                                      "（近 5s 累计 %1 包重复，剩余由 20Hz 节拍兜底）")
+                           .arg(_navFpDupCount);
+                _navFpDupCount = 0;
+            }
+            return;
+        }
+        _navFpInit = true;
+        _navFpX = poseX;
+        _navFpY = poseY;
+        _navFpVx = static_cast<double>(odom.vBody[0]);
+    }
+
     _nav->stepFromCache();
 }
 

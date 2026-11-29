@@ -59,12 +59,20 @@ double Navigator::applyAxisDeadzoneTurn(double v) const
 // ============================================================
 double Navigator::smoothVDes(double vDesRaw, qint64 now)
 {
-    double dt = 0.05;  // 第一帧或时间戳异常时默认 30Hz 周期
+    // 【2026-11-29 修：dt 下限不得放大成 0.05】
+    // 原写法 dt<10ms 一律当 50ms 用。而导航一拍的状态包路径实测约 113Hz
+    // （[Link] 10s 体检 1133 帧 → 每 8.8ms 一次），每次都命中这个分支：
+    // 每拍按 maxAccel*0.05 = 0.075m/s 加速，真实只过了 8.8ms →
+    // 等效加速度 1.5 × (50/8.8) ≈ 8.5m/s²，0→2m/s 只要 0.24s，
+    // 起步瞬间满速，四足 step 一冲就打滑（现场"起步就走偏、不走直线"）。
+    // 现在只夹真实最小值 5ms：8.8ms 的拍就按 8.8ms 算，加速回到标定的 1.5m/s²。
+    // dt 上限 1.0s 保留：断流恢复时不让一拍的加速量爆掉整条斜坡。
+    double dt = 0.05;  // 仅首帧（_lastUpdateMs=0）用的名义周期，下一拍就被真实间隔覆盖
     if (_lastUpdateMs > 0)
     {
         dt = (now - _lastUpdateMs) / 1000.0;
-        if (dt < 0.01) dt = 0.05;
-        if (dt > 1.0)  dt = 1.0;
+        if (dt < 0.005) dt = 0.005;
+        if (dt > 1.0)   dt = 1.0;
     }
     _lastUpdateMs = now;
 

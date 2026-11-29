@@ -283,6 +283,18 @@ private:
     qint64 _lastOdomMs = 0;
     qint64 _lastNavDiagMs = 0;    // 导航闭环阻断诊断打印节流
 
+    // ---- 重复状态包不重复算导航（2026-11-29）----
+    // 状态包路径实测 ~113Hz 就命中一次 NavBridge::stepFromCache，
+    // 而位置实际只有 1Hz 量级在变：同一份位姿被反复喂进 Navigator。
+    // 位置/速度指纹与上一拍逐位相同 -> 跳过本拍重算，由 20Hz 控制节拍
+    // （Nav/CtrlTickMs=50）兜底。发帧频率不受影响（死手 30Hz 持续发）。
+    bool   _navFpInit = false;
+    double _navFpX = 0.0;
+    double _navFpY = 0.0;
+    double _navFpVx = 0.0;
+    qint64 _navFpLogMs = 0;
+    int    _navFpDupCount = 0;
+
     // 链路体检（10s 一行）：用于区分"狗端不推"与"网络成串丢包"
     qint64 _linkLastRxMs = 0;
     qint64 _linkReportMs = 0;
