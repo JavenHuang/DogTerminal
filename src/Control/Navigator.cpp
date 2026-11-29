@@ -1287,7 +1287,18 @@ void Navigator::update(double localX, double localY, double localYaw,
                         _alignNoMoveMs != 0 && (now - _alignNoMoveMs) > 1500;
                     if (yawDeg > 20.0)
                     {
-                        vDesRaw = 0.0;
+                        // 【2026-11-29 不再归零】本平台 forward=0 时腿足不执行转向
+                        // （16:06:40 段实测：forward=0 + 满舵 8 秒，位置与 yaw 一动不动）。
+                        // 原来"转起来就归零"实际跑成锯齿循环：
+                        //   脉冲推 → 转速升过 20°/s → 归零 → 停转 → 掉回 2°/s → 再推，
+                        // 现场"只有狗头来回扭""对准 12s 超时带 91° 偏差进 PP"就是这么来的。
+                        // 改为保持最小维持量：walk 步态连续、转速连续，才能收进 3° 容差。
+                        // 必须用 rotateCreepHoldFwd（默认 0.22，高于狗端 0.2 的丢弃门限）；
+                        // 给 0.12 会被狗端直接丢掉，等于又回到"不动"。
+                        // 代价：对准期间走 0.22m/s 的小弧（3 秒约 0.66m，半径 ~0.4m）。
+                        vDesRaw = (_params.rotateCreepHoldFwd > 0.0)
+                                      ? _params.rotateCreepHoldFwd
+                                      : qMin(_params.rotateCreepFwd, 0.22);
                         _alignKickMs = 0;
                     }
                     else if (needContinuous)

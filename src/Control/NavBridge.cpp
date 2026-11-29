@@ -198,21 +198,35 @@ void NavBridge::flushNavRemote()
         return;
     }
 
-    // 降级窗口（狗不报状态、差分仍在）：位姿只剩"差分跨格"的阶梯——格点
-    // 0.61×0.42m，格内冻结。全速 2.0m/s 时一个格点只对应约 0.3s 位移，闭环
-    // 还没看到动就已经冲过一格，观感就是"冲一下顿一下"。按
-    // Nav/DegradedSpeedScale（默认 0.4）压低前进量，让一个格点约对应 1s 行走，
-    // 阶梯滞后相对位移就小了。转向量不缩放：对准是角度闭环，与格点分辨率无关。
+    // 【2026-11-29 状态包 stale 不再"降速硬跑"，改为停车等待】
+    // 原实现把前进量乘 DegradedSpeedScale(0.4) 继续跑。两个问题：
+    //   ① 与"服务端下发多少就走多少"直接对立（2m/s 会变成 0.8m/s）；
+    //   ② 速度一变，剩下的路径距离也跟着变，到点判定同样失准。
+    // 现场 3~5s 的状态空洞并不罕见（[Link] 10s 体检里的"空洞"计数就是它）。
+    // 现在 stale 超过 CtrlStaleStopMs 就发零速并告警，等状态恢复后再由
+    // Navigator 下一拍重新给量（_st.staleStopped 由 onDogStateData 复位）。
     const qint64 flushNow = nowMs();
     const qint64 silence = (_st.ms > 0) ? (flushNow - _st.ms) : 0;
     const bool degradedNow = (_st.ms > 0)
         && (_cfg.navCtrlStaleStopMs > 0)
         && (silence > static_cast<qint64>(_cfg.navCtrlStaleStopMs));
-    double fwd = _pendFwd;
-    if (degradedNow && fwd > 0.0 && _cfg.navDegradedSpeedScale < 1.0)
-        fwd *= _cfg.navDegradedSpeedScale;
 
-    _dog->sendRemote(static_cast<float>(fwd), static_cast<float>(_pendTurn),
+    if (degradedNow)
+    {
+        if (!_st.staleStopped)
+        {
+            _st.staleStopped = true;
+            qWarning().noquote()
+                << QStringLiteral("[Nav] 状态包已 %1ms 未更新（门限 %2ms）：停车等待恢复，"
+                                  "不降速继续跑")
+                       .arg(silence)
+                       .arg(_cfg.navCtrlStaleStopMs);
+        }
+        _dog->sendZeroRemote();
+        return;
+    }
+
+    _dog->sendRemote(static_cast<float>(_pendFwd), static_cast<float>(_pendTurn),
                      0.0f, 0.0f);
 }
 

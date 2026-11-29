@@ -100,7 +100,11 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
     {
         const qint64 elapsedMs = QDateTime::currentMSecsSinceEpoch() - _bootMs;
         const qint64 ignoreMs = _cfg.navParams.startupIgnoreMs;
-        if (ignoreMs > 0 && elapsedMs < ignoreMs)
+        // 【2026-11-29 只拒"参考未建立"期间的残留任务】
+        // 原判据是"启动后 StartupIgnoreMs 内一律拒"，会把标定完成后服务端立刻
+        // 下发的第一段也拒掉（白回一个 MR_REJECTED，浪费一轮）。
+        // 改成"静默期内且地图参考还没建立"才拒：参考建成即恢复正常接收。
+        if (ignoreMs > 0 && elapsedMs < ignoreMs && !_map.hasReference())
         {
             if (!_startupIgnoreLogged)
             {
@@ -176,8 +180,17 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
     // 服务端常下发 1.00m，会把终端 0.4 的默认盖掉，导致每次停在离末点 1m。
     // 按 Nav/ArriveRadiusMax 钳位（默认 0.5），服务端要更细可给 0.4~0.5。
     const double arriveMax = _cfg.navParams.arriveRadiusMax;
+    // 【2026-11-29 不再钳位服务端下发值】用户口径：服务端下发是啥就是啥。
+    // 原来超过 ArriveRadiusMax(0.5) 会被砍到 0.5 —— 这是终端单方面篡改下发值。
+    // 现在原样使用，只在超出精度预算时告警，由 UIEDC 侧决定要不要把
+    // arriveRadius 调到 0.3~0.4（路径误差预算 ≤1m）。
     if (arriveMax > 0.0 && arriveRadius > arriveMax)
-        arriveRadius = arriveMax;
+    {
+        qWarning().noquote()
+            << QStringLiteral("[Nav] 服务端下发到达半径 %1m 超过 %2m：按原值执行"
+                              "（路径误差预算 ≤1m，建议把 UIEDC 的 arriveRadius 改到 0.3~0.4）")
+                   .arg(arriveRadius, 0, 'f', 2).arg(arriveMax, 0, 'f', 2);
+    }
 
     // 地图坐标启用时服务器下发的是地图坐标，需反变换为狗局部坐标
     // 例外：Map/ServerCoord=local —— 服务端下发的本来就是局部坐标，不做反变换。
@@ -295,7 +308,11 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
     {
         const qint64 elapsedMs = QDateTime::currentMSecsSinceEpoch() - _bootMs;
         const qint64 ignoreMs = _cfg.navParams.startupIgnoreMs;
-        if (ignoreMs > 0 && elapsedMs < ignoreMs)
+        // 【2026-11-29 只拒"参考未建立"期间的残留任务】
+        // 原判据是"启动后 StartupIgnoreMs 内一律拒"，会把标定完成后服务端立刻
+        // 下发的第一段也拒掉（白回一个 MR_REJECTED，浪费一轮）。
+        // 改成"静默期内且地图参考还没建立"才拒：参考建成即恢复正常接收。
+        if (ignoreMs > 0 && elapsedMs < ignoreMs && !_map.hasReference())
         {
             if (!_startupIgnoreLogged)
             {
@@ -358,8 +375,17 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
     // 服务端常下发 1.00m，会把终端 0.4 的默认盖掉，导致每次停在离末点 1m。
     // 按 Nav/ArriveRadiusMax 钳位（默认 0.5），服务端要更细可给 0.4~0.5。
     const double arriveMax = _cfg.navParams.arriveRadiusMax;
+    // 【2026-11-29 不再钳位服务端下发值】用户口径：服务端下发是啥就是啥。
+    // 原来超过 ArriveRadiusMax(0.5) 会被砍到 0.5 —— 这是终端单方面篡改下发值。
+    // 现在原样使用，只在超出精度预算时告警，由 UIEDC 侧决定要不要把
+    // arriveRadius 调到 0.3~0.4（路径误差预算 ≤1m）。
     if (arriveMax > 0.0 && arriveRadius > arriveMax)
-        arriveRadius = arriveMax;
+    {
+        qWarning().noquote()
+            << QStringLiteral("[Nav] 服务端下发到达半径 %1m 超过 %2m：按原值执行"
+                              "（路径误差预算 ≤1m，建议把 UIEDC 的 arriveRadius 改到 0.3~0.4）")
+                   .arg(arriveRadius, 0, 'f', 2).arg(arriveMax, 0, 'f', 2);
+    }
 
     // 地图坐标 → 狗局部坐标
     // 例外同上：Map/ServerCoord=local（默认）时服务端下发的已经是局部坐标，
