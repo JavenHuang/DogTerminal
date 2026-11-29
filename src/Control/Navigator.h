@@ -69,6 +69,14 @@ public:
         // 若狗端 SDK 的 SetRemote 直接吃 m/s，终端就必须发 m/s、不能 clamp 到 1.0，
         // 否则服务端下发 2.0 会被砍成 1.0（现场"限速2.00 实际1.00"就是这个）。
         bool joyCmdIsMps;             // true=按 m/s 下发（默认），false=归一化摇杆
+        // 【归一化换算的分母】狗端 action 协议的 forward 轴是 [-1,1] 归一化摇杆量
+        // （MatrixDogClient::sendRemote 末尾 clamp ±1.0），而导航内部 vDes 是 m/s。
+        // 两者之间必须有一个"满摇杆对应多少 m/s"的换算，否则 2.0m/s 会原样写成
+        // forward=2.0、又被 clamp 回 1.0 —— 所有 1.0~2.0 的指令全部退化成满摇杆
+        // （服务端下发 1.5，狗实际跑 1.4，与"下发多少就走多少"直接冲突）。
+        // joyCmdIsMps=true 时：fwdJoy = vDes / fullStickMps，再 clamp 到 ±1.0。
+        // 取值 = 当前速度档位下"摇杆 1.0"的实测线速度（normal≈1.4、fast≈2.0）。
+        double fullStickMps;          // 默认 1.4
         double joyTurnScale;          // joystick=1.0 对应的角速度 rad/s
         bool allowBackward;           // 允许倒退接近
         // MATRiX walk 需 forward≠0 才执行转向，对准阶段的最小前进速度
@@ -199,7 +207,7 @@ public:
 
         // ---- 整段路径（MovePathCmd）专用 ----
         // 中间航点的过点判据：到点距离小于它即视为已过点、直接切下一个点
-        double pathPassRadius;        // m（默认 0.40）
+        double pathPassRadius;        // m（默认 0.30；服务端 cmd.passRadius>0 时以服务端为准）
         // 换点时两段路径夹角超过此值才停一次转正，否则边走边切
         // 默认 120°：矩形直角(90°)不停车，只有接近掉头才停
         double pathTurnStopRad;       // rad（默认 45°）
@@ -225,6 +233,7 @@ public:
             , maxLinearSpeed(0.8)
             , joyLinearScale(1.0)
             , joyCmdIsMps(true)
+            , fullStickMps(1.4)
             , joyTurnScale(1.5)
             , allowBackward(true)
             , alignCreepSpeed(0.25)
@@ -271,7 +280,7 @@ public:
             , joyGainMax(3.0)
             , joyGainTau(0.05)
             , debugLog(false)
-            , pathPassRadius(0.40)
+            , pathPassRadius(0.30)
             , pathTurnStopRad(45.0 * 3.14159265358979323846 / 180.0)
             , joyMaxOut(0.75)
             , joySingleControl(false) {}
@@ -411,7 +420,7 @@ private:
     QVector<QPointF> _path;      // 整条路径（局部坐标）
     int _pathIdx = 0;            // 当前正在前往的航点下标
     bool _pathMode = false;
-    double _passRadius = 0.40;   // 中间航点过点判据
+    double _passRadius = 0.30;   // 中间航点过点判据
     // 换点大转角后的强制对准窗口：置位期间用 creep 速度原地转正，
     // 航向误差回到 headingToleranceRad 内（或超过 8s）即释放，交还常规控制。
     bool _pathTurnAlign = false;

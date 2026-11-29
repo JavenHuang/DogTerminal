@@ -1180,18 +1180,21 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                         // 只有两段都够长（>0.25m，压过差分格点量化）才采信，慢平滑。
                         const double dO = std::sqrt((x1 - x0) * (x1 - x0)
                                                     + (y1 - y0) * (y1 - y0));
-                        if (dR > 0.25 && dO > 0.25)
+                        // 【2026-11-29 门槛与上限收紧】
+                        // dR > 0.25 太松：差分位置是 0.61×0.42m 格点量化的，
+                        // 0.25m 的位移基本是量化噪声，比值 sRatio 会随格子跳来跳去，
+                        // 学到的是噪声而不是真实打滑。要求至少跨一格（0.60m）。
+                        // 上限 3.0 → 2.0：打滑 85% 时真实比值也就 ~6.7 但那一档
+                        // 已被 sRatio<2.0 挡掉；留在 2.0 是因为延迟补偿一次要推
+                        // v·τ ≈ 2m 的位移，尺度再大就会把位姿推过头、横向反而变差。
+                        if (dR > 0.60 && dO > 0.30)
                         {
                             const double sRatio = dR / dO;
-                            // 【上限放到 3.0】现场四足打滑严重：机体系 vx 报 0.78~1.28m/s，
-                            // 而位置每秒只动 0.12~0.50m，真实/里程计比值 1.5~6.5。
-                            // 原来上限 1.50 等于"明知打滑只补一半"，延迟补偿永远少补
-                            // 0.5~1.0m，横向误差就压不进 1m。
-                            if (sRatio > 0.70 && sRatio < 3.00)
+                            if (sRatio > 0.70 && sRatio < 2.00)
                             {
                                 _odomScale = 0.98 * _odomScale + 0.02 * sRatio;
                                 if (_odomScale < 0.70) _odomScale = 0.70;
-                                if (_odomScale > 3.00) _odomScale = 3.00;
+                                if (_odomScale > 2.00) _odomScale = 2.00;
                             }
                         }
                     }

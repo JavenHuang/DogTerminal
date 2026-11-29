@@ -583,7 +583,12 @@ void Navigator::applyArriveDecay(double &vDes, double dist) const
     // 1.4m/s、a=2.4 时：刹车距离 ≈ 0.83m，收油从 1.23m 开始 —— 1.4m/s 的狗
     // 从 1.23m 开始线性降到 0.25m/s，最后 0.4m 用 creep 收尾，停得住。
     // ============================================================
-    const double vNow = qMax(_leadSpeed, qMin(_params.minCreepSpeed, _maxSpeed));
+    // 【2026-11-29 刹车距离按下发速度算，不依赖实测】
+    // 原来 vNow = _leadSpeed（odom 1 秒位移 / dist 帧间差）。状态包冻结或
+    // 里程计不推进时它会是 0，brakeDist 只剩 0.09m —— 而 2m/s 以 a=2.4 刹停
+    // 需要 0.83m，于是收油从 0.49m 才开始，实际冲过终点 0.5~0.7m。
+    // 口径是"服务端下发多少就走多少"，刹车距离就该按下发值算。
+    const double vNow = qMax(_leadSpeed, _maxSpeed);
     const double aDec = qMax(0.5, _params.maxDecel * 0.8);
     const double brakeDist = vNow * _params.arriveLeadSec
                            + vNow * vNow / (2.0 * aDec);
@@ -1535,16 +1540,23 @@ void Navigator::update(double localX, double localY, double localYaw,
         }
     }
 
-    // 单位语义：m/s 模式 gain 恒 1.0（m/s 进 m/s 出，不做换算）；
-    // 归一化摇杆模式才用自适应反算出来的增益。
+    // 【单位换算：m/s → 归一化摇杆】狗端 action 协议的 forward 是 [-1,1]
+    // （MatrixDogClient::sendRemote 末尾 clamp ±1.0）。导航内部 vDes 是 m/s，
+    // 必须除以"满摇杆对应多少 m/s"才能落到协议的真实量程：
+    //   原来 gain 恒 1.0，等于假设"1 m/s 对应 1.0 摇杆"——2.0m/s 原样写成
+    //   forward=2.0 被 clamp 回 1.0，1.5/1.8 同样被砍成 1.0；
+    //   所有 1.0~2.0 的指令都退化成满摇杆（服务端要 1.5 实际跑 1.4），
+    //   "下发多少就走多少"在输出这一层就已经不成立。
+    //   现在 gain = FullStickMps（当前档位满摇杆的实测 m/s）：
+    //   2.0 → 1.43 → clamp 1.0（满速）；1.2 → 0.86（真正按比例走）。
     double gain = _params.joyLinearScale;
     if (_params.joyCmdIsMps)
-        gain = 1.0;
+        gain = (_params.fullStickMps > 1e-3) ? _params.fullStickMps : 1.0;
     else if (_params.joyGainAdaptEnable && _joyGain > 1e-3)
         gain = _joyGain;
 
-    // 归一化模式上限是 1.0；m/s 模式上限是服务端限速，否则 2.0m/s 会被砍成 1.0
-    const double kFwdCmdMax = _params.joyCmdIsMps ? qMax(_maxSpeed, 1.0) : 1.0;
+    // 输出永远是归一化摇杆量，上下限 ±1.0（m/s 模式已在上一步除过 gain）
+    const double kFwdCmdMax = 1.0;
     double fwdJoy = clamp(fwdCmd / gain, -kFwdCmdMax, kFwdCmdMax);
 
     // ============================================================

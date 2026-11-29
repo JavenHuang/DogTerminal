@@ -268,6 +268,11 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.joyLinearScale       = s.value("Nav/JoyLinearScale", 1.0).toDouble();
     // 下发线速度轴的单位语义：true=m/s（狗端 SetRemote 直接吃速度），false=归一化摇杆
     navParams.joyCmdIsMps          = s.value("Nav/JoyCmdIsMps", true).toBool();
+    // 满摇杆对应的实测线速度（m/s）：m/s 指令换算成狗端归一化摇杆量的分母。
+    // 必须按"当前档位"填 —— normal≈1.4、fast≈2.0。填错就整条速度链按比例偏。
+    navParams.fullStickMps         = s.value("Dog/FullStickMps", 1.4).toDouble();
+    if (navParams.fullStickMps < 0.5) navParams.fullStickMps = 1.4;
+    if (navParams.fullStickMps > 3.0) navParams.fullStickMps = 3.0;
     navParams.joyTurnScale         = s.value("Nav/JoyTurnScale", 1.5).toDouble();
     // 默认禁止倒退：目标在侧后方时先转向再前进（不允许倒车接近）
     navParams.allowBackward        = s.value("Nav/AllowBackward", false).toBool();
