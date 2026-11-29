@@ -91,6 +91,11 @@ public:
         // （|yawRate|>8°/s）时按 -k·yawRate 补反舵。0 = 关闭。
         // 现场 16:35：满速 2m/s + gyro_z 63°/s → 半径 1.8m 的大圆弧。
         double spinDampK;             // 默认 0.6
+        // 【停转预测提前量 s】原地旋转的 P 项不再直接用"剩余角"，而是用
+        // remaining − yawRate×lead 作为预测剩余。位姿反馈有 0.5~1.3s 滞后时，
+        // 看到"还差 10°"其实已经又转过 15~40°，只按当前值给舵必然过冲。
+        // 默认 0.30；位姿确认是 1Hz 时可调到 0.8。0 = 关闭（退回旧行为）。
+        double rotateStopLeadSec;     // 默认 0.30
         // MATRiX/UE 摇杆轴死区：|axis|<0.2 的输入被仿真器直接丢弃
         double minAxisOut;            // 最小有效摇杆量（默认 0.22）
         // 转向轴单独的死区下限：转向指令远比前进灵敏，用 0.22 会把正常的小修正
@@ -239,6 +244,7 @@ public:
             , alignCreepSpeed(0.25)
             , alignPureRotate(true)
             , spinDampK(0.6)
+            , rotateStopLeadSec(0.30)
             , minAxisOut(0.22)
                     , minAxisOutTurn(0.06)
             , rotateCreepFwd(0.25)

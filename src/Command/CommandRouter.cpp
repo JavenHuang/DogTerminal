@@ -432,6 +432,59 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
     //     }
     // }
 
+    // 【2026-11-29 同路径截短去重】取代此前被注释掉的两段"1m 容差"判据。
+    // 服务端每拍会把已走过的前导点从路径里挤掉，末点不变 —— 路径"看着变了"。
+    // 若每拍都接受，狗就每拍被重新指派一次：现场表现为走走停停、甚至掉头去追
+    // 已经走过的最前面那个点。
+    // 判据：新路径的每一个点都落在旧路径折线上（点到线段距离 ≤ 0.30m），
+    // 且新路径点数不多于旧路径 → 它只是同一条路径被截短，忽略。
+    // 不用"首点/末点相距 <1m"那两个判据，是因为它们会把"相邻的新任务"误杀
+    // （现场存在两条任务首末点相距不到 1m 的情况）。
+    if (wasActive && prevTaskId != 0)
+    {
+        const QVector<QPointF> &oldPts = _navigator.getPath();
+        if (oldPts.size() >= 2 && !localPts.isEmpty()
+            && localPts.size() <= oldPts.size())
+        {
+            bool allOnOld = true;
+            for (const QPointF &np : localPts)
+            {
+                double bestD = 1e9;
+                for (int i = 0; i + 1 < oldPts.size(); ++i)
+                {
+                    const QPointF a = oldPts.at(i);
+                    const QPointF b = oldPts.at(i + 1);
+                    const double vx = b.x() - a.x();
+                    const double vy = b.y() - a.y();
+                    const double len2 = vx * vx + vy * vy;
+                    double t = 0.0;
+                    if (len2 > 1e-9)
+                    {
+                        t = ((np.x() - a.x()) * vx + (np.y() - a.y()) * vy) / len2;
+                        t = (t < 0.0) ? 0.0 : (t > 1.0 ? 1.0 : t);
+                    }
+                    const double d = std::hypot(np.x() - (a.x() + t * vx),
+                                                np.y() - (a.y() + t * vy));
+                    if (d < bestD) bestD = d;
+                    if (bestD <= 0.30) break;
+                }
+                if (bestD > 0.30)
+                {
+                    allOnOld = false;
+                    break;
+                }
+            }
+            if (allOnOld)
+            {
+                qInfo().noquote()
+                    << "[Main] 忽略路径 task" << cmd.taskId
+                    << "：全部点落在在途 task" << prevTaskId
+                    << "的路径线上（服务端挤前导点后的同一条路径）→ 继续执行旧任务";
+                return;
+            }
+        }
+    }
+
     if (localPts == _navigator.getPath())
     {
         qInfo().noquote()

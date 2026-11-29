@@ -459,7 +459,18 @@ void Navigator::updateRotation(double localYaw, double yawRate, qint64 now)
         return;
     }
 
-    double turnRate = clamp(_params.kpAlign * remaining - _params.kdAlign * yawRate,
+    // 【2026-11-29 停转预测】位姿反馈带 0.5~1.3s 滞后（差分 τ + 帧龄）。
+    // 原地转 30°/s 时，"看到还差 10°"到真正停下之间已经又转过 15~40°，
+    // 只按当前 remaining 给 P 项，结局只有两种：永远差一点蹭不进容差，
+    // 或者停下时早就过冲。把 P 项的输入换成"预测剩余"：
+    //     remainingPred = remaining − yawRate × lead
+    // 接近目标时预测剩余先变负 → P 项自然反号 → 提前收舵/反舵制动；
+    // 到位判据仍用真实 remaining（不提前报到达，避免把"还没到"判成"到了"）。
+    // lead = Nav/RotateStopLeadSec（默认 0.30s；位姿若确认 1Hz 调到 0.8）。
+    const double rotLeadSec = (_params.rotateStopLeadSec > 0.0)
+                                  ? _params.rotateStopLeadSec : 0.0;
+    const double remainingPred = radStd(remaining - yawRate * rotLeadSec);
+    double turnRate = clamp(_params.kpAlign * remainingPred - _params.kdAlign * yawRate,
                             -_rotateMaxTurnRate, _rotateMaxTurnRate);
     if (std::fabs(remaining) < _params.alignSlowBandRad)
     {
@@ -1058,22 +1069,14 @@ void Navigator::update(double localX, double localY, double localYaw,
     }
 
     // ============================================================
-    // 【软到达】提前 softArriveRadiusMul × arriveRadius 发 MR_ARRIVED
-    // feedback，不停车、不退导航状态。狗继续往前走（vDes 随收油段
-    // 自然减速），等服务器收到 feedback 后下发下一个任务 →
-    // Navigator::start() 抢占 → 无缝变向，中途狗不停。
-    // 若始终没有新任务，则走到上面的硬到达半径时停车。
+    // 【2026-11-29 软到达已移除（原为死代码）】
+    // 原判据 distJudge ≤ 0.25×arriveRadius ≈ 0.09m，而硬到达在前面就已经
+    // 在 dist ≤ arriveRadius（0.35~0.4m）处 return —— 这一支永远走不到，
+    // SoftArriveRadiusMul 实际只影响一行日志。
+    // 精度验收口径（路径 ≤1m）下也不需要"提前报到达、不停车"，
+    // 故整段删除；isSoftArrived() 恒为 false，CommandRouter 侧两处引用
+    // 自动退化为"未软到达"。
     // ============================================================
-    const double softRadius = _params.softArriveRadiusMul * _arriveRadius;
-    if (isFinalPoint && distJudge <= softRadius && !_softArrivedReported)
-    {
-        _softArrivedReported = true;
-        finishSoft(DogProtocol::MR_ARRIVED,
-                   QStringLiteral("进入软到达半径(%1m)，剩余 %2m（前瞻 %3m）")
-                       .arg(softRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
-                       .arg(leadM, 0, 'f', 2));
-        // 注意：不 return，继续往下算 fwdCmd/turnCmd，让狗自然收油往前走
-    }
 
     // 超时判定（硬到达，必然停车）
     if (_timeoutMs > 0 && (now - _startMs) > _timeoutMs)

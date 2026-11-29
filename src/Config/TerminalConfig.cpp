@@ -282,6 +282,9 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.alignPureRotate       = s.value("Nav/AlignPureRotate", true).toBool();
     // 直行自转抑制：指令没让转、狗却在转时按 -k·yawRate 补反舵（0=关闭）
     navParams.spinDampK             = qBound(0.0, s.value("Nav/SpinDampK", 0.6).toDouble(), 5.0);
+    // 停转预测提前量（s）：原地旋转 P 项输入用 remaining − yawRate×lead。
+    // 0 = 关闭；位姿 1Hz 时可调到 0.8。
+    navParams.rotateStopLeadSec     = qBound(0.0, s.value("Nav/RotateStopLeadSec", 0.30).toDouble(), 2.0);
     // MATRiX/UE 摇杆轴死区补偿：|axis| < 0.2 的输入会被仿真器丢弃
     navParams.minAxisOut           = s.value("Nav/MinAxisOut", 0.22).toDouble();
     navParams.minAxisOutTurn       = s.value("Nav/MinAxisOutTurn", 0.06).toDouble();
