@@ -329,7 +329,11 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
     else
         _legHeading = yaw;   // 已经站在目标点上：沿用当前朝向，下一拍 advancePath 会切点
 
-    const double err = radStd(_legHeading - yaw);
+    // 偏差必须按"体轴目标"算，不能按段方向算：体轴目标 = 段方向 − β。
+    // 现场"每 3m 又找一次方向"就是这个漏了 β —— β≈10° 时每个航点都判成
+    // 偏差 10°>3°，于是每段都停车重对准，对完还是歪的，反复绕圈。
+    const double legTgt = _legHeading - (_params.legCrabComp ? _crabRad : 0.0);
+    const double err = radStd(legTgt - yaw);
     _legNeedAlign = std::fabs(err) > _params.legAlignTolRad;
 
     qInfo().noquote() << QStringLiteral(
@@ -392,6 +396,10 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
     // ---------- ① 段首原地对准 ----------
     if (_legNeedAlign)
     {
+        // 体轴目标 = 段方向 − β。β 是"体轴朝对了、实际却走歪"的量，对准时就要
+        // 预先偏 −β，否则每段起步先歪出去，再由横距修正慢慢拉回来。
+        const double alignTgt = _legHeading
+                                - (_params.legCrabComp ? _crabRad : 0.0);
         // 标记为 Align：主控的 isAligning() 会因此容忍差分短时断流
         _phase = Phase_Align;
         if (_legAlignMs == 0)
@@ -401,14 +409,15 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
             {
                 _legAlignLogged = true;
                 qInfo().noquote() << QStringLiteral(
-                    "[Leg] 原地对准开始：偏差 %1°（容差 %2°）")
-                    .arg(radStd(_legHeading - yaw) * kRad2Deg, 0, 'f', 1)
-                    .arg(_params.legAlignTolRad * kRad2Deg, 0, 'f', 1);
+                    "[Leg] 原地对准开始：偏差 %1°（容差 %2°，已扣偏航角β=%3°）")
+                    .arg(radStd(alignTgt - yaw) * kRad2Deg, 0, 'f', 1)
+                    .arg(_params.legAlignTolRad * kRad2Deg, 0, 'f', 1)
+                    .arg(_crabRad * kRad2Deg, 0, 'f', 1);
             }
         }
 
-        const double err    = radStd(_legHeading - _legCtlYaw);
-        const double errRaw = radStd(_legHeading - yaw);       // 仅用于"是否到位"判定
+        const double err    = radStd(alignTgt - _legCtlYaw);
+        const double errRaw = radStd(alignTgt - yaw);          // 仅用于"是否到位"判定
         // 方向锁：反号必须持续 3 拍且反向偏差 >20° 才换向，否则视为过冲，只刹车
         const int signNow = (err >= 0.0) ? 1 : -1;
         if (_legAlignSign == 0)
@@ -577,7 +586,12 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
     // 用 atan2(横距, v) 归一化：速度越快，同样的横距只需要更小的修偏角。
     const double cteAng = clamp(-_params.legCteGain * std::atan2(cte, qMax(vDes, 0.30)),
                                 -_params.legCteMaxRad, _params.legCteMaxRad);
-    const double yawErr = radStd(_legHeading - _legCtlYaw) + cteAng;
+    // 航向 P 项；角速度阻尼由外层 spinDampK（-K·yawRate）统一提供。
+    // 体轴目标 = 段方向 + 横距修偏角 − 偏航角β：前两项让"路径"对，
+    // 最后一项让"实际前进方向"也对（β≠0 时体轴必须故意偏一点才能走直）。
+    const double yawErr = radStd(_legHeading + cteAng
+                                 - (_params.legCrabComp ? _crabRad : 0.0)
+                                 - _legCtlYaw);
     // 航向 P 项；角速度阻尼由外层 spinDampK（-K·yawRate）统一提供
     double tr = _params.kpHoldYaw * yawErr;
     tr = clamp(tr, -_params.legYawHoldMaxTurnRate, _params.legYawHoldMaxTurnRate);
@@ -591,12 +605,14 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
     {
         _legDbgMs = now;
         qInfo().noquote() << QStringLiteral(
-            "[LegDbg] 段%1/%2 航向偏差%3° 横距%4m 修偏角%5° 段方向%6° "
-            "剩余%7m vDes=%8 fwd=%9 turn=%10 yawRate=%11°/s")
+            "[LegDbg] 段%1/%2 控制误差%3° 航向偏差%4° 横距%5m 修偏角%6° 偏航角β%7° "
+            "段方向%8° 剩余%9m vDes=%10 fwd=%11 turn=%12 yawRate=%13°/s")
             .arg(_pathIdx + 1).arg(_path.size())
+            .arg(yawErr * kRad2Deg, 0, 'f', 1)
             .arg(radStd(_legHeading - _legCtlYaw) * kRad2Deg, 0, 'f', 1)
             .arg(cte, 0, 'f', 2)
             .arg(cteAng * kRad2Deg, 0, 'f', 1)
+            .arg(_crabRad * kRad2Deg, 0, 'f', 1)
             .arg(_legHeading * kRad2Deg, 0, 'f', 1)
             .arg(dist, 0, 'f', 2)
             .arg(vDes, 0, 'f', 2)
@@ -1210,6 +1226,7 @@ void Navigator::update(double localX, double localY, double localYaw,
         {
             _vSampleX = localX;
             _vSampleY = localY;
+            _vSampleYaw = yaw;
             _vSampleMs = now;
             _vSampleValid = true;
         }
@@ -1218,14 +1235,46 @@ void Navigator::update(double localX, double localY, double localYaw,
             const qint64 dtV = now - _vSampleMs;
             if (dtV >= 400)
             {
-                const double dV = std::hypot(localX - _vSampleX, localY - _vSampleY);
+                const double dxV = localX - _vSampleX;
+                const double dyV = localY - _vSampleY;
+                const double dV = std::hypot(dxV, dyV);
                 double vNow = dV / (dtV / 1000.0);
                 const double vCap = qMax(_maxSpeed, 0.50) * 1.5;
                 if (vNow > vCap)
                     vNow = vCap;      // 差分结算跳变不算速度
                 _vMeasMps = (_vMeasMps > 0.05) ? (0.5 * _vMeasMps + 0.5 * vNow) : vNow;
+
+                // ============================================================
+                // 【偏航角 β】位移方向(航迹角) − 体轴航向。
+                // 现场：对准到差分方向后只发前进，狗却斜着走、每 3m 重新对准仍是歪的，
+                // 越走越偏 —— 体轴朝向对、实际走向不对，正是 β≠0（步态不对称/天线
+                // 与体轴不平行/地面倾斜）。这里估出 β，控制目标改成"体轴偏 −β"，
+                // 让实际前进方向对准路径。
+                // 只在直线、速度够、位移够时采样；窗口内转向则丢弃（航迹角会被
+                // 圆弧平均掉）。航向取窗口中点，抵消 0.4s 内的真实转动。
+                // ============================================================
+                if (_params.legCrabComp && _phase == Phase_Move
+                    && dV >= 0.18 && vNow >= 0.25
+                    && std::fabs(yawRate) < (20.0 * PI / 180.0))
+                {
+                    const double yawMid = radStd(yaw - radStd(yaw - _vSampleYaw) * 0.5);
+                    const double beta = radStd(std::atan2(dyV, dxV) - yawMid);
+                    if (std::fabs(beta) <= _params.legCrabMaxRad)
+                        _crabRad += (beta - _crabRad) * 0.20;
+                    if (now - _crabLogMs >= 2000)
+                    {
+                        _crabLogMs = now;
+                        qInfo().noquote() << QStringLiteral(
+                            "[Leg] 偏航角β 实测=%1° 采用=%2°（体轴目标会偏 −β，"
+                            "使实际走向对准路径）")
+                            .arg(beta * kRad2Deg, 0, 'f', 1)
+                            .arg(_crabRad * kRad2Deg, 0, 'f', 1);
+                    }
+                }
+
                 _vSampleX = localX;
                 _vSampleY = localY;
+                _vSampleYaw = yaw;
                 _vSampleMs = now;
             }
         }

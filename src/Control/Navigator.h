@@ -225,7 +225,11 @@ public:
         bool   pathLegMode;
         double legAlignTolRad;        // 段首原地对准容差（默认 3°，对应指标 ±3°）
         double legCteGain;            // 横距→航向修正增益（无量纲，除以速度后是弧度）
-        double legCteMaxRad;          // 横距修正角上限（默认 15°）
+        double legCteMaxRad;          // 横距修正角上限（默认 8°）
+        // 偏航角补偿：β 由实测航迹角与体轴航向之差连续估计，体轴目标偏 −β，
+        // 使实际前进方向对准路径。关掉它就回到"只管航向、不管实际走向"。
+        bool   legCrabComp;
+        double legCrabMaxRad;         // |β| 上限（默认 20°）
         double legNearSlowM;          // 距当前航点多远开始收油（默认 2.0m）
         double legNearSpeedMps;       // 收油后的速度（默认 0.5m/s）
 
@@ -301,7 +305,9 @@ public:
             , pathLegMode(true)
             , legAlignTolRad(3.0 * 3.14159265358979323846 / 180.0)
             , legCteGain(0.5)
-            , legCteMaxRad(15.0 * 3.14159265358979323846 / 180.0)
+            , legCteMaxRad(8.0 * 3.14159265358979323846 / 180.0)
+            , legCrabComp(true)
+            , legCrabMaxRad(20.0 * 3.14159265358979323846 / 180.0)
             , legNearSlowM(2.0)
             , legNearSpeedMps(0.5)
             , joyMaxOut(0.75)
@@ -473,6 +479,12 @@ private:
     void updateLeg(double localX, double localY, double yaw, double yawRate,
                    double dist, double &vDes, double &turnRate, qint64 now);
     double _legHeading = 0.0;      // 本段方向（局部系，进入段时锁定）
+    // 偏航角 β = 实测航迹角 − 体轴航向。狗体步态左右不对称、天线与体轴不平行、
+    // 地面倾斜都会产生常值 β：只发前进时狗会斜着走，段内越走越偏，看起来就是
+    // "对准了却走不直/绕圈"。补偿方式：把体轴目标故意偏 −β，让实际前进方向
+    // 对准路径。β 由位姿历史的位移方向连续估计，只在直线速度足够时更新。
+    double _crabRad = 0.0;
+    qint64 _crabLogMs = 0;
     double _legStartX = 0.0;       // 本段起点（局部系，进入段时的位姿）
     double _legStartY = 0.0;
     bool   _legInit = false;       // 段方向是否已锁定（换点/首帧后置假）
@@ -539,6 +551,7 @@ private:
     double _vMeasMps = 0.0;
     double _vSampleX = 0.0;
     double _vSampleY = 0.0;
+    double _vSampleYaw = 0.0;   // 采样起点的航向（β 用窗口中点值，避免转向期偏置）
     qint64 _vSampleMs = 0;
     bool   _vSampleValid = false;
 
