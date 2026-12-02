@@ -294,13 +294,24 @@ bool Navigator::advancePath(double localX, double localY, double localYaw, bool 
 // ============================================================
 // 分段直线模式：进入新的一段
 // 段方向只用"进入段那一刻的位姿 → 目标点"算一次，之后整段不再用位置算方向。
-// 位置是延迟 1~2s 的真值，段内反复用它算方向正是 Pure Pursuit 出错的地方。
+// 位置是带链路延迟（<1s）的真值，段内反复用它算方向正是 Pure Pursuit 出错的地方。
 // ============================================================
 void Navigator::beginLeg(double localX, double localY, double yaw)
 {
     _legInit = true;
-    _legStartX = localX;
-    _legStartY = localY;
+    // 段线用「上一航点 → 当前航点」这条理想线段，而不是"狗此刻位置 → 航点"。
+    // 用实际位置当段起点会把上一段残留的横向偏移整体继承下来，
+    // 一个直角接一个直角地累加，最终整条路径整体平移出去（超过 1m 指标）。
+    if (_pathMode && _pathIdx > 0)
+    {
+        _legStartX = _path.at(_pathIdx - 1).x();
+        _legStartY = _path.at(_pathIdx - 1).y();
+    }
+    else
+    {
+        _legStartX = localX;
+        _legStartY = localY;
+    }
     _legAlignMs = 0;
     _legAlignLogged = false;
     _legCtlYawValid = false;
@@ -308,49 +319,39 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
     _legYawPrevMs = 0;
     _legAlignSign = 0;
     _legSignHoldN = 0;
-    _legDistAccum = 0.0;
-    _legPrevValid = false;
-    _legSettleStartMs = 0;
-    _legSettleCount = 0;
-    _legTrackStartValid = false;
-    _legTrackHeadingValid = false;
-    _legChunkWalked = 0.0;
     _phase = Phase_Move;
 
-    const double dx = _targetX - localX;
-    const double dy = _targetY - localY;
+    const double dx = _targetX - _legStartX;
+    const double dy = _targetY - _legStartY;
     const double len = std::hypot(dx, dy);
     if (len > 1e-3)
         _legHeading = std::atan2(dy, dx);
     else
         _legHeading = yaw;   // 已经站在目标点上：沿用当前朝向，下一拍 advancePath 会切点
 
-    // 【安装偏差角补偿】对准目标 = 段方向 + 学习到的固定偏差角。
-    // 差分 yaw 对准这个值时，狗体的实际走向才是段方向（bias 补偿了安装/姿态偏差）。
-    const double alignTarget = _legHeading + _headingBias;
-    const double err = radStd(alignTarget - yaw);
+    const double err = radStd(_legHeading - yaw);
     _legNeedAlign = std::fabs(err) > _params.legAlignTolRad;
 
     qInfo().noquote() << QStringLiteral(
-        "[Leg] 第 %1/%2 段：方向 %3° · 对准目标 %4°(含偏差角 %5°/%6样本) · "
-        "起点(%7, %8) · 终点(%9, %10) · 长 %11m · 当前偏差 %12° · %13")
+        "[Leg] 第 %1/%2 段：方向 %3° · 段线(%4, %5)→(%6, %7) · 长 %8m · "
+        "当前位姿(%9, %10) · 偏差 %11° · %12")
         .arg(_pathIdx + 1).arg(_path.size())
         .arg(_legHeading * kRad2Deg, 0, 'f', 1)
-        .arg(radStd(alignTarget) * kRad2Deg, 0, 'f', 1)
-        .arg(_headingBias * kRad2Deg, 0, 'f', 1)
-        .arg(_headingBiasSamples)
-        .arg(localX, 0, 'f', 2).arg(localY, 0, 'f', 2)
+        .arg(_legStartX, 0, 'f', 2).arg(_legStartY, 0, 'f', 2)
         .arg(_targetX, 0, 'f', 2).arg(_targetY, 0, 'f', 2)
         .arg(len, 0, 'f', 2)
+        .arg(localX, 0, 'f', 2).arg(localY, 0, 'f', 2)
         .arg(err * kRad2Deg, 0, 'f', 1)
         .arg(_legNeedAlign ? QStringLiteral("先原地对准") : QStringLiteral("直接直行"));
 }
 
 // ============================================================
 // 分段直线模式：段内控制
-//   ① 对准段：only 陀螺闭环（P+D + 起转补偿 + 停转判据），与差分延迟无关
-//   ② 直行段：速度 = 下发值（开环），航向 = 段方向 + 横距慢修正
+//   ① 对准段：只用陀螺航向做 P+D（差分延迟不影响航向环）
+//   ② 直行段：速度 = 下发值（开环），航向 = 段方向 P+D + 横距慢修正
 //   ③ 近点收油：距航点 legNearSlowM 内线性压到 legNearSpeedMps
+// 段方向只在进段时锁一次：位置是延迟真值，段内反复用它算方向就是 Pure
+// Pursuit 出错的原因。
 // ============================================================
 void Navigator::updateLeg(double localX, double localY, double yaw, double yawRate,
                           double dist, double &vDes, double &turnRate, qint64 now)
@@ -358,12 +359,10 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
     if (!_legInit)
         beginLeg(localX, localY, yaw);
 
-    // ---------- ⓪ 航向驯服：对准与直行共用的连续航向 / 角速度 ----------
-    // 2026-12-01 18:30 现场：对准时航向单拍跳 35°（1s 跳 110°），turnJoy 从 +1
-    // 翻 -1 再翻回，狗原地来回摆 12s，最后超时放行时残差还有 146°。
-    // 控制律不能直接用会跳的绝对航向，这里先驯服：
-    //   _legCtlYaw     单拍最多走 12°，物理不可能的跳变被挡在外面；
-    //   _legYawRateEst 由逐拍航向差分得到（新鲜），替代 1Hz 且会卡值的 yawRate。
+    // ---------- ⓪ 航向驯服 ----------
+    // 控制律不用会跳的绝对航向：_legCtlYaw 单拍最多走 10°（20Hz 下 200°/s 上限，
+    // 远高于物理可能的转向速度，只挡数据跳变）；_legYawRateEst 由逐拍航向差分
+    // 得到，比状态包里的 yawRate 新鲜。
     if (!_legCtlYawValid)
     {
         _legCtlYaw = yaw;
@@ -371,11 +370,7 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
         _legYawPrevMs = now;
     }
     double rawStep = radStd(yaw - _legCtlYaw);
-    // 【2026-12-01 从 12° 降到 3°】
-    // 狗本体在 2.0m/s 下会自旋 50°/s（gyro+odom 都确认），12°/拍（240°/s 上限）
-    // 挡不住。3°/拍 对应 60°/s 上限——物理上可能的快速转向（对准阶段）够了，
-    // 狗的持续自旋（50°/s=2.5°/拍）会被压扁到驯服航向上不增长。
-    const double kSlewStep = 3.0 * PI / 180.0;      // 20Hz 下相当于 60°/s 上限
+    const double kSlewStep = 10.0 * PI / 180.0;
     rawStep = clamp(rawStep, -kSlewStep, kSlewStep);
     _legCtlYaw = radStd(_legCtlYaw + rawStep);
     {
@@ -394,98 +389,10 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
         _legYawPrevMs = now;
     }
 
-    // ---------- ⓪b 累计本 chunk 已走距离（只认合理步长，差分结算跳变不计） ----------
-    if (_legPrevValid)
-    {
-        const double dStep = std::hypot(localX - _legPrevX, localY - _legPrevY);
-        if (dStep < 0.15)          // 20Hz 下 0.15m = 3m/s，再大就是位姿被拽了一下
-            _legDistAccum += dStep;
-    }
-    _legPrevX = localX;
-    _legPrevY = localY;
-    _legPrevValid = true;
-
-    // ---------- ⓪c 停车校核中：完全不动，等差分停稳锚点落地 ----------
-    // 差分停稳锚点要 1.2s 才成形（12 帧中值、散布 ≤0.45m），所以这里停够
-    // legSettleMs 再读位姿；读到的是"狗真实站在哪"，不是延迟 1~2s 的旧值。
-    if (_legSettleStartMs > 0)
-    {
-        _phase = Phase_Settle;
-        _alignCreepActive = false;
-        vDes = 0.0;
-        turnRate = 0.0;
-        if ((now - _legSettleStartMs) < _params.legSettleMs)
-            return;
-
-        // ---- 校核：用停稳后的真值位姿重定段线、重算方向 ----
-        // 【安装偏差角自学习】在重定段线之前，先用"刚走完的这一 chunk 的
-        // 实际走向 vs 段方向"更新偏差角。停稳时差分已追平真值（AnchorMode=rest
-        // 停稳 1.2s 取 12 帧中值），此时学到的偏差最准，且与延迟无关。
-        if (_legTrackStartValid && _legTrackHeadingValid)
-        {
-            // 实际走向 A（本 chunk 起点→停稳点的位移方向）与段方向 H 的差，
-            // 就是"yaw 对准了但走歪了"的固定物理偏差。B_new = B_old + α·(H − A)。
-            const double biasErr = radStd(_legHeading - _legTrackHeading);
-            const double alpha = _params.legTrackBiasAlpha;
-            _headingBias = radStd(_headingBias + alpha * biasErr);
-            // 上限保护：安装偏差不可能无限大
-            const double bMax = _params.legTrackBiasMaxRad;
-            if (_headingBias >  bMax) _headingBias =  bMax;
-            if (_headingBias < -bMax) _headingBias = -bMax;
-            ++_headingBiasSamples;
-            qInfo().noquote() << QStringLiteral(
-                "[Leg] 偏差角学习 #%1：段方向 %2° · 实际走向 %3° · 走向偏差 %4° · "
-                "偏差角 %5° → %6°")
-                .arg(_headingBiasSamples)
-                .arg(_legHeading * kRad2Deg, 0, 'f', 1)
-                .arg(_legTrackHeading * kRad2Deg, 0, 'f', 1)
-                .arg(biasErr * kRad2Deg, 0, 'f', 1)
-                .arg(radStd(_headingBias - alpha * biasErr) * kRad2Deg, 0, 'f', 1)
-                .arg(_headingBias * kRad2Deg, 0, 'f', 1);
-        }
-
-        _legSettleStartMs = 0;
-        _legStartX = localX;
-        _legStartY = localY;
-        _legDistAccum = 0.0;
-        _legCtlYaw = yaw;
-        _legCtlYawValid = true;
-        _legYawRateEst = 0.0;
-        _legAlignSign = 0;
-        _legSignHoldN = 0;
-        _legAlignMs = 0;
-        _legTrackStartValid = false;
-        _legTrackHeadingValid = false;
-        _legChunkWalked = 0.0;
-
-        const double dxr = _targetX - localX;
-        const double dyr = _targetY - localY;
-        const double lenr = std::hypot(dxr, dyr);
-        if (lenr > 1e-3)
-            _legHeading = std::atan2(dyr, dxr);
-        const double eNew = radStd(_legHeading + _headingBias - yaw);
-        _legNeedAlign = (std::fabs(eNew) > _params.legAlignTolRad);
-        // 停稳期间狗没动，位移全部来自差分修正 —— 这个值就是"校核清掉了多少误差"，
-        // 现场判断差分准不准、修正够不够快，看这一项。
-        const double corrM = std::hypot(localX - _legSettleX0, localY - _legSettleY0);
-        qInfo().noquote() << QStringLiteral(
-            "[Leg] 停稳校核 #%1：位置修正 %2m · 剩余 %3m · 新方向 %4° · "
-            "航向偏差 %5° → %6")
-            .arg(_legSettleCount)
-            .arg(corrM, 0, 'f', 2)
-            .arg(lenr, 0, 'f', 2)
-            .arg(_legHeading * kRad2Deg, 0, 'f', 1)
-            .arg(eNew * kRad2Deg, 0, 'f', 1)
-            .arg(_legNeedAlign ? QStringLiteral("先原地重对准")
-                               : QStringLiteral("直接继续直行"));
-        return;
-    }
-
     // ---------- ① 段首原地对准 ----------
     if (_legNeedAlign)
     {
-        // 阶段标记为 Align：主控的 isAligning() 会因此容忍差分短时断流，
-        // 不会把一段对准切成"转一下就停"（对准期间不推进位置，误差不累积）。
+        // 标记为 Align：主控的 isAligning() 会因此容忍差分短时断流
         _phase = Phase_Align;
         if (_legAlignMs == 0)
         {
@@ -494,17 +401,14 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
             {
                 _legAlignLogged = true;
                 qInfo().noquote() << QStringLiteral(
-                    "[Leg] 原地对准开始：偏差 %1°（容差 %2°，含偏差角 %3°）")
-                    .arg(radStd(_legHeading + _headingBias - yaw) * kRad2Deg, 0, 'f', 1)
-                    .arg(_params.legAlignTolRad * kRad2Deg, 0, 'f', 1)
-                    .arg(_headingBias * kRad2Deg, 0, 'f', 1);
+                    "[Leg] 原地对准开始：偏差 %1°（容差 %2°）")
+                    .arg(radStd(_legHeading - yaw) * kRad2Deg, 0, 'f', 1)
+                    .arg(_params.legAlignTolRad * kRad2Deg, 0, 'f', 1);
             }
         }
 
-        // 对准目标 = 段方向 + 安装偏差角（让狗的实际走向对准段方向，而不是 yaw 对准段方向）
-        const double alignTarget = _legHeading + _headingBias;
-        const double err    = radStd(alignTarget - _legCtlYaw);
-        const double errRaw = radStd(alignTarget - yaw);       // 仅用于"是否到位"判定
+        const double err    = radStd(_legHeading - _legCtlYaw);
+        const double errRaw = radStd(_legHeading - yaw);       // 仅用于"是否到位"判定
         // 方向锁：反号必须持续 3 拍且反向偏差 >20° 才换向，否则视为过冲，只刹车
         const int signNow = (err >= 0.0) ? 1 : -1;
         if (_legAlignSign == 0)
@@ -573,9 +477,7 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
         const bool calm = std::fabs(_legYawRateEst) <= (8.0 * PI / 180.0);
         const bool timeout = (_params.alignStartTimeoutMs > 0)
                              && ((now - _legAlignMs) > _params.alignStartTimeoutMs);
-        // 【超时不再无条件放行】现场 146° 残差放行后直接走错方向。
-        // 只有残差已经小到 25° 以内才允许放行；否则继续对准并告警，
-        // 由服务端任务超时兜底 —— 宁可原地等，也不能带着大偏差往前冲。
+        // 超时不无条件放行：残差 >25° 继续对准，由服务端任务超时兜底
         const bool allowTimeout = timeout
                                   && (std::fabs(errRaw) <= (25.0 * PI / 180.0));
         if (timeout && !allowTimeout)
@@ -593,9 +495,6 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
             _alignCreepActive = false;
             vDes = 0.0;
             turnRate = 0.0;
-            // 对准期间走的 0.2~0.6m 小弧不该算成横偏：用对准后的位置重定段线起点
-            _legStartX = localX;
-            _legStartY = localY;
             qInfo().noquote() << QStringLiteral(
                 "[Leg] 对准完成：残差 %1°（容差 %2°）用时 %3s%4")
                 .arg(errRaw * kRad2Deg, 0, 'f', 1)
@@ -611,26 +510,31 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
     _alignCreepActive = false;
     _phase = Phase_Move;
 
-    // 走满一个 chunk → 停车校核。离目标已经近了就不切（交给近点收油和到达判定）。
-    if (_params.legChunkM > 0.1 && _legDistAccum >= _params.legChunkM
-        && dist > (_params.legNearSlowM + 0.5))
+    // 速度：开环直给下发值，只在"需要减速"的航点前收油。
+    // 需要减速 = 终点，或下一段要转超过 25°（直角弯必须减，近似直线的折点不减，
+    // 否则每 2m 收一次油，看起来就是一卡一卡，也不满足"走起来后速度与下发一致"）。
+    bool needSlow = true;
+    if (_pathMode && (_pathIdx + 1) < _path.size())
     {
-        ++_legSettleCount;
-        _legSettleStartMs = now;
-        _legSettleX0 = localX;
-        _legSettleY0 = localY;
-        _phase = Phase_Settle;
-        vDes = 0.0;
-        turnRate = 0.0;
-        qInfo().noquote() << QStringLiteral(
-            "[Leg] 已走 %1m（chunk %2m）→ 停车等差分校验，剩余 %3m")
-            .arg(_legDistAccum, 0, 'f', 2)
-            .arg(_params.legChunkM, 0, 'f', 1)
-            .arg(dist, 0, 'f', 2);
-        return;
+        const double ex = _path.at(_pathIdx + 1).x() - _targetX;
+        const double ey = _path.at(_pathIdx + 1).y() - _targetY;
+        if (std::hypot(ex, ey) > 0.20)
+        {
+            const double turn = std::fabs(radStd(std::atan2(ey, ex) - _legHeading));
+            needSlow = (turn > (25.0 * PI / 180.0));
+        }
     }
+    vDes = _maxSpeed;
+    if (needSlow && _params.legNearSlowM > 0.05 && dist < _params.legNearSlowM)
+    {
+        const double k = clamp(dist / _params.legNearSlowM, 0.0, 1.0);
+        vDes = _params.legNearSpeedMps + (_maxSpeed - _params.legNearSpeedMps) * k;
+    }
+    if (vDes < 0.0)
+        vDes = 0.0;
 
-    // 横距：到「段起点 → 目标点」直线的有符号垂距（左正），上限 cteMaxM
+    // 横距：当前位置到「段起点 → 目标点」直线的有符号垂距，正值 = 狗在段线右侧
+    // （本地系 x=东、y=南，航向顺时针为正，θ+90° 指向狗体右侧）
     const double sx = _targetX - _legStartX;
     const double sy = _targetY - _legStartY;
     const double segLen = std::hypot(sx, sy);
@@ -641,81 +545,31 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
         cte = clamp(cte, -_params.cteMaxM, _params.cteMaxM);
     }
 
-    // ====== 直行段：轨迹方向闭环（2026-12-02 重写） ======
-    // 根因：差分 yaw ≠ 狗体实际前进方向（安装偏差+四肢倾斜+步态侧滑）。
-    // 只对准 yaw 再开环直行 → 狗走"段方向 + 固定偏差角" → 绕圈。
-    //
-    // 正解：控制"差分轨迹的位移方向"跟踪段方向。
-    //   走向 = atan2(当前位置 − chunk 起点)，用差分位置算，不用 yaw。
-    //   延迟对方向量几乎无影响（直线段 τ 秒前走向 = 现在走向）。
-    //   小增益 + 限幅 + 死区 → 即使 τ=2s 才看到修正效果也不过冲。
-    //   固定偏差角由停稳校核自学习（见上面 Phase_Settle 分支），这里只做慢修正。
-    //
-    // 位移 < legTrackMinStepM 时走向没意义（atan2 噪声大），保持开环。
-    // spinDampK 在外层抑制狗自旋，与本闭环叠加：一个管"不转圈"，一个管"沿段走"。
-    // ================================================
+    // 横距 → 期望航向修偏角：狗在右侧要左转（航向减小），所以取负。
+    // 用 atan2(横距, v) 归一化：速度越快，同样的横距只需要更小的修偏角。
+    const double cteAng = clamp(-_params.legCteGain * std::atan2(cte, qMax(vDes, 0.30)),
+                                -_params.legCteMaxRad, _params.legCteMaxRad);
+    const double yawErr = radStd(_legHeading - _legCtlYaw) + cteAng;
+    // 航向 P 项；角速度阻尼由外层 spinDampK（-K·yawRate）统一提供
+    double tr = _params.kpHoldYaw * yawErr;
+    tr = clamp(tr, -_params.legYawHoldMaxTurnRate, _params.legYawHoldMaxTurnRate);
+    // 小误差死区：避免航向噪声来回打舵（±1.5° 以内不动）
+    if (std::fabs(yawErr) < (1.5 * PI / 180.0))
+        tr = 0.0;
+    turnRate = tr;
 
-    // ---- 走向估计：chunk 起点 → 当前位置的位移方向 ----
-    if (!_legTrackStartValid)
-    {
-        _legTrackStartX = localX;
-        _legTrackStartY = localY;
-        _legTrackStartValid = true;
-        _legChunkWalked = 0.0;
-        _legTrackHeadingValid = false;
-    }
-
-    const double trackDx = localX - _legTrackStartX;
-    const double trackDy = localY - _legTrackStartY;
-    const double trackDist = std::hypot(trackDx, trackDy);
-    _legChunkWalked = trackDist;   // 诊断用：chunk 起点到当前的直线距离
-    if (trackDist >= _params.legTrackMinStepM)
-    {
-        _legTrackHeading = std::atan2(trackDy, trackDx);
-        _legTrackHeadingValid = true;
-    }
-
-    turnRate = 0.0;
-    double trackErrDeg = 0.0;   // 诊断用
-    if (_legTrackHeadingValid && _params.legTrackKp > 0.0)
-    {
-        // 走向偏差 = 段方向 − 实际走向。死区内不动舵（小偏差靠 bias 学习管）。
-        const double trackErr = radStd(_legHeading - _legTrackHeading);
-        trackErrDeg = trackErr * kRad2Deg;
-        if (std::fabs(trackErr) > _params.legTrackDeadzoneRad)
-        {
-            double tr = _params.legTrackKp * trackErr;
-            const double trMax = _params.legTrackMaxTurnRate;
-            turnRate = clamp(tr, -trMax, trMax);
-        }
-    }
-
-    // 速度：开环直给下发值，只在接近当前航点时收油（起步/终点允许收油）
-    vDes = _maxSpeed;
-    if (_params.legNearSlowM > 0.05 && dist < _params.legNearSlowM)
-    {
-        const double k = clamp(dist / _params.legNearSlowM, 0.0, 1.0);
-        vDes = _params.legNearSpeedMps + (_maxSpeed - _params.legNearSpeedMps) * k;
-    }
-    if (vDes < 0.0)
-        vDes = 0.0;
-
-    // 5Hz 诊断：走向偏差 / 横距 / 段方向 / 实际走向 / 偏差角 / yawRate
+    // 5Hz 诊断
     if (now - _legDbgMs >= 200)
     {
         _legDbgMs = now;
         qInfo().noquote() << QStringLiteral(
-            "[LegDbg] 段%1/%2 走向偏差%3° 横距%4m 段方向%5° 实际走向%6°(%7) "
-            "偏差角%8° 已走%9/%10m 剩余%11m vDes=%12 fwd=%13 turn=%14 yawRate=%15°/s")
+            "[LegDbg] 段%1/%2 航向偏差%3° 横距%4m 修偏角%5° 段方向%6° "
+            "剩余%7m vDes=%8 fwd=%9 turn=%10 yawRate=%11°/s")
             .arg(_pathIdx + 1).arg(_path.size())
-            .arg(trackErrDeg, 0, 'f', 1)
+            .arg(radStd(_legHeading - _legCtlYaw) * kRad2Deg, 0, 'f', 1)
             .arg(cte, 0, 'f', 2)
+            .arg(cteAng * kRad2Deg, 0, 'f', 1)
             .arg(_legHeading * kRad2Deg, 0, 'f', 1)
-            .arg(_legTrackHeading * kRad2Deg, 0, 'f', 1)
-            .arg(_legTrackHeadingValid ? QStringLiteral("有效") : QStringLiteral("位移不足"))
-            .arg(_headingBias * kRad2Deg, 0, 'f', 1)
-            .arg(_legDistAccum, 0, 'f', 2)
-            .arg(_params.legChunkM, 0, 'f', 1)
             .arg(dist, 0, 'f', 2)
             .arg(vDes, 0, 'f', 2)
             .arg(_lastFwdJoy, 0, 'f', 3)
@@ -1051,8 +905,8 @@ void Navigator::finishSoft(DogProtocol::MoveResult result, const QString &messag
 
 // ============================================================
 // 收油衰减（两种转向律共用）
-// 进入 stopArriveRadiusMul × arriveRadius 后线性降速，保留符号，
-// 并保证不低于 minCreepSpeed（避免接近目标时完全不动）。
+// 从「到达半径 + 刹车距离」处开始线性降速，保留符号，并保证不低于
+// minCreepSpeed（避免接近目标时完全不动）。
 // ============================================================
 void Navigator::applyArriveDecay(double &vDes, double dist) const
 {
@@ -2143,44 +1997,13 @@ void Navigator::update(double localX, double localY, double localYaw,
     double fwdJoy = clamp(fwdCmd / gain, -kFwdCmdMax, kFwdCmdMax);
 
     // ============================================================
-    // 【直行自转抑制】现场 16:35:44–56 的铁证：forwardJoy=2（满速 2m/s）、
-    // turnJoy 全程 0~0.06，而狗体 gyro_z 从 -10 爬到 +63°/s、10 秒自转约 180°，
-    // 轨迹走成半径约 1.8m（= v/ω）的大圆弧 —— 这就是"走直线走成圆弧"。
-    //
-    // 高速 walk 步态下左右腿不同步，狗会自己打转；而航向反馈（差分 3.8Hz +
-    // YawStabilizer 限速 1.5°/帧）滞后 0.5~2s，等它纠回来弧已经画完。
-    // 这里加一层纯内环：指令本来没让人转（|turnRate| 很小）、狗却在转，
-    // 就按实测角速度反号补舵。只在直行段生效，正常转向时不动它。
-    //
-    // 【2026-12-01 PathLegMode Phase_Move spinDampK 纯负反馈】
-    // 之前公式：turnRate += spinDampK * (turnRate - yawRate) → rateErr=turnRate-yawRate
-    // 现场日志（18:59:39）：turnRate=0, yawRate=-45°/s → rateErr=+45°/s → turnRate=+45°/s
-    // → turnJoy=+0.72 → 但狗 gyro_z 反而从 -13°/s 降到 -55°/s！正反馈！
-    // 根因：注释说"turnJoy 正 → gyro_z 正"是错的，实际 SDK turnJoy 和 gyro_z 方向相反。
-    // 解法：纯负反馈，不管 turnRate 当前值，直接 -K × yawRate：
-    //   yawRate=-45°/s → turnRate = -1.0 × (-45°/s) = +45°/s → 抵消负自旋
-    //   yawRate=+45°/s → turnRate = -1.0 × (+45°/s) = -45°/s → 抵消正自旋
-    // 这样无论 SDK 符号约定如何，只要 -K×yawRate 能让狗往反方向转，就一定抵消。
+    // 【直行自转抑制】
+    // 高速 walk 步态左右腿不同步，狗会自己越转越快（现场实测 2m/s 时
+    // 自旋 50°/s、10 秒转 180°，轨迹成半径 1.8m 的圆弧）。
+    // 这里加一层纯内环：指令没让人转、狗却在转，就按实测角速度反号补舵。
+    // 符号已核对：yawRate 与 turnRate 同口径（都为顺时针为正），
+    // 因此阻尼必须是 turnRate += -K·yawRate（命令与当前转向相反）。
     // ============================================================
-    // 【2026-12-01 spinDampK 符号修正：+K×yawRate，不是 -K×yawRate！】
-    // 注释说"SDK turnJoy 正 → 逆时针 → gyro_z 正"——错！现场两次日志确凿：
-    //   狗顺时针自旋 → gyro_z=-45°/s，SDK 给 turnJoy=+0.72 → gyro_z 更负(-55°/s)！
-    //   SDK 正 joy → 狗往负方向转！符号约定反了！
-    //
-    // 要抵消狗顺时针自旋(gyro_z=-45)，需要 SDK 给负 turnJoy：
-    //   turnRate = spinDampK × yawRate = 1.0 × (-45) = -45°/s ✅
-    //   turnJoy = -45/63 ≈ -0.71 → SDK 负 → 狗逆时针 → 抵消 ✅
-    //
-    // 【2026-12-02 复查后改回负反馈 -K×yawRate】
-    // 前几轮把符号改成 +K×yawRate 的依据是"给正 turnJoy 后 gyro 更负"，
-    // 但那是循环论证：当时的正 turnJoy 本身就是控制器输出，狗更负可能只是
-    // 步态自旋本来就比舵量大，不能证明符号反了。
-    // 反证在这里：原地对准段用的就是 turnRate ∝ (目标 − 当前航向)，
-    // 现场日志 93.9° → 2.5°、43.7° → 0.3° 都收敛了 —— 说明
-    // "turnRate 为正 → 狗逆时针（局部系 yaw 增大）"是对的。
-    // 既然如此，+K×yawRate 就是正反馈：狗顺时针自旋(yawRate<0)时给负 turnRate
-    // = 继续顺时针 → 越转越快，正好解释了"一直转圈"。
-    // 正确阻尼必须是 turnRate += -K×yawRate（命令与当前转向相反）。
     const bool movingPhase = (_phase == Phase_Move || _phase == Phase_Idle);
     if (movingPhase && _params.spinDampK > 0.0
         && std::fabs(yawRate) > (8.0 * PI / 180.0))
@@ -2212,11 +2035,9 @@ void Navigator::update(double localX, double localY, double localYaw,
     // +0.73 跳到 -0.73，腿足惯性跟不上，于是又过冲回来 —— 闭环里这就是极限环。
     // 限斜率后每拍只动 joyTurnRateLimit，环路增益被时间常数压住，环收敛。
     //
-    // 【2026-12-01 PathLegMode 直行段关闭斜率限制】
-    // PathLegMode Phase_Move 下 updateLeg turnRate=0（不追航向），靠 spinDampK
-    // 开环抵消狗本体自旋 50°/s。spinDampK 输出 turnJoy=-0.85（近满舵），但
-    // 斜率限制 0.08/拍 → 11 拍 ≈ 0.55s 才爬到位，这段时间狗已经自旋 25°！
-    // spinDampK 是角速度稳态抑制，不需要斜率限制；限制只对 Pure Pursuit 航向 PD 有意义。
+    // 【PathLegMode 直行段关闭斜率限制】
+    // 直行段的自旋抑制（spinDampK）需要立刻给出反舵，输出 turnJoy 可达 0.85；
+    // 斜率限制 0.08/拍 → 0.55s 才爬到位，这段时间狗已经自旋 25°。
     const bool pathLegSpinDamp = _params.pathLegMode && _phase == Phase_Move;
     if (!pathLegSpinDamp
         && _params.joyTurnRateLimit > 0.0

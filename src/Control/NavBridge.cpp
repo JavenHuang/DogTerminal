@@ -177,7 +177,7 @@ void NavBridge::flushNavRemote()
     // 原地对准/旋转阶段（Phase_Align / Phase_Rotate）强制切慢速档：
     //   快档满杆 3.2m/s 时 turnJoy=0.5 就已经是大角速度，现场转身太快 →
     //   打滑 / 过冲 / 来回摆头。慢速档下同样 turnJoy 对应的物理角速度慢 2~3 倍，
-    //   对准更稳。对准完成进入 Phase_Move / Phase_Settle 后立刻切回配置档位
+    //   对准更稳。对准完成进入 Phase_Move 后立刻切回配置档位（直行速度不受影响）。
     //   （直行速度不受影响）。
     // 档位自愈也认这个动态档位（不再硬拉 _cfg.dogSpeedLevel），每 5s 确认一次
     // 狗端确实在期望档位，避免"慢速档被配置自愈拉回去"的冲突。
@@ -290,105 +290,34 @@ void NavBridge::stepFromCache()
     if (!_st.valid)
         return;
     // ============================================================
-    // 2026-12-01 彻底切差分驱动：导航主链路不再用狗状态的航向/角速度/速度
+    // 位姿/航向的唯一来源：MotionState
     //
-    // 现场日志反复证明：狗状态（_st.yaw / _st.yawRate / _st.vx）不可信——
-    //   陀螺零偏 3°/s、狗自旋时 IMU gyro 被带飞、extBias 校准被差分延迟污染、
-    //   SDK 档位没生效导致速度反馈全错。
+    // 位置 = 差分真值 + 差分速度积分（MainControllerPose 每帧钉入，见 syncRtkFollow）
+    // 航向 = 陀螺链 + 差分偏置（syncRtkFollow 用"差分帧时刻的陀螺航向"对齐后钉入）
+    // 角速度/速度 = 狗状态包（与上面同口径，见 MainControllerPose 的 yawRate 取负）
     //
-    // 差分（3.8Hz，1.2s 延迟）是唯一真值：
-    //   - 位置：本来就用 fusedLocalPose（directPose 时是差分直通）
-    //   - 航向：连续 2 帧差分位移 atan2 → map→local 变换
-    //   - 角速度：连续 3 帧差分航向差 / dt（限幅 ±60°/s）
-    //   - 速度：差分位移 / dt
-    //
-    // 狗自旋/漂移/任何狗状态异常 → 直接反映在差分航向变化率里 →
-    // spinDampK 自然正确抵消（不再依赖 IMU gyro 的黑盒符号约定）
-    // 差分派生失败时 fallback 到狗状态（但 PathLegMode 直行阶段不依赖）
+    // 这里不再自己做"差分派生航向/角速度/速度"：那种做法拿位移方向当航向，
+    // 0.6m 格点量化 + τ 延迟下只有跨格时才更新，原地转和低速时直接失效，
+    // 与"差分标定后角度就是真值"的前提相矛盾，会让航向在两种来源之间来回跳。
     // ============================================================
-    double nx = _st.x;
-    double ny = _st.y;
-    double nyaw = _st.yaw;       // fallback
-    int src = RtkFusion::SrcNone;
+    const double nx = _st.x;
+    const double ny = _st.y;
+    double nyaw = _st.yaw;
+    double yawRate = _st.yawRate;
+    double vx = _st.vx;
     const bool directPose = (_cfg.rtkEnabled && (_cfg.rtkPosFollow || _cfg.rtkYawFollow));
-    if (!directPose && _rtk.fusedLocalPose(&nx, &ny, &nyaw, &src))
-        _rtk.setPoseSrc(src);
-    else
-        _rtk.setPoseSrc(directPose ? RtkFusion::SrcRtk : RtkFusion::SrcNone);
-
-    // ---- 差分派生航向：覆盖 fusedLocalPose / directPose 的输出 ----
-    double diffYaw = 0.0;
-    if (_rtk.diffLocalYaw(&diffYaw))
-    {
-        nyaw = diffYaw;   // 差分真值！
-    }
-
-    // ---- 差分派生角速度：替代 _st.yawRate（IMU gyro）----
-    double diffYawRate = 0.0;
-    double yawRate = _st.yawRate;    // fallback
-    if (_rtk.diffLocalYawRate(&diffYawRate))
-    {
-        yawRate = diffYawRate;        // 差分真值！
-    }
-
-    // ---- 差分派生速度：替代 _st.vx ----
-    double diffSpeed = 0.0;
-    double vx = _st.vx;              // fallback
-    if (_rtk.diffLocalSpeed(&diffSpeed))
-    {
-        vx = diffSpeed;               // 差分真值！
-    }
-
-    // 5Hz 日志：差分派生值 vs 狗状态值（对比用）
-    static qint64 _lastDiffLog = 0;
-    const qint64 nowLog = nowMs();
-    if ((nowLog - _lastDiffLog) > 200)
-    {
-        _lastDiffLog = nowLog;
-        qInfo().noquote() << QStringLiteral(
-            "[RtkDiff] yaw=%1°(diff) vs %2°(dog) | yawRate=%3°/s(diff) vs %4°/s(dog) | "
-            "speed=%5m/s(diff) vs %6m/s(dog)")
-            .arg(nyaw * 180.0 / M_PI, 0, 'f', 1)
-            .arg(_st.yaw * 180.0 / M_PI, 0, 'f', 1)
-            .arg(yawRate * 180.0 / M_PI, 0, 'f', 1)
-            .arg(_st.yawRate * 180.0 / M_PI, 0, 'f', 1)
-            .arg(vx, 0, 'f', 2)
-            .arg(_st.vx, 0, 'f', 2);
-    }
+    _rtk.setPoseSrc(directPose ? RtkFusion::SrcRtk : RtkFusion::SrcNone);
 
     const qint64 now = nowMs();
     pushOdomSample(now);
-    const bool dogStale = (_st.ms > 0)
-        && (_cfg.navCtrlStaleStopMs > 0)
-        && ((now - _st.ms) > static_cast<qint64>(_cfg.navCtrlStaleStopMs));
-    if (dogStale)
-    {
-        // 狗状态包停推，但差分还在——差分值已经在上面用了，这里只补 dogStale 标志
-        // （fallbackVelocity 已经被差分派生替代，不再需要）
-    }
-    else
-    {
-        // ============================================================
-        // 【yawRate 时效判定】
-        // 状态包 1Hz、控制节拍 20Hz（Nav/CtrlTickMs=50ms），缓存里的同一个
-        // yawRate 会被连续复用 20 拍。现场日志实证：-113.33°/s 连 4 条、
-        // -9.50°/s 连 6 条，值一模一样 —— 那不是狗在匀速转，是一条旧数据被重复读。
-        // 后果：所有拿它做判断的地方都在用过期量——
-        //   · updateRotation 的 creep 分档(|yawRate|>20°/s 收油) 会误判；
-        //   · RotateKick 起转判据(|yawRate|<25°/s) 会误判；
-        //   · PpYawDamp 阻尼项会把一个陈旧角速度乘 0.8 打进 turnRate；
-        //   · 航向跳变抑制拿它做预测会把航向拖走。
-        // 超过 300ms 就当"没有有效角速度"：按 0 处理，比用旧值更安全
-        // （0 的语义是"不确定"，不会主动把舵量往某个方向推）。
-        // ============================================================
-        if (_st.ms > 0 && (now - _st.ms) > 300)
-            yawRate = 0.0;
-        // 状态正常时同步采样基准，保证降级瞬间就有一份 400ms 前的历史
-        _fbPrevMs = now;
-        _fbPrevX = nx;
-        _fbPrevY = ny;
-        _fbPrevYaw = nyaw;
-    }
+    // ============================================================
+    // 【yawRate 时效判定】
+    // 状态包与 IMU 的实际刷新率远低于包到达率，缓存里的同一个 yawRate 会被连续
+    // 复用多拍。超过 300ms 就当"没有有效角速度"（按 0 处理），比用旧值安全：
+    // 0 的语义是"不确定"，不会主动把舵量往某个方向推。
+    // ============================================================
+    if (_st.ms > 0 && (now - _st.ms) > 300)
+        yawRate = 0.0;
 
     // 航向一阶低通。现场稳定航向一秒内还在 -31°→-68° 摆 37°，纯追踪按这个
     // 朝向算 α，转向量在正负之间翻（157 个样本里 84 次为负），轨迹就是锯齿。
@@ -645,58 +574,6 @@ bool NavBridge::dogReallyLost(qint64 now) const
     return silence > static_cast<qint64>(_cfg.navDogSilenceLostMs);
 }
 
-void NavBridge::fallbackVelocity(double x, double y, double yaw, double *vx, double *yawRate)
-{
-    static const double kPi = 3.14159265358979323846;
-    static const qint64 kMinSpanMs = 400;   // 差分格点周期约 0.6/0.4m，采样太密全是量化锯齿
-    static const qint64 kMaxSpanMs = 3000;  // 间隔过大（断流/停机）不作数，重新建基准
-
-    const qint64 now = nowMs();
-    if (_fbPrevMs <= 0)
-    {
-        _fbPrevMs = now; _fbPrevX = x; _fbPrevY = y; _fbPrevYaw = yaw;
-        *vx = 0.0; *yawRate = 0.0;
-        return;
-    }
-
-    const qint64 span = now - _fbPrevMs;
-    if (span < kMinSpanMs)
-    {
-        // 采样窗口还不够：沿用上一次结果（一阶保持），避免每拍都算出一个锯齿速度
-        *vx = _fbVx; *yawRate = _fbYawRate;
-        return;
-    }
-    if (span > kMaxSpanMs)
-    {
-        _fbPrevMs = now; _fbPrevX = x; _fbPrevY = y; _fbPrevYaw = yaw;
-        _fbVx = 0.0; _fbYawRate = 0.0;
-        *vx = 0.0; *yawRate = 0.0;
-        return;
-    }
-
-    const double dt = static_cast<double>(span) / 1000.0;
-    const double dx = x - _fbPrevX;
-    const double dy = y - _fbPrevY;
-    // 前向速度取"位移在机头方向上的投影"：航向口径与导航完全一致，
-    // 横移/侧滑不会被当成前进量（增益自适应会据此算出离谱的 m/s per joy）
-    const double rawVx = (dx * std::cos(yaw) + dy * std::sin(yaw)) / dt;
-
-    double dyaw = yaw - _fbPrevYaw;
-    while (dyaw > kPi) dyaw -= 2.0 * kPi;
-    while (dyaw < -kPi) dyaw += 2.0 * kPi;
-    const double rawRate = dyaw / dt;
-
-    // 一阶低通：差分是 0.61×0.42m 的格点值，单段位移天然带 ±半格抖动
-    const double kLpf = 0.5;
-    _fbVx += kLpf * (rawVx - _fbVx);
-    _fbYawRate += kLpf * (rawRate - _fbYawRate);
-    _fbPrevMs = now; _fbPrevX = x; _fbPrevY = y; _fbPrevYaw = yaw;
-
-    // 限幅：差分跳格会算出 3~5m/s 的假速度，导航只拿它做前馈/阻尼，不需要极端值
-    *vx = qBound(-0.5, _fbVx, 2.0);
-    *yawRate = qBound(-1.5, _fbYawRate, 1.5);
-}
-
 void NavBridge::tick()
 {
     // 差分断流观测（判断与打印都在跟踪器内部，这里只触发）
@@ -777,9 +654,8 @@ void NavBridge::tick()
         _st.staleStopped = false;
         qWarning().noquote()
             << QStringLiteral("[Main] 状态包停推 %1ms，差分仍在：任务继续执行"
-                              "（速度量改用差分位移推算，前进量×%2，硬失联容差 %3ms）")
+                              "（位姿由差分跟随维持，硬失联容差 %2ms）")
                    .arg(silence)
-                   .arg(_cfg.navDegradedSpeedScale, 0, 'f', 2)
                    .arg(_cfg.navDogSilenceLostMs);
     }
     else if (!degradedNow && _degraded)

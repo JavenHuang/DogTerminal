@@ -34,7 +34,6 @@ TerminalConfig::TerminalConfig()
     , navCtrlTickMs(50)
     , navCtrlStaleStopMs(3000)
     , navDogSilenceLostMs(8000)
-    , navDegradedSpeedScale(0.4)
     , rtkEnabled(false)
     , rtkRoutingKey(QStringLiteral("la"))
     , rtkDiffId(0)
@@ -257,7 +256,6 @@ bool TerminalConfig::load(const QString &iniPath)
                                         * 3.14159265358979323846 / 180.0;
     navParams.alignSlowMaxTurnRate = s.value("Nav/AlignSlowMaxTurnRate", 0.4).toDouble();
     navParams.kpHoldYaw            = s.value("Nav/KpHoldYaw", 1.0).toDouble();
-    navParams.kpDist               = s.value("Nav/KpDist", 0.6).toDouble();
     navParams.kpVel                = s.value("Nav/KpVel", 0.2).toDouble();
     navParams.maxTurnRate          = s.value("Nav/MaxTurnRate", 1.2).toDouble();
     // PP 专用转向角速度上限：与 MaxTurnRate 分开。MaxTurnRate 供原地对准/旋转
@@ -324,7 +322,6 @@ bool TerminalConfig::load(const QString &iniPath)
     if (navParams.startupIgnoreMs < 0)
         navParams.startupIgnoreMs = 0;
     // 收油段 + 抗振荡（两种速度模式都强制启用收油衰减，防快速巡航过冲）
-    navParams.stopArriveRadiusMul  = s.value("Nav/StopArriveRadiusMul", 1.5).toDouble();
     navParams.minCreepSpeed        = s.value("Nav/MinCreepSpeed", 0.25).toDouble();
     navParams.stopBodyVxDeadzone   = s.value("Nav/StopBodyVxDeadzone", 0.05).toDouble();
     navParams.arriveRadiusDefault  = s.value("Nav/ArriveRadiusDefault", 0.40).toDouble();
@@ -332,7 +329,6 @@ bool TerminalConfig::load(const QString &iniPath)
     if (navParams.arriveRadiusMax > 0.0
         && navParams.arriveRadiusMax < navParams.arriveRadiusDefault)
         navParams.arriveRadiusMax = navParams.arriveRadiusDefault;
-    navParams.softArriveRadiusMul  = s.value("Nav/SoftArriveRadiusMul", 0.25).toDouble();
     navParams.arriveLeadSec        = s.value("Nav/ArriveLeadSec", 1.0).toDouble();
     if (navParams.arriveLeadSec < 0.0)
         navParams.arriveLeadSec = 0.0;
@@ -377,25 +373,6 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.legNearSpeedMps = qBound(0.0, s.value("Nav/LegNearSpeedMps", 0.5).toDouble(),
                                        5.0);
 
-    // 走—停—校：每走 LegChunkM 停一次，用差分停稳锚点（1.2s）校核位姿。
-    // 0 = 关闭，恢复连续行走。
-    navParams.legChunkM   = qBound(0.0, s.value("Nav/LegChunkM", 3.0).toDouble(), 50.0);
-    navParams.legSettleMs = qBound(qint64(500),
-                                   s.value("Nav/LegSettleMs", 2800).toLongLong(),
-                                   qint64(10000));
-
-    // 轨迹方向闭环 + 安装偏差角自学习（2026-12-02）
-    // 差分 yaw ≠ 狗体实际前进方向，用差分轨迹方向做闭环 + 停稳自学习固定偏差角。
-    navParams.legTrackKp = qBound(0.0, s.value("Nav/LegTrackKp", 0.3).toDouble(), 3.0);
-    navParams.legTrackMaxTurnRate = qBound(0.02, s.value("Nav/LegTrackMaxTurnRate", 0.17).toDouble(), 1.0);
-    navParams.legTrackDeadzoneRad = qBound(0.0, s.value("Nav/LegTrackDeadzoneDeg", 8.0).toDouble(), 45.0) * 3.14159265358979323846 / 180.0;
-    navParams.legTrackMinStepM = qBound(0.05, s.value("Nav/LegTrackMinStepM", 0.3).toDouble(), 2.0);
-    navParams.legTrackBiasAlpha = qBound(0.05, s.value("Nav/LegTrackBiasAlpha", 0.4).toDouble(), 1.0);
-    navParams.legTrackBiasMaxRad = qBound(10.0, s.value("Nav/LegTrackBiasMaxDeg", 60.0).toDouble(), 180.0) * 3.14159265358979323846 / 180.0;
-    // 偏差角初值：跑一次后把 "[Leg] 偏差角学习" 的收敛值抄到 ini，下次启动直接补偿。
-    navParams.headingBiasInitRad = qBound(-navParams.legTrackBiasMaxRad,
-                                          s.value("Nav/HeadingBiasDeg", 0.0).toDouble() * 3.14159265358979323846 / 180.0,
-                                          navParams.legTrackBiasMaxRad);
     // 原地空转脱困（Pure Pursuit 专用）：检测到"在转但在走"却没有实际位移时，
     // 前进量归零、先原地把朝向拧过来，避免原地画圈
     navParams.ppStuckSec     = s.value("Nav/PpStuckSec", 4.0).toDouble();
@@ -433,8 +410,6 @@ bool TerminalConfig::load(const QString &iniPath)
     navCtrlStaleStopMs = qBound(0, s.value("Nav/CtrlStaleStopMs", 3000).toInt(), 30000);
     // 降级后还允许盲走多久才算硬失联（0=只要差分还在就一直走）
     navDogSilenceLostMs = qBound(0, s.value("Nav/DogSilenceLostMs", 8000).toInt(), 60000);
-    // 降级窗口里的前进量缩放：0.1~1.0，1.0=不降速（差分格点 0.6m 已足够细）
-    navDegradedSpeedScale = qBound(0.1, s.value("Nav/DegradedSpeedScale", 0.4).toDouble(), 1.0);
 
     // ---- 差分(RTK)绝对位姿：第一阶段只观测，不接管控制 ----
     // 服务器约 200ms 下发一帧本地 ENU 位置与真航向，终端只做换算与比对。
@@ -706,7 +681,7 @@ QStringList TerminalConfig::dumpParams() const
            .arg(posePosSourceDr ? QStringLiteral("dr") : QStringLiteral("odom"))
            .arg(poseDrJumpK, 0, 'f', 1)
            .arg(poseDrJumpMinM, 0, 'f', 2);
-    out << QStringLiteral("[Nav] speedmode=%1 steering=%2 maxturnrate=%3 maxlinearspeed=%4 arriveradiusdefault=%5 softarrivemul=%6 maxaccel=%7 maxdecel=%8 postol=%9 debuglog=%10 ctrltickms=%11 staleStopms=%12 dogsilencelostms=%13 degradedscale=%14 turnstopdeg=%15 joymax=%16 yawdamp=%17 ldmin=%18 ldmax=%19 ldk=%20")
+    out << QStringLiteral("[Nav] speedmode=%1 steering=%2 maxturnrate=%3 maxlinearspeed=%4 arriveradiusdefault=%5 maxaccel=%6 maxdecel=%7 postol=%8 debuglog=%9 ctrltickms=%10 staleStopms=%11 dogsilencelostms=%12 turnstopdeg=%13 joymax=%14 yawdamp=%15 ldmin=%16 ldmax=%17 ldk=%18")
            .arg(navParams.speedMode == Navigator::SpeedMode_Profile
                     ? QStringLiteral("profile") : QStringLiteral("cruise"))
            .arg(navParams.steeringMode == Navigator::Steering_PurePursuit
@@ -714,13 +689,11 @@ QStringList TerminalConfig::dumpParams() const
            .arg(navParams.maxTurnRate, 0, 'f', 2)
            .arg(navParams.maxLinearSpeed, 0, 'f', 2)
            .arg(navParams.arriveRadiusDefault, 0, 'f', 2)
-           .arg(navParams.softArriveRadiusMul, 0, 'f', 2)
            .arg(navParams.maxAccel, 0, 'f', 2)
            .arg(navParams.maxDecel, 0, 'f', 2)
            .arg(navParams.headingToleranceRad * 57.29577951308232, 0, 'f', 1)
            .arg(navParams.debugLog ? QStringLiteral("true") : QStringLiteral("false"))
            .arg(navCtrlTickMs).arg(navCtrlStaleStopMs).arg(navDogSilenceLostMs)
-           .arg(navDegradedSpeedScale, 0, 'f', 2)
            .arg(navParams.pathTurnStopRad * 57.29577951308232, 0, 'f', 1)
            .arg(navParams.joyMaxOut, 0, 'f', 2)
            .arg(navParams.ppYawDamp, 0, 'f', 2)

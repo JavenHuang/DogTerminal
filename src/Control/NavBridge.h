@@ -152,19 +152,11 @@ private:
     double _velShift = 0.0;
 
     // ---- 状态包降级运行（差分仍在就继续走）----
-    // 狗端 SDK 状态推流被遥控流挤掉时，vx / yawRate 没有新值可用。
-    // 但差分（MQ 通道）是独立的绝对真值，位姿逐帧位移就是真实速度：
-    // 采样间隔 ≥400ms（差分格点 0.61×0.42m，逐拍差一定有量化锯齿），
-    // 再做一阶低通，得到只用于"增益自适应/阻尼/空转判定"的近似量。
-    bool _degraded = false;      // 已进入"无狗状态但差分可用"的降级运行
-    qint64 _fbPrevMs = 0;        // 上一次速度采样时刻
-    double _fbPrevX = 0.0;
-    double _fbPrevY = 0.0;
-    double _fbPrevYaw = 0.0;
-    double _fbVx = 0.0;
-    double _fbYawRate = 0.0;
+    // 狗端 SDK 状态推流被遥控流挤掉时，位姿仍由差分供着；这里只记一个"是否降级"
+    // 标志用于日志与失联判定，速度量不再自己推算（差分跟随已经在位姿层做掉了）。
+    bool _degraded = false;
 
-    // 航向一阶低通（Nav/YawLpfTau）：抑制 IMU/稳定器逐秒 20~37° 的抖动，
+    // 航向一阶低通（Nav/YawLpfTau）：抑制 IMU/稳定器逐拍抖动，
     // 否则纯追踪每拍按错的朝向算 α，转向量左右翻 → 直线走成锯齿。
     double _yawLpf = 0.0;
     qint64 _yawLpfMs = 0;
@@ -172,8 +164,6 @@ private:
 
     // 差分帧是否还算新鲜（判据与 [Rtk] GuardStop 的断流阈值一致）
     bool rtkFresh(qint64 now) const;
-    // 用位姿逐帧位移推算 (前向速度, 角速度)；无足够历史时输出 0
-    void fallbackVelocity(double x, double y, double yaw, double *vx, double *yawRate);
 };
 
 #endif  // NAV_BRIDGE_H

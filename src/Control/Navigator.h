@@ -12,10 +12,8 @@
 //   1. 转向对准阶段：原地转向使机头对准目标航向（±容差）+ 最小前进量
 //      （MATRiX walk 在 forward=0 时不执行转向，必须边走边转）
 //   2. 直行阶段：固定 maxSpeed 巡航，两种速度策略可切换（见 SpeedMode）
-//   3. 软到达：dist ≤ SoftArriveRadiusMul × arriveRadius 发 MR_ARRIVED
-//      feedback 但不停车，给服务器留出无缝下发下一个航点的时间窗
-//   4. 硬到达：dist ≤ arriveRadius 必停车（即使已发过软到达 feedback）
-//   5. 超时/跑飞 硬到达（finishHard + stopRequested）
+//   3. 硬到达：dist ≤ arriveRadius 必停车
+//   4. 超时/跑飞 硬到达（finishHard + stopRequested）
 // 输出为归一化遥控量(joystick)：forward/turn ∈ [-1,1]
 // ============================================================
 class Navigator : public QObject
@@ -27,7 +25,7 @@ public:
     //   起步猛冲、收油靠 MATRiX 原生
     // - Profile：三段式，起步加速度过渡 → 匀速巡航 → 收油减速度约束减速
     //   更像真车，起步不猛冲；收油段物理约束下减速，避免冲过终点反向大转向
-    // 【强制】两种模式都启用收油衰减（stopArriveRadiusMul），否则
+    // 【强制】两种模式都启用收油衰减（按刹车距离），否则
     // 快速巡航到终点狗冲过目标后目标方向反向、大转向、站不稳
     enum SpeedMode
     {
@@ -59,7 +57,6 @@ public:
         double alignSlowBandRad;
         double alignSlowMaxTurnRate;
         double kpHoldYaw;             // 直行中航向保持增益
-        double kpDist;                // 距离→期望速度增益 (1/s)（当前未使用，保留）
         double kpVel;                 // 速度闭环P增益（输出 m/s 修正）
         double maxTurnRate;           // 最大转向角速度 rad/s
         double maxLinearSpeed;        // 最大线速度 m/s（终端上限）
@@ -132,7 +129,6 @@ public:
         // 现场表现是"程序一启动狗自己就走了"。0 = 关闭该保护。
         qint64 startupIgnoreMs;
         // 收油段（两种模式都强制启用）
-        double stopArriveRadiusMul;   // 到达半径多少倍内开始 vDes 线性衰减（默认 6.0）
         double minCreepSpeed;         // 收油段衰减到的最小速度 m/s（默认 0.25）
         double stopBodyVxDeadzone;    // 判定"狗已静止"的机体系前向速度阈值 m/s
         double holdYawOutDeadzoneRad; // 航向保持输出死区：航向误差小于此值直接输出 0
@@ -141,10 +137,6 @@ public:
         // 现场 UIEDC 每段都下发 1.00m，把终端默认的 0.4 直接盖掉 —— 于是每次都
         // 停在离末点将近 1 米处。钳到 0.5 以内，服务端要精细可以给 0.4~0.5。
         double arriveRadiusMax;
-        // 软到达半径倍数：dist <= mul × arriveRadius 时先发一次 MR_ARRIVED
-        // feedback 但继续走，给服务器留出无缝下发下一个航点的时间窗；
-        // 真走到 arriveRadius 则硬到达停车。mul <= 1 表示关闭软到达。
-        double softArriveRadiusMul;
         // 【到点前瞻】按"接近速度 × 该秒数"提前判到点。
         // 的原因：位姿来自 1~1.5s 前的差分（实测最大帧间隔 1558ms），直接
         // 按 dist 判"进 0.5m 圆"，终端以为还差 0.5m 时狗已经又走了 0.5~0.8m，
@@ -223,41 +215,19 @@ public:
         // 默认 120°：矩形直角(90°)不停车，只有接近掉头才停
         double pathTurnStopRad;       // rad（默认 45°）
 
-        // ---- 分段直线模式（整段路径专用，2026-12-01）----
-        // 【为什么要有这一套】差分是"延迟 1~2s 的真值"，而 Pure Pursuit 的前提是
-        // "位姿=实时真值"。位姿每 0.26s 才刷新一次、还带 1~2m 结算跳变时，PP 会把
-        // 数据跳变当成真实运动去追，方向/距离/速度三样同时错（现场 task2 绕首个
-        // 航点转 40s）。分段直线把三个闭环拆开，各用各自的传感器：
-        //   航向 → 陀螺（零延迟）；速度 → 开环直给下发值；横距 → 差分慢修正。
+        // ---- 分段直线模式（整段路径专用，默认开启）----
+        // 【为什么要有这一套】差分是"延迟 τ 的真值"，而 Pure Pursuit 的前提是
+        // "位姿=实时真值"。位姿每帧才刷新一次、还带量化跳变时，PP 会把数据跳变
+        // 当成真实运动去追，方向/距离/速度三样同时错。
+        // 分段直线把闭环拆开：航向 → 陀螺（零延迟）；速度 → 开环给下发值；
+        // 横距 → 差分慢修正。段方向只在进段时锁一次。
         // true = 分段直线（默认）；false = 旧 Pure Pursuit（回退用）。
         bool   pathLegMode;
         double legAlignTolRad;        // 段首原地对准容差（默认 3°，对应指标 ±3°）
-        double legCteGain;            // 横距→航向修正增益 rad/m（默认 0.5）
+        double legCteGain;            // 横距→航向修正增益（无量纲，除以速度后是弧度）
         double legCteMaxRad;          // 横距修正角上限（默认 15°）
         double legNearSlowM;          // 距当前航点多远开始收油（默认 2.0m）
         double legNearSpeedMps;       // 收油后的速度（默认 0.5m/s）
-        // ---- 走—停—校（2026-12-01）----
-        // 差分只有停稳时才是准的（AnchorMode=rest：停稳 1.2s 取 12 帧中值）。
-        // 与其在运动中追一个延迟 1~2s 的值，不如每走 legChunkM 停一次，
-        // 用停稳后的真值位姿把方向/横距/剩余距离重新算一遍，误差不跨段累积。
-        // legChunkM=0 关闭（恢复连续行走）。
-        double legChunkM;             // 每段行进距离（默认 4.0m）
-        qint64 legSettleMs;           // 停车校核等待（默认 1800ms，覆盖 1.2s 停稳窗）
-
-        // ---- 轨迹方向闭环 + 安装偏差角自学习（2026-12-02）----
-        // 根因：差分 yaw（天线相位中心朝向）≠ 狗体实际前进方向（安装偏差+四肢倾斜+步态侧滑）。
-        // 只对准差分 yaw 再开环直行，狗走的是"段方向 + 固定偏差角"，所以一直绕圈。
-        // 正解：控制"差分轨迹的位移方向"跟踪段方向，而不是控制 yaw。
-        //   延迟对方向量几乎无影响（直线段 τ 秒前走向 = 现在走向），固定偏差角靠停稳自学习。
-        double legTrackKp;            // 走向闭环增益（默认 0.3，小增益不怕延迟）
-        double legTrackMaxTurnRate;   // 走向闭环角速度上限 rad/s（默认 0.17 ≈ 10°/s）
-        double legTrackDeadzoneRad;   // 走向偏差死区（默认 8°）
-        double legTrackMinStepM;      // 启用走向闭环的最小累计位移（默认 0.3m，起步不算）
-        double legTrackBiasAlpha;     // 安装偏差角学习率（默认 0.4）
-        double legTrackBiasMaxRad;    // 安装偏差角上限（默认 60°）
-        // 偏差角初值（rad）。现场跑一次、从 "[Leg] 偏差角学习" 收敛值抄进 ini，
-        // 下次启动就带着补偿起跑，避免"第一段一定歪"的已知代价。
-        double headingBiasInitRad;    // 默认 0
 
         // ---- 摇杆输出限幅 / 单一控制（默认关闭，多轴并行）----
         // 单轴输出上限：1.00 = 不限幅；小于 1.0 才启用（如 0.70 回到旧口径）
@@ -274,7 +244,6 @@ public:
             , alignSlowBandRad(25.0 * 3.14159265358979323846 / 180.0)
             , alignSlowMaxTurnRate(0.4)
             , kpHoldYaw(1.0)
-            , kpDist(0.6)
             , kpVel(0.2)
             , maxTurnRate(1.2)
             , maxLinearSpeed(0.8)
@@ -298,13 +267,11 @@ public:
             , alignStartToleranceDeg(8.0)
             , alignStartTimeoutMs(6000)
         , startupIgnoreMs(5000)
-            , stopArriveRadiusMul(1.5)
             , minCreepSpeed(0.25)
             , stopBodyVxDeadzone(0.05)
             , holdYawOutDeadzoneRad(5.0 * 3.14159265358979323846 / 180.0)
             , arriveRadiusDefault(0.40)
             , arriveRadiusMax(0.50)
-            , softArriveRadiusMul(0.25)
         , arriveLeadSec(1.0)
             , maxAccel(1.0)
             , maxDecel(2.0)
@@ -337,29 +304,14 @@ public:
             , legCteMaxRad(15.0 * 3.14159265358979323846 / 180.0)
             , legNearSlowM(2.0)
             , legNearSpeedMps(0.5)
-            , legChunkM(3.0)
-            , legSettleMs(2800)
-            , legTrackKp(0.3)
-            , legTrackMaxTurnRate(0.17)
-            , legTrackDeadzoneRad(8.0 * 3.14159265358979323846 / 180.0)
-            , legTrackMinStepM(0.3)
-            , legTrackBiasAlpha(0.4)
-            , legTrackBiasMaxRad(60.0 * 3.14159265358979323846 / 180.0)
-            , headingBiasInitRad(0.0)
             , joyMaxOut(0.75)
             , joySingleControl(false) {}
     };
 
     explicit Navigator(QObject *parent = nullptr);
 
-    // 偏差角初值只在"还没学到任何样本"时生效：一旦本进程学过，
-    // 以现场学到的值为准，不被重复 setParams 覆盖。
-    void setParams(const Params &p)
-    {
-        _params = p;
-        if (_headingBiasSamples == 0)
-            _headingBias = p.headingBiasInitRad;
-    }
+    // 参数整批覆盖（ini 载入时调用一次）
+    void setParams(const Params &p) { _params = p; }
     const Params &params() const { return _params; }
 
     // 启动导航任务（目标为狗局部坐标）
@@ -376,6 +328,7 @@ public:
                      double maxTurnRate, double toleranceRad, qint64 timeoutMs);
     void cancel();  // 取消当前任务（发 MR_FAILED + stopRequested，硬停车）
     bool isActive() const { return _phase != Phase_Idle; }
+    bool isPathMode() const { return _pathMode; }
     bool isRotationActive() const { return _phase == Phase_Rotate; }
     // 软到达：已发过一次 MR_ARRIVED，仍在前进等下一个任务。
     // 抢占这种任务时不再补发 MR_CANCELLED，避免同一任务出现两次结束事件。
@@ -383,9 +336,7 @@ public:
     // 是否处在"原地对准/原地旋转"阶段：此时狗基本不前进，位置误差不累积，
     // 差分短暂断流不必停车（否则一次对准会被切碎成"转一下就停"）。
     bool isAligning() const { return _phase == Phase_Align || _phase == Phase_Rotate; }
-    bool isMovePhase() const { return _phase == Phase_Move || _phase == Phase_Settle; }
-    // 停稳校核阶段：extBias 可以在这里安全校准（狗静止，差分是真值）
-    bool isSettlePhase() const { return _phase == Phase_Settle; }
+    bool isMovePhase() const { return _phase == Phase_Move; }
     quint32 taskId() const { return _taskId; }
     // 到当前航段终点的剩余距离（每拍 update 刷新）。StopCmd 决策要用它：
     // 服务端判到达的口径比终端宽（实测它在剩 0.6~0.9m 就发 stop），
@@ -431,7 +382,6 @@ private:
         Phase_Rotate,       // 原地旋转到相对/绝对航向
         Phase_Align,        // 转向对准
         Phase_Move,         // 直行巡航
-        Phase_Settle,       // 分段直线：走到 chunk 边界后停车，等差分停稳校核位姿
         Phase_SoftArrived   // 已发 MR_ARRIVED feedback，继续前进等下一个任务抢占
                             // （等待新任务抢占 start() 把 phase 重置）
     };
@@ -447,8 +397,8 @@ private:
     void computePurePursuit(double dx, double dy, double yaw,
                             double dist, double bodyVx, double &vDesRaw, double &turnRate,
                             double yawRate);
-    // 收油衰减：进入 stopArriveRadiusMul × arriveRadius 后线性降速，
-    // 保留符号（倒车时也是往 0 收），并保证不低于 minCreepSpeed。
+    // 收油衰减：从「到达半径 + 刹车距离」处开始线性降速到 minCreepSpeed，
+    // 保留符号（倒车时也是往 0 收）。
     void applyArriveDecay(double &vDes, double dist) const;
     // 统一的速度平滑出口：两种速度模式走这里做最终 vDes 处理
     // Cruise 模式：直接返回 vDesRaw（硬切，不加减速约束）
@@ -516,8 +466,8 @@ private:
     bool advancePath(double localX, double localY, double localYaw, bool &turned);
 
     // ---- 分段直线模式（PathLegMode=1）----
-    // 进入新的一段：用"当时的位姿→目标点"把段方向锁一次，之后不再用位置算方向
-    // （位置是延迟真值，段内反复用它算方向就是 Pure Pursuit 的错误来源）。
+    // 进入新的一段：用「上一航点 → 当前航点」这条理想线段锁段方向，
+    // 段内不再用位置反复算方向（位置是延迟真值，反复算就是 Pure Pursuit 的错误来源）。
     void beginLeg(double localX, double localY, double yaw);
     // 段内控制：对准（陀螺 P+D）→ 直行（开环速度 + 横距慢修正）
     void updateLeg(double localX, double localY, double yaw, double yawRate,
@@ -533,36 +483,12 @@ private:
     // ---- 对准段抗抖（2026-12-01）----
     // 现场：对准时航向估计单拍跳 35°（1s 跳 110°），turnJoy 从 +1 翻 -1 再翻回，
     // 狗原地来回摆 12s 转不过去。以下四项专门治这个：
-    double _legCtlYaw = 0.0;       // 限速后的反馈航向（单拍最多 12°）
+    double _legCtlYaw = 0.0;       // 限速后的反馈航向（单拍最多 10°）
     bool   _legCtlYawValid = false;
     double _legYawRateEst = 0.0;   // 逐拍航向差分（新鲜），替代 1Hz 的 yawRate 做阻尼
     qint64 _legYawPrevMs = 0;
     int    _legAlignSign = 0;      // 对准方向锁：+1 / -1，反号需持续且够大才换向
     int    _legSignHoldN = 0;      // 反号持续拍数
-    // ---- 走—停—校 ----
-    double _legDistAccum = 0.0;    // 本 chunk 已走距离（只累计合理步长，跳变不计）
-    double _legPrevX = 0.0;
-    double _legPrevY = 0.0;
-    bool   _legPrevValid = false;
-    qint64 _legSettleStartMs = 0;  // 停车校核开始时刻（0=未在校核）
-    int    _legSettleCount = 0;    // 本段已校核次数（日志用）
-    double _legSettleX0 = 0.0;     // 停车时的位姿，用于统计"校核清掉了多少误差"
-    double _legSettleY0 = 0.0;
-
-    // ---- 安装偏差角自学习（2026-12-02）----
-    // 差分 yaw（天线相位中心）≠ 狗体实际前进方向，存在固定偏差角。
-    // 每次停稳校核时用"段方向 vs 停稳差分算出的实际走向"更新这个偏差角，
-    // 下一段对准时直接补偿，几段后收敛，开环就能走直。
-    double _headingBias = 0.0;        // 学习到的固定偏差角（rad，局部系）
-    int    _headingBiasSamples = 0;   // 学习样本计数
-    // ---- 走向估计（从差分位置历史算 atan2 位移方向）----
-    // 延迟对方向量几乎无影响（直线段 τ 秒前走向 = 现在走向）。
-    double _legTrackStartX = 0.0;     // 本 chunk 走向估计起点（进入 chunk 时的位置）
-    double _legTrackStartY = 0.0;
-    bool   _legTrackStartValid = false;
-    double _legTrackHeading = 0.0;    // 最近一次估计出的实际走向（rad）
-    bool   _legTrackHeadingValid = false;
-    double _legChunkWalked = 0.0;     // 本 chunk 内累计位移（启用闭环的最小位移判据）
 
     // 原地旋转任务状态：相对模式累计原始 yaw 的帧间最短差，支持跨 ±π 和多圈旋转。
     bool _rotateAbsolute = false;
