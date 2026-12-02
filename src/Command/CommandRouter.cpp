@@ -776,6 +776,16 @@ void CommandRouter::handleMapCalibCmd(const QByteArray &body)
         break;
     }
     case DogProtocol::MC_DISABLE:
+        // 地图系是任务坐标的唯一基准：运行期把它关掉等于作废已标定的原点，
+        // 而"只标定一次"又不允许重建 —— 一次误触本次启动就废了。因此标定后拒收。
+        if (_host.mapReferenceLocked())
+        {
+            qWarning().noquote()
+                << QStringLiteral("[Map] 关闭地图坐标被拒绝: 本次启动已标定（需重启终端）");
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                            QStringLiteral("本次启动已标定，地图坐标不能关闭（需重启终端）"));
+            return;
+        }
         _map.clearReference();
         qInfo() << "[Map] 地图坐标变换已关闭，回到原始局部坐标";
         _report.publishFeedback(cmd.taskId, DogProtocol::MR_ACCEPTED,
