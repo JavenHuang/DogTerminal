@@ -280,6 +280,14 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     const double fusedDX = hasFused ? (fmx - cx) : 0.0;
     const double fusedDY = hasFused ? (fmy - cy) : 0.0;
     const double fusedDYaw = hasFused ? DogProtocol::radStd(fmyaw - yawZeroed) * kRadToDeg : 0.0;
+    // 融合模块未启用（差分直钉）时不再打印 (0.00, 0.00)——那会让人以为位姿没更新
+    const QString fusedText = hasFused
+        ? QStringLiteral("(%1, %2) yaw=%3° 对差=%4m/%5°")
+              .arg(fmx, 0, 'f', 2).arg(fmy, 0, 'f', 2)
+              .arg(degNorm360(fmyaw * kRadToDeg), 0, 'f', 1)
+              .arg(std::sqrt(fusedDX * fusedDX + fusedDY * fusedDY), 0, 'f', 2)
+              .arg(fusedDYaw, 0, 'f', 1)
+        : QStringLiteral("未启用(差分直钉)");
 
     if (hasMap)
     {
@@ -329,8 +337,8 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
             << QStringLiteral(
             "[Rtk][TRACK] 帧=%1 周期=%2ms 最大间隔=%3ms 航向范围=%4° 均值=%5° | %6 | "
             "补偿后(%7, %8) yaw=%9° | 里程计地图(%10, %11) yaw=%12° 差=%13m/%14° | "
-            "上报(差分锚定)(%15, %16) yaw=%17° 对差=%18m/%19° | 跳变=%20 | 速度=%21m/s 偏移=%22 | "
-            "锚点=%23 定标=%24 源=%25 零位=%26 %27")
+            "上报(融合)%15 | 跳变=%16 | 速度=%17m/s 偏移=%18 | "
+            "锚点=%19 定标=%20 源=%21 零位=%22 %23")
             .arg(_rtkFrames)
             .arg(avgPeriod, 0, 'f', 0).arg(_rtkMaxGapMs)
             .arg(_rtkYawMaxDeg - _rtkYawMinDeg, 0, 'f', 1)
@@ -340,10 +348,7 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
             .arg(mapX, 0, 'f', 2).arg(mapY, 0, 'f', 2)
             .arg(degNorm360(mapYaw * kRadToDeg), 0, 'f', 1)
             .arg(dpos, 0, 'f', 2).arg(dyawDeg, 0, 'f', 1)
-            .arg(fmx, 0, 'f', 2).arg(fmy, 0, 'f', 2)
-            .arg(degNorm360(fmyaw * kRadToDeg), 0, 'f', 1)
-            .arg(std::sqrt(fusedDX * fusedDX + fusedDY * fusedDY), 0, 'f', 2)
-            .arg(fusedDYaw, 0, 'f', 1)
+            .arg(fusedText)
             .arg(_jump.badJumps())
             .arg(_fusion.lastSpeed(), 0, 'f', 2)
             .arg(gateText)

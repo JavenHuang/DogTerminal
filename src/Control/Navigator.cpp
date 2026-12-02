@@ -533,6 +533,34 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
     if (vDes < 0.0)
         vDes = 0.0;
 
+    // ============================================================
+    // 航向安全阀（2026-12-02 现场日志）
+    // 满杆 vDes=2.0 时狗体步态自旋 35~58°/s，转向打满也压不住，航向偏差
+    // 从 -1° 一路跑到 -65.5°，越走越歪（17:24:04~06 连续 12 拍）。
+    // 口径：航向没跟上就不许按巡航速度跑
+    //   |偏差| > 25° → 停走、回对准段
+    //   |偏差| > 12° → 压到爬行速度，等航向回收
+    // 正常直行（偏差 <5°）不触发，不影响巡航速度与下发值一致。
+    // ============================================================
+    const double hdgErrAbs = std::fabs(radStd(_legHeading - _legCtlYaw));
+    if (hdgErrAbs > (25.0 * PI / 180.0))
+    {
+        qWarning().noquote() << QStringLiteral(
+            "[Leg] 航向偏差 %1° 超过 25°：停车重新对准（本拍 vDes=%2 不执行）")
+            .arg(hdgErrAbs * kRad2Deg, 0, 'f', 1)
+            .arg(vDes, 0, 'f', 2);
+        _legNeedAlign = true;
+        _legAlignMs = 0;
+        _legAlignSign = 0;
+        _legSignHoldN = 0;
+        _legAlignLogged = false;
+        vDes = 0.0;
+        turnRate = 0.0;
+        return;
+    }
+    if (hdgErrAbs > (12.0 * PI / 180.0))
+        vDes = qMin(vDes, 0.40);
+
     // 横距：当前位置到「段起点 → 目标点」直线的有符号垂距，正值 = 狗在段线右侧
     // （本地系 x=东、y=南，航向顺时针为正，θ+90° 指向狗体右侧）
     const double sx = _targetX - _legStartX;
