@@ -162,6 +162,30 @@ double Navigator::pathRemainingDist(double localX, double localY) const
     return sum;
 }
 
+// 验收指标"路径误差"：当前位置到整条路径折线的最短距离（点到线段）。
+// 与"当前段横距"不同：过弯时后者会因段切换跳变，前者连续，才能当验收读数。
+double Navigator::pathDeviation(double x, double y) const
+{
+    if (!_pathMode || _path.isEmpty())
+        return std::hypot(x - _targetX, y - _targetY);
+    if (_path.size() == 1)
+        return std::hypot(x - _path.first().x(), y - _path.first().y());
+    double best = 1e9;
+    for (int i = 0; i + 1 < _path.size(); ++i)
+    {
+        const double ax = _path.at(i).x(), ay = _path.at(i).y();
+        const double vx = _path.at(i + 1).x() - ax;
+        const double vy = _path.at(i + 1).y() - ay;
+        const double l2 = vx * vx + vy * vy;
+        double t = (l2 > 1e-9) ? ((x - ax) * vx + (y - ay) * vy) / l2 : 0.0;
+        t = clamp(t, 0.0, 1.0);
+        const double d = std::hypot(x - (ax + t * vx), y - (ay + t * vy));
+        if (d < best)
+            best = d;
+    }
+    return best;
+}
+
 bool Navigator::advancePath(double localX, double localY, double localYaw, bool &turned)
 {
     turned = false;
@@ -319,6 +343,8 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
     _legYawPrevMs = 0;
     _legAlignSign = 0;
     _legSignHoldN = 0;
+    _cteIntRad = 0.0;      // 换段清零：上一段的积分不能带进新方向
+    _cteIntMs = 0;
     _phase = Phase_Move;
 
     const double dx = _targetX - _legStartX;
@@ -584,12 +610,28 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
 
     // 横距 → 期望航向修偏角：狗在右侧要左转（航向减小），所以取负。
     // 用 atan2(横距, v) 归一化：速度越快，同样的横距只需要更小的修偏角。
-    const double cteAng = clamp(-_params.legCteGain * std::atan2(cte, qMax(vDes, 0.30)),
-                                -_params.legCteMaxRad, _params.legCteMaxRad);
-    // 航向 P 项；角速度阻尼由外层 spinDampK（-K·yawRate）统一提供。
-    // 体轴目标 = 段方向 + 横距修偏角 − 偏航角β：前两项让"路径"对，
+    double cteAng = clamp(-_params.legCteGain * std::atan2(cte, qMax(vDes, 0.30)),
+                          -_params.legCteMaxRad, _params.legCteMaxRad);
+
+    // ---- 横距积分：吃掉"持续侧偏"的稳态误差 ----
+    // 纯 P 对常值侧偏（步态不对称、地面横坡）只能压到一个固定偏差上，路径会
+    // 一直贴着一条偏移线走（这正是"每段重新对准还是歪"的另一半原因）。
+    // 只在 |横距|≤3m 时积分（大偏差先靠 P 拉回，避免饱和），限幅 ±2°。
+    if (_params.legCteKi > 0.0 && std::fabs(cte) < 3.0)
+    {
+        const qint64 dtI = (_cteIntMs > 0) ? (now - _cteIntMs) : 0;
+        if (dtI > 0 && dtI < 1000)
+            _cteIntRad = clamp(_cteIntRad - _params.legCteKi * cte * (dtI / 1000.0),
+                               -_params.legCteIntMaxRad, _params.legCteIntMaxRad);
+    }
+    _cteIntMs = now;
+    // P+积分 合计限幅到 LegCteMaxDeg(=5°)：修正量本身不突破验收的 ±5°
+    // （β 是物理偏航角，单独前馈，不计入修正量）
+    const double cteCorr = clamp(cteAng + _cteIntRad,
+                                 -_params.legCteMaxRad, _params.legCteMaxRad);
+    // 体轴目标 = 段方向 + 横距修正 − 偏航角β：前两项让"路径"对，
     // 最后一项让"实际前进方向"也对（β≠0 时体轴必须故意偏一点才能走直）。
-    const double yawErr = radStd(_legHeading + cteAng
+    const double yawErr = radStd(_legHeading + cteCorr
                                  - (_params.legCrabComp ? _crabRad : 0.0)
                                  - _legCtlYaw);
     // 航向 P 项；角速度阻尼由外层 spinDampK（-K·yawRate）统一提供
@@ -611,7 +653,7 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
             .arg(yawErr * kRad2Deg, 0, 'f', 1)
             .arg(radStd(_legHeading - _legCtlYaw) * kRad2Deg, 0, 'f', 1)
             .arg(cte, 0, 'f', 2)
-            .arg(cteAng * kRad2Deg, 0, 'f', 1)
+            .arg(cteCorr * kRad2Deg, 0, 'f', 1)
             .arg(_crabRad * kRad2Deg, 0, 'f', 1)
             .arg(_legHeading * kRad2Deg, 0, 'f', 1)
             .arg(dist, 0, 'f', 2)
@@ -619,6 +661,24 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
             .arg(_lastFwdJoy, 0, 'f', 3)
             .arg(_lastTurnJoy, 0, 'f', 3)
             .arg(yawRate * kRad2Deg, 0, 'f', 1);
+    }
+
+    // 1Hz 验收指标：横向误差(到当前段线)、路径误差(到整条折线)、航向误差(体轴 vs 段方向)
+    // 三条直接对应验收口径，现场只看这一行就知道有没有达标。
+    if (now - _accLogMs >= 1000)
+    {
+        _accLogMs = now;
+        const double latErr = std::fabs(cte);
+        const double pathErr = pathDeviation(localX, localY);
+        const double hdgErrDeg = std::fabs(radStd(_legHeading - yaw)) * kRad2Deg;
+        const bool ok = (latErr <= 1.0) && (pathErr <= 1.0) && (hdgErrDeg <= 5.0);
+        qInfo().noquote() << QStringLiteral(
+            "[Acc] 段%1/%2 横向误差=%3m(≤1) 路径误差=%4m(≤1) 航向误差=%5°(≤5) %6")
+            .arg(_pathIdx + 1).arg(_path.size())
+            .arg(latErr, 0, 'f', 2)
+            .arg(pathErr, 0, 'f', 2)
+            .arg(hdgErrDeg, 0, 'f', 1)
+            .arg(ok ? QStringLiteral("达标") : QStringLiteral("超限"));
     }
 }
 

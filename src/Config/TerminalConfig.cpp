@@ -367,8 +367,11 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.legAlignTolRad = qBound(0.5, s.value("Nav/LegAlignTolDeg", 3.0).toDouble(),
                                       20.0) * 3.14159265358979323846 / 180.0;
     navParams.legCteGain     = qBound(0.0, s.value("Nav/LegCteGain", 0.5).toDouble(), 3.0);
-    navParams.legCteMaxRad   = qBound(0.0, s.value("Nav/LegCteMaxDeg", 8.0).toDouble(),
+    navParams.legCteMaxRad   = qBound(0.0, s.value("Nav/LegCteMaxDeg", 5.0).toDouble(),
                                       45.0) * 3.14159265358979323846 / 180.0;
+    navParams.legCteKi       = qBound(0.0, s.value("Nav/LegCteKi", 0.08).toDouble(), 1.0);
+    navParams.legCteIntMaxRad = qBound(0.0, s.value("Nav/LegCteIntMaxDeg", 2.0).toDouble(),
+                                       20.0) * 3.14159265358979323846 / 180.0;
     // 偏航角补偿：β = 实测航迹角 − 体轴航向。不补偿时"体轴对准了但只发前进
     // 会斜着走/绕圈"；补偿后体轴故意偏 −β，让实际前进方向对准路径。
     navParams.legCrabComp    = s.value("Nav/LegCrabComp", true).toBool();

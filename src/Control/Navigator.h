@@ -225,7 +225,9 @@ public:
         bool   pathLegMode;
         double legAlignTolRad;        // 段首原地对准容差（默认 3°，对应指标 ±3°）
         double legCteGain;            // 横距→航向修正增益（无量纲，除以速度后是弧度）
-        double legCteMaxRad;          // 横距修正角上限（默认 8°）
+        double legCteMaxRad;          // 横距 P+积分 修偏角合计上限（默认 5°，对齐验收）
+        double legCteKi;              // 横距积分增益 1/s（消除持续侧偏的稳态误差）
+        double legCteIntMaxRad;       // 积分项上限（默认 2°，防饱和）
         // 偏航角补偿：β 由实测航迹角与体轴航向之差连续估计，体轴目标偏 −β，
         // 使实际前进方向对准路径。关掉它就回到"只管航向、不管实际走向"。
         bool   legCrabComp;
@@ -305,7 +307,9 @@ public:
             , pathLegMode(true)
             , legAlignTolRad(3.0 * 3.14159265358979323846 / 180.0)
             , legCteGain(0.5)
-            , legCteMaxRad(8.0 * 3.14159265358979323846 / 180.0)
+            , legCteMaxRad(5.0 * 3.14159265358979323846 / 180.0)
+            , legCteKi(0.08)
+            , legCteIntMaxRad(2.0 * 3.14159265358979323846 / 180.0)
             , legCrabComp(true)
             , legCrabMaxRad(20.0 * 3.14159265358979323846 / 180.0)
             , legNearSlowM(2.0)
@@ -485,6 +489,13 @@ private:
     // 对准路径。β 由位姿历史的位移方向连续估计，只在直线速度足够时更新。
     double _crabRad = 0.0;
     qint64 _crabLogMs = 0;
+    // 横距积分：纯 P 对"持续侧偏"（步态不对称、地面横坡）必然留下稳态误差，
+    // 积分项把稳态误差吃掉；限幅防饱和，换段清零。
+    double _cteIntRad = 0.0;
+    qint64 _cteIntMs = 0;
+    qint64 _accLogMs = 0;          // 验收指标打印限流（1Hz）
+    // 到"整条路径折线"的最短距离（验收用的路径误差，不是当前段的横距）
+    double pathDeviation(double x, double y) const;
     double _legStartX = 0.0;       // 本段起点（局部系，进入段时的位姿）
     double _legStartY = 0.0;
     bool   _legInit = false;       // 段方向是否已锁定（换点/首帧后置假）
