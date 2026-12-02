@@ -25,7 +25,8 @@ public:
     bool parse(const QByteArray &body, qint32 expectedDiffId, DogProtocol::AbsPoseCmd *cmd);
 
 private:
-    int _rawPrinted = 0;   // 只打前几帧，避免刷屏
+    int _rawPrinted = 0;   // 前几帧打完整原始报文 + 解析结果
+    quint32 _frameCount = 0; // 接收帧累计（用于持续限频打印）
     bool _idWarned = false;
 };
 

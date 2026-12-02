@@ -86,16 +86,88 @@ void MainController::onDogStateData()
             _linkReportMs = t;
         else if (t - _linkReportMs >= 10000)
         {
+            // 档位核对：SetRemote 的 forward 是"相对当前档位的归一化量"，
+            // 满摇杆的速度 = 当前档位的满杆速度（慢/正常/快速差异很大）。
+            // 2026-12-01 起：对准/旋转阶段 NavBridge 会强制切慢速档，直行阶段
+            // 切回配置档位 —— 这里也同步显示动态"期望档位"而不是静态配置档位，
+            // 避免现场看到"狗端=慢速 配置=快速"就误报档位失效。
+            // 【单位】SDK 枚举是 1=慢/2=正常/3=快速，终端 0/1/2，比较 +1。
+            const int dogLv = _dog->feedback().valid ? _dog->feedback().speedLevel : -1;
+            const bool navActive = (_navigator && _navigator->isActive());
+            const bool aligning  = (navActive && _navigator->isAligning());
+            const int desiredLv = aligning ? 0 : _cfg.dogSpeedLevel;  // 对准强制慢速
+            const int desiredSdkLv = desiredLv + 1;  // 0→1, 1→2, 2→3
+            const char *lvText[] = {"无效", "慢速", "正常", "快速"};
             qInfo().noquote()
                 << QStringLiteral("[Link] 10s 体检: 收包 %1 帧 · 空洞(>2s) %2 次 · 最长间隔 %3ms"
-                                  " | 连接=%4 控制权=%5")
+                                  " | 连接=%4 控制权=%5 | 档位 狗端=%6 期望=%7%8")
                        .arg(_linkRxCount).arg(_linkHoleCount).arg(_linkMaxGapMs)
                        .arg(_dog->isConnected() ? QStringLiteral("是") : QStringLiteral("否"))
-                       .arg(_controlAcquired ? QStringLiteral("有") : QStringLiteral("无"));
+                       .arg(_controlAcquired ? QStringLiteral("有") : QStringLiteral("无"))
+                       .arg(dogLv >= 0 && dogLv <= 3 ? QString::fromUtf8(lvText[dogLv])
+                                                     : QStringLiteral("未上报"))
+                       .arg(QString::fromUtf8(lvText[qBound(0, desiredSdkLv, 3)]))
+                       .arg(aligning ? QStringLiteral("(对准强制)")
+                            : navActive ? QStringLiteral("(直行)")
+                                        : QStringLiteral("(空闲)"));
+            if (dogLv > 0 && dogLv != desiredSdkLv)
+            {
+                qWarning().noquote()
+                    << QStringLiteral("[Dog] 狗端上报档位=%1（%2），期望=%3（%4）：档位可能未对齐，"
+                                      "SetRemote 满摇杆实际速度与预期不符")
+                           .arg(dogLv)
+                           .arg(dogLv <= 3 ? QString::fromUtf8(lvText[dogLv])
+                                           : QStringLiteral("?"))
+                           .arg(desiredSdkLv)
+                           .arg(QString::fromUtf8(lvText[qBound(0, desiredSdkLv, 3)]));
+            }
             _linkRxCount = 0;
             _linkHoleCount = 0;
             _linkMaxGapMs = 0;
             _linkReportMs = t;
+        }
+    }
+
+    // ---- 狗体原始数据 + MotionState 完整快照（每 2s 一次）----
+    // 追踪"狗端原始上报 → 终端处理后"的整条链路，用于分析直行段航向漂移
+    // 到底是狗自转、里程计累积误差、还是融合/坐标变换层的问题。
+    {
+        static qint64 sDogSnapMs = 0;
+        const qint64 t = nowMs();
+        if (t - sDogSnapMs >= 2000)
+        {
+            sDogSnapMs = t;
+            const DogFeedback &fb = _dog->feedback();
+            qInfo().noquote()
+                << QStringLiteral("[State][DOG] odomPos=(%1,%2,%3) vBody=(%4,%5,%6) omBody=(%7,%8,%9) odomV=%10")
+                   .arg(odom.position[0], 0, 'f', 2).arg(odom.position[1], 0, 'f', 2).arg(odom.position[2], 0, 'f', 2)
+                   .arg(odom.vBody[0], 0, 'f', 2).arg(odom.vBody[1], 0, 'f', 2).arg(odom.vBody[2], 0, 'f', 2)
+                   .arg(odom.omegaBody[0], 0, 'f', 3).arg(odom.omegaBody[1], 0, 'f', 3).arg(odom.omegaBody[2], 0, 'f', 3)
+                   .arg(odom.valid ? "OK" : "INV");
+            qInfo().noquote()
+                << QStringLiteral("[State][IMU] rpy=(%1,%2,%3)° gyro=(%4,%5,%6)°/s acc=(%7,%8,%9) gyroV=%10")
+                   .arg(imu.rpy[0] * 180.0 / 3.14159, 0, 'f', 1)
+                   .arg(imu.rpy[1] * 180.0 / 3.14159, 0, 'f', 1)
+                   .arg(imu.rpy[2] * 180.0 / 3.14159, 0, 'f', 1)
+                   .arg(imu.gyro[0] * 180.0 / 3.14159, 0, 'f', 1)
+                   .arg(imu.gyro[1] * 180.0 / 3.14159, 0, 'f', 1)
+                   .arg(imu.gyro[2] * 180.0 / 3.14159, 0, 'f', 1)
+                   .arg(imu.acc[0], 0, 'f', 2).arg(imu.acc[1], 0, 'f', 2).arg(imu.acc[2], 0, 'f', 2)
+                   .arg(imu.gyroField ? "OK" : "NO");
+            qInfo().noquote()
+                << QStringLiteral("[State][ST] x=%1 y=%2 yaw=%3° vx=%4m/s speed=%5 yawRate=%6°/s valid=%7")
+                   .arg(_st.x, 0, 'f', 2).arg(_st.y, 0, 'f', 2)
+                   .arg(_st.yaw * 180.0 / 3.14159, 0, 'f', 1)
+                   .arg(_st.vx, 0, 'f', 2).arg(_st.speed, 0, 'f', 2)
+                   .arg(_st.yawRate * 180.0 / 3.14159, 0, 'f', 1)
+                   .arg(_st.valid ? "OK" : "INV");
+            if (fb.valid)
+            {
+                qInfo().noquote()
+                    << QStringLiteral("[State][FB] mode=%1/%2/%3/%4 speedLv=%5")
+                       .arg(fb.functionMode).arg(fb.controlMode)
+                       .arg(fb.motionMode).arg(fb.motionType).arg(fb.speedLevel);
+            }
         }
     }
 
@@ -111,7 +183,34 @@ void MainController::onDogStateData()
         const double vb = std::sqrt(static_cast<double>(odom.vBody[0]) * odom.vBody[0]
                                     + static_cast<double>(odom.vBody[1]) * odom.vBody[1]);
         const qint64 t = nowMs();
-        if (_cfg.posePosSourceDr)
+        // ============================================================
+        // 【差分速度积分 2026-11-30 18:07 现场】位姿不再由狗体 odom.position 推进。
+        // 现场 1.4~1.8m/s 行走时，odom 两次差分之间只积出 0.8m/s：位姿每秒落后
+        // 1m，差分跟随只好攒到 2.8m 一把拽回（日志：跟随 2.80/2.84/2.85m），
+        // 位姿单拍跳 2~3m，PP 的 dist 与方位角同时跳 → 狗绕圈。
+        // 改为：位姿 = 差分速度积分（差分自己算出的 v，同源同尺度），
+        // 每个差分帧再由"差分(t-τ) + v·τ"钉一次，两次之间不再有任何 odom 参与。
+        // ============================================================
+        if (_cfg.posePosSourceDr && _cfg.rtkPosFollow && _rkVelValid && _vIntValid
+            && _map.hasReference())
+        {
+            double dt = static_cast<double>(t - _vIntMs) / 1000.0;
+            if (dt < 0.0) dt = 0.0;
+            if (dt > 0.20) dt = 0.20;
+            // 地图速度 → 局部速度（MapTransform::toMap 的逆旋转）
+            const double r = _map.refYaw();
+            const double cr = std::cos(r);
+            const double sr = std::sin(r);
+            const double vLx =  _rkVelX * cr + _rkVelY * sr;
+            const double vLy = -_rkVelX * sr + _rkVelY * cr;
+            _vIntX += vLx * dt;
+            _vIntY += vLy * dt;
+            _vIntMs = t;
+            _dr.feed(_vIntX, _vIntY, vb, t);
+            poseX = _dr.x();
+            poseY = _dr.y();
+        }
+        else if (_cfg.posePosSourceDr)
         {
             _dr.feed(odom.position[0], odom.position[1], vb, t);
             poseX = _dr.x();
@@ -506,7 +605,12 @@ bool MainController::resetMapReference(double localX, double localY, double loca
         return false;
     }
 
-    _map.resetReference(localX, localY, localYaw);
+    // 传 -localYaw：位姿航向已统一到"地图顺时针为正"口径（YawStabilizer 里 imu.rpy[2] 取负），
+    // 而参考朝向要求"建参考这一瞬地图航向=0、正东"。refYaw 的物理含义不变（局部→地图的旋转量，
+    // 位置换算仍用 +refYaw），只是取值改成 +raw（= -localYaw），这样
+    //   mapYaw = localYaw + refYaw = -raw + raw0
+    // 在参考瞬间自然为 0，不再需要把 _extBias 拖到 -2·refYaw 去凑（旧写法就是靠这个拖动把航向镜像了）。
+    _map.resetReference(localX, localY, -localYaw);
     // 尺度固定 1.0：差分每帧直接钉位置，不再用旧直线标定系数
     _map.setScale(1.0);
 
@@ -864,9 +968,12 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
         double stepM = 0.0;
         if (_rkFollowValid)
             stepM = std::hypot(ax - _rkFollowX, ay - _rkFollowY);
-        if (stepM > 0.60)
+        // 【信任基线版 2026-11-30】只剩一个"完全不可能"的兜底：单帧 >6m。
+        // 3.2m/s × 1.3s 最长延迟抖动 = 4.16m，6m 之上才认为串源/整体平移。
+        // 原来 0.60m 的门限（≈2.3m/s）让狗一跑起来每帧都"重锚吸收"，
+        // 位姿永远不吃差分、纯靠里程计积分，导航看到的位置一路滞后。
+        if (stepM > 6.0)
         {
-            // 重锚式吸收：误差归零、位姿不动，这段位移由里程计承担
             _rkBaseRtkX = ax;
             _rkBaseRtkY = ay;
             _rkBaseMapX = mx;
@@ -879,87 +986,44 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
             {
                 _rkHardLogMs = tLog;
                 qWarning().noquote()
-                    << QStringLiteral("[Anchor] 运动段差分单帧跳 %1m（门限 0.60m）："
-                                      "判野值/串源，本帧重锚吸收，位姿不被拽走")
+                    << QStringLiteral("[Anchor] 运动段差分单帧跳 %1m（门限 6.00m）："
+                                      "判串源/整体平移，本帧重锚吸收")
                            .arg(stepM, 0, 'f', 2);
             }
             return false;
         }
     }
 
-    const double kSoftBase    = 0.15;
-    const double kHardFollowM = 3.0;
-    const double kTauSec      = 0.8;
-    // 运动段 0.35 → 0.60：位姿已经带上 τ=0.8s 的里程计补偿（见 syncRtkFollow），
-    // 这里的 err 是"补偿之后剩下的残差"，不再是以前那种"整个 1.3m 延迟滞后"。
-    // 0.60m/s × 0.26s 帧周期 ≈ 0.16m/帧，仍然远小于差分格点 0.61m，不会瞬移；
-    // 但收敛时间从 1.4~2.9s 缩到 0.8~1.7s，运动中积累的横向偏差能被吃掉。
-    const double kMaxCorrRate = moving ? 0.60 : 1.50;
-
-    if (err < kSoftBase)
+    // 【信任基线版 2026-11-30】位置一步对齐，不做渐进追平。
+    // 前提：差分是真值，延迟已在 syncRtkFollow 用 "RTK(t-τ) + [odom(t)-odom(t-τ)]"
+    // 补回此刻；这里的 err 是"里程计与真值之间的残差"，按下面的单帧限速吃掉后
+    // 紧接着 _dr.reset 到修正后的位置，下一帧残差就只剩这一拍没吃完的部分。
+    if (err < 0.05)
     {
         _rkFollowValid = true;
         _rkFollowX = ax;
         _rkFollowY = ay;
+        // 位姿本来就是差分真值：把速度积分的基准同步过来，下一段运动从真值起算
+        _vIntX = _st.x;
+        _vIntY = _st.y;
+        _vIntMs = nowMs();
+        _vIntValid = true;
         return false;
     }
+    // ============================================================
+    // 【单帧修正限速 0.35m】2026-11-30 18:42 现场：一步对齐（corr=err）把每个
+    // 差分帧的残差一次性吃掉，实测单帧 1.26/2.05/2.12m，位姿 4Hz 跳 1~2m，
+    // 目标方位角随之跳 57°，turnJoy 连续 30 秒贴着 1，狗绕着 1.5m 外的航点
+    // 打转。0.35m ≈ 1.35m/s × 0.26s 帧周期，正好是"狗在一个差分周期内
+    // 可能走出的物理位移"，超过它的部分只可能是补偿误差，必须摊到后续几帧，
+    // 绝不能一拍吃进去。残差 2m 时约 6 帧（1.6s）收敛到位，期间轨迹连续。
+    // ============================================================
+    const double corr = qMin(err, 0.35);
 
-    double corr = 0.0;
-    if (err >= kHardFollowM)
-    {
-        // 不再"一次跳完"：实测 err 出现过 3.52m / 3.27m（断流补发 + 野值），
-        // 一次对齐会让位姿瞬移 2.5m，导航剩余距离直接反向。
-        // 这里改用 1.5m/s 追平：3.5m 约 2.3s 收敛，方向正确且不突跳。
-        const qint64 tHard = nowMs();
-        double dtHard = 0.26;
-        if (_rkCorrMs > 0 && tHard > _rkCorrMs)
-            dtHard = static_cast<double>(tHard - _rkCorrMs) / 1000.0;
-        if (dtHard > 0.5)
-            dtHard = 0.5;
-        _rkCorrMs = tHard;
-        corr = err;
-        const double capHard = kMaxCorrRate * dtHard;
-        if (corr > capHard)
-            corr = capHard;
-    }
-    else
-    {
-        const qint64 tCorr = nowMs();
-        double dtSec = 0.26;              // 差分典型帧周期
-        if (_rkCorrMs > 0 && tCorr > _rkCorrMs)
-            dtSec = static_cast<double>(tCorr - _rkCorrMs) / 1000.0;
-        if (dtSec > 0.5)
-            dtSec = 0.5;                  // 断流后首帧不放大步长
-        _rkCorrMs = tCorr;
-
-        const double frac = 1.0 - std::exp(-dtSec / kTauSec);
-        corr = err * frac;
-        const double cap = kMaxCorrRate * dtSec;
-        if (corr > cap)
-            corr = cap;
-        if (corr > err)
-            corr = err;
-    }
     const double ux = (err > 1e-9) ? (ex / err) : 0.0;
     const double uy = (err > 1e-9) ? (ey / err) : 0.0;
     const double kx = mx + ux * corr;
     const double ky = my + uy * corr;
-
-    if (err >= kHardFollowM)
-    {
-        const qint64 tLog = nowMs();
-        if (_rkHardLogMs == 0 || (tLog - _rkHardLogMs) >= 2000)
-        {
-            _rkHardLogMs = tLog;
-            qWarning().noquote()
-                << QStringLiteral("[Anchor] 差分偏差 %1m ≥ %2m（里程计已彻底不可信），"
-                                  "按 1.5m/s 追平：地图(%3, %4) → 差分(%5, %6) 速度尺度=%7")
-                       .arg(err, 0, 'f', 2).arg(kHardFollowM, 0, 'f', 2)
-                       .arg(mx, 0, 'f', 2).arg(my, 0, 'f', 2)
-                       .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2)
-                       .arg(_odomScale, 0, 'f', 2);
-        }
-    }
 
     double lx = 0.0;
     double ly = 0.0;
@@ -967,6 +1031,10 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
     _dr.reset(lx, ly);          // 下一个状态包起，_st 就从这里继续积分
     _st.x = lx;                 // 控制节拍读的是 _st，当场同步，不等下一包
     _st.y = ly;
+    _vIntX = lx;                // 差分速度积分的基准同步到真值，残差由此清零
+    _vIntY = ly;
+    _vIntMs = nowMs();
+    _vIntValid = true;
     ++_anchorSeq;               // 真发生了一次差分修正 → 到点复核可据此结算
     _rkFollowValid = true;
     _rkFollowX = ax;
@@ -1025,14 +1093,39 @@ void MainController::syncRtkFollow()
         _yfPrevMs = nowY;
         _yfSeen = true;
 
-        // 【延迟对齐】lastFix 给的是"收到这一帧的时刻"，不是数据描述的时刻：
-        // 这一帧描述的是 t-τ。所以交给 YawStabilizer 的时刻要退掉 τ，
-        // 它内部才会拿"t-τ 时刻的陀螺航向"去比，残差只剩漂移。
-        // 不这么做时残差里混着 t-τ→t 的真实转动（30°/s × 1.3s ≈ 39°），
-        // 快转期会被野值门限挡掉，航向永久滞后 τ 秒（转弯走成大圆弧）。
         const qint64 yawFixMs = nowY - static_cast<qint64>(_rtkDelaySec * 1000.0);
-        _yaw->applyExternalCorrection(localYaw, yawFixMs, fastTurn);
-        _st.yaw = _yaw->yaw();
+
+        // 【2026-12-01 PathLegMode：extBias 只在停稳阶段校准】
+        // 根因日志（18:37:33~18:37:38）：对准阶段狗慢速启动转时 fastTurn 还没变成 true，
+        // applyExternalCorrection 把"差分延迟 τ 秒内的真实转角"整块吃进 extBias（5秒涨 36°！），
+        // 之后 extBias=-45° 被永久冻结，MotionState.yaw 整体偏 45°。
+        // 直行阶段同理：狗自旋 → 差分也跟着转 → 残差里混着狗自旋贡献 → extBias 被污染。
+        //
+        // 唯一干净的校准时机：Phase_Settle（停稳校核阶段）——狗完全静止，
+        // 陀螺 gz≈0，差分是真值，delay τ 也没影响。
+        // PathLegMode 下：
+        //   Phase_Settle → applyExternalCorrection(10°/帧) 快速校准
+        //   Phase_Move / Phase_Align / Phase_Rotate → 跳过，extBias 保持不变
+        // Pure Pursuit 下 → 保持原有行为不动
+        // 【2026-12-02 必须带 pathLegMode 判断】
+        // Pure Pursuit 也用 Phase_Move，若只判 isMovePhase() 会把 PP 直行段
+        // 的 extBias 校准一起关掉 → 陀螺零偏 3°/s 无人吸收 → 整段航向漂几十度。
+        // 只在 PathLegMode 打开时才启用这套"仅停稳校准"的策略。
+        const bool pathLegOn = (_navigator && _navigator->params().pathLegMode);
+        const bool pathLegSettle = (pathLegOn && _navigator->isSettlePhase());
+        const bool pathLegAny = (pathLegOn && (_navigator->isMovePhase()
+                                               || _navigator->isAligning()));
+        if (pathLegAny && !pathLegSettle)
+        {
+            // 直行/对准阶段：extBias 完全不动，保持上一次停稳校准的值
+            // MotionState.yaw = _yawGyro + extBias（extBias 锁定）
+        }
+        else
+        {
+            // Phase_Settle / 非 PathLegMode：正常校准
+            _yaw->applyExternalCorrection(localYaw, yawFixMs, fastTurn);
+        }
+        _st.yaw = _yaw->yaw();  // 统一走 _yawGyro + _extBias
 
         // 诊断：报告"差分帧龄 + τ + 偏置 + 当前航向"。编排正常时偏置应在 ±3° 内
         // 缓慢变化（只吸收陀螺漂移）；若偏置持续被 3°/帧 顶着走，说明 τ 估小了。
@@ -1060,20 +1153,78 @@ void MainController::syncRtkFollow()
     // 差分帧到达间隔必须在 updateRtkDelay 之前取（它末尾会把 _rkPrevFixMs 刷成当前值）
     const qint64 fixGapMs = (_rkPrevFixMs > 0) ? (nowFix - _rkPrevFixMs) : 0;
 
+    // 差分流超过 1.5s 没新帧：速度外推失去依据，停用（退回里程计兜底），
+    // 否则位姿会沿最后那个速度一直外推出去。
+    if (_rkVelValid && _rkVelMs > 0 && (nowFix - _rkVelMs) > 1500)
+    {
+        _rkVelValid = false;
+        _rkVelX = 0.0;
+        _rkVelY = 0.0;
+    }
+
+    // 【差分速度】用差分自己相邻两帧求 v（同源同尺度），τ 补偿量 = v·τ。
+    // 取代"里程计窗口位移"——那个量受 odom 1Hz 成块刷新 + 尺度偏小 3 倍影响，
+    // 补偿不足，位姿每秒被差分跟随硬拽一次（单拍 1.2m 阶跃）。
+    if (_rkPrevFixMs > 0 && nowFix > _rkPrevFixMs)
+    {
+        const double dtV = static_cast<double>(nowFix - _rkPrevFixMs) / 1000.0;
+        if (dtV >= 0.05 && dtV <= 1.2)
+        {
+            const double vxN = (ax - _rkPrevFixX) / dtV;
+            const double vyN = (ay - _rkPrevFixY) / dtV;
+            if (!_rkVelValid)
+            {
+                _rkVelX = vxN;
+                _rkVelY = vyN;
+                _rkVelValid = true;
+            }
+            else
+            {
+                // 差分位置是 0.6×0.4m 格点量化的，单帧速度噪声大 → 0.30 慢平滑
+                _rkVelX = 0.70 * _rkVelX + 0.30 * vxN;
+                _rkVelY = 0.70 * _rkVelY + 0.30 * vyN;
+            }
+            // 物理上限：遥控满杆实测 3.16~3.27m/s，超过一定是格点跳
+            const double vAbs = std::sqrt(_rkVelX * _rkVelX + _rkVelY * _rkVelY);
+            if (vAbs > 3.60 && vAbs > 1e-6)
+            {
+                _rkVelX *= 3.60 / vAbs;
+                _rkVelY *= 3.60 / vAbs;
+            }
+            _rkVelMs = nowFix;
+            const qint64 tvl = nowMs();
+            static qint64 s_velLogMs = 0;
+            if (tvl - s_velLogMs >= 5000)
+            {
+                s_velLogMs = tvl;
+                qInfo().noquote()
+                    << QStringLiteral("[Rtk] 差分速度 %1m/s（x %2 · y %3）· 补偿 v·τ=%4s → %5m")
+                           .arg(vAbs, 0, 'f', 2)
+                           .arg(_rkVelX, 0, 'f', 2).arg(_rkVelY, 0, 'f', 2)
+                           .arg(_rtkDelaySec, 0, 'f', 2)
+                           .arg(vAbs * _rtkDelaySec, 0, 'f', 2);
+            }
+        }
+    }
+
     // τ 在线估计：差分帧描述的是 t-τ，先把 τ 估出来才能把"过去的真值"接回此刻
     updateRtkDelay(ax, ay, nowFix);
 
-    // 同格冻结：差分值没动就不碰位姿，交给 DrPose 推进
-    if (_rkGuardSeen
-        && std::fabs(ax - _rkGuardLastX) < 1e-6 && std::fabs(ay - _rkGuardLastY) < 1e-6)
-        return;
+    // 同格冻结：差分上报值没变（还停在上一个格点）。原来这里直接 return，
+    // 位姿完全交给 DrPose——而 odom 是 1Hz 成块刷新、尺度只有真值 1/3，
+    // 于是这 0.5~1s 位姿基本是冻的，等下一格出现再一次性拽 1m。
+    // 现在不再跳过：位置按差分速度继续外推（下面的 extra），一格之内也能连续走。
+    const bool rkRepeat = _rkGuardSeen
+                          && std::fabs(ax - _rkGuardLastX) < 1e-6
+                          && std::fabs(ay - _rkGuardLastY) < 1e-6;
+    if (!rkRepeat || _rkHoldSinceMs == 0)
+        _rkHoldSinceMs = nowFix;
 
-    // 现场口径：差分不会跳变，只会上报慢。单帧步长再大也只是延迟上报积累的
-    // 真实位移，不是跳格——直接跟随，不停车、不做步长门限。
     _rkGuardSeen = true;
     _rkGuardLastX = ax;
     _rkGuardLastY = ay;
-    _rkGuardLastChangeMs = nowFix;
+    if (!rkRepeat)
+        _rkGuardLastChangeMs = nowFix;
 
     // 【断流重锚】gap > 1.2s 说明差分流丢了 1~1.5s，这一帧数值是"累积位移"。
     // 此时绝不能当成漂移去拉（见 MainController.h 里 _rkReanchorPending 的注释）。
@@ -1089,47 +1240,78 @@ void MainController::syncRtkFollow()
 
     // 把"t-τ 的真值"接回此刻：pose(t) = RTK(t-τ) + [odom(t) - odom(t-τ)]
     // τ≈0 时两项为 0，退化成旧行为，所以这一改动在 τ 未估出来前是安全的。
+    //
+    // ============================================================
+    // 【2026-11-30 19:20 口径：位移优先取里程计实测，差分速度只兜底】
+    //
+    // 现场 18:42 日志（task2 绕着首个航点转 40 秒）的判决性证据：
+    //   · 差分速度是"相邻差分帧位移 / 时间"再做向量指数平滑。狗绕圈时
+    //     位移方向不断反转，向量互相抵消 —— 日志报 0.54m/s，而同期机体系
+    //     vx=1.18~1.24、差分相邻帧位移也是 1.18m/s，量值只剩一半；
+    //   · 外推不足的差额，每帧再被"一步对齐"一次性吃掉：[Anchor] 差分跟随
+    //     2.05/2.12m、[Rtk] 里程计坐标系重锚 2.05m/0ms，位姿 4Hz 跳 1~2m；
+    //   · 位姿一跳，目标方位角跟着跳 57°（targetYaw 7.3°→63.8°），
+    //     turnJoy 连续 30 秒贴着 1，狗绕着 1.5m 外的航点打转到不了。
+    //
+    // 里程计在这份日志里尺度是对的（vx 1.18~1.24 ↔ 差分位移 1.18m/s），
+    // 而 odom 环记录的是真实走过的折线，转弯时不会像速度向量那样抵消，
+    // 所以默认用它；只有在环里样本不足 / 原地转冻结时才退回差分速度外推。
+    // ============================================================
     double odomDx = 0.0;
     double odomDy = 0.0;
-    if (_rtkDelaySec > 0.02 && _nav)
+    bool   dispOk = false;
+    if (_rtkDelaySec > 0.02 && _nav && _map.hasReference())
     {
         const qint64 tDelay = nowFix - static_cast<qint64>(_rtkDelaySec * 1000.0);
         double ox0 = 0.0, oy0 = 0.0, ox1 = 0.0, oy1 = 0.0;
         if (_nav->odomAt(tDelay, &ox0, &oy0) && _nav->odomAt(nowFix, &ox1, &oy1))
         {
-            // 【坐标旋转】odomAt 给的是狗体局部坐标（x=前、y=左、逆时针正），
-            // 而 tx/ty 是地图坐标（x=东、y=南、顺时针正）。直接把局部增量加到
-            // 地图上等于"不管狗朝哪都当前进方向是东"，狗一转向位移就错向。
-            // 2026-11-27 18:22 现场：原地右转 118° 期间里程计增量被原样加到地图，
-            // 位姿被推去西北，与真实朝向（南偏西）差 180°。
-            //
-            // 变换与 MapTransform::toMap 同口径（反射）：位移长 r、局部角 θ=atan2(dy,dx)，
-            // 地图方位 = refYaw - θ。τ 窗口内假设朝向基本不变（1.3s，2m/s 走 2.6m、转<30°）。
             const double rdx = ox1 - ox0;
             const double rdy = oy1 - oy0;
             const double rlenRaw = std::sqrt(rdx * rdx + rdy * rdy);
 
-            // 【原地转冻结】原地转身不产生位移，但足端打滑会让里程计报出 1m 级虚位移
-            // （实测 6 秒原地转 118°，里程计 1.48m、差分只有 0.41m）。此时把增量清零，
-            // 位置完全交给差分，不让打滑噪声推进位姿。
+            // 【原地转冻结】原地转身不产生位移，但足端打滑会让里程计报出 1m 级
+            // 虚位移（实测 6 秒原地转 118°，里程计 1.48m、差分只有 0.41m）。
+            // 这时位移取 0，位置完全交给差分，不用回去走"差分速度外推"那条路
+            // （那条路在转弯时正是量值被抵消最严重的工况）。
             const bool spinInPlace = _st.valid
                                      && (std::fabs(_st.yawRate) > 0.40)
                                      && (std::fabs(_st.vx) < 0.15);
-
-            if (rlenRaw > 1e-6 && !spinInPlace && _map.hasReference())
+            if (spinInPlace)
             {
+                dispOk = true;
+            }
+            else if (rlenRaw > 1e-6)
+            {
+                // 【坐标旋转】odomAt 给的是狗体局部坐标（x=前、y=左、逆时针正），
+                // 而 tx/ty 是地图坐标（x=东、y=南、顺时针正）。直接把局部增量加到
+                // 地图上等于"不管狗朝哪都当前进方向是东"，狗一转向位移就错向。
+                // 2026-11-27 18:22 现场：原地右转 118° 期间里程计增量被原样加到地图，
+                // 位姿被推去西北，与真实朝向（南偏西）差 180°。
+                //
+                // 与 MapTransform::toMap 同口径（纯旋转）：地图角 = 局部角 + refYaw。
                 const double rlen = rlenRaw * _odomScale;
                 const double thetaL = std::atan2(rdy, rdx);
-                // 与 MapTransform::toMap 同口径：地图角是罗盘角（顺时针），
-                // 但地图位置轴 y 朝北，所以 y 分量取负 —— dy = -r*sin(heading)。
-                const double heading = std::atan2(std::sin(_map.refYaw() - thetaL),
-                                                  std::cos(_map.refYaw() - thetaL));
+                const double heading = DogProtocol::radStd(thetaL + _map.refYaw());
                 odomDx = rlen * std::cos(heading);
-                odomDy = -rlen * std::sin(heading);
+                odomDy = rlen * std::sin(heading);
+                dispOk = true;
             }
         }
     }
-
+    // 兜底：odom 环还没攒够 τ 的样本（刚启动 / 断流恢复）时，用差分速度外推。
+    // extra（格点保持时长）截到 0.35s：一格之内补一点，不让外推量自己长起来。
+    if (!dispOk && _rtkDelaySec > 0.02 && _rkVelValid)
+    {
+        double extra = 0.0;
+        if (_rkHoldSinceMs > 0 && nowFix > _rkHoldSinceMs)
+        {
+            extra = static_cast<double>(nowFix - _rkHoldSinceMs) / 1000.0;
+            if (extra > 0.35) extra = 0.35;
+        }
+        odomDx = _rkVelX * (_rtkDelaySec + extra);
+        odomDy = _rkVelY * (_rtkDelaySec + extra);
+    }
     applyRtkFollowTo(ax, ay, odomDx, odomDy);
 }
 
@@ -1150,6 +1332,53 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
 {
     if (!_nav || fixMs <= 0)
         return;
+
+    // 【信任基线版 2026-11-30】链路延迟按定值用，不再靠里程计拟合。
+    // 现场实测这条链路的延迟就是 1.0~1.3s（狗走了 1 秒多，差分才报出刚才的
+    // 坐标）；而打滑 40~85% 时里程计位移只是差分位移的一个比例缩放，任何 τ
+    // 都拟合得上，最优解随机落在 0~0.3 —— 下面的采信条件（残差 <0.15m 且优于
+    // τ=0 的 60%）永远不成立。结果 τ 被卡在下限，位置补偿实际等于关闭：
+    // 日志里"补偿后(-3.10, -7.55)"与"服务端(-3.097, -7.550)"一模一样，
+    // odomDx/odomDy 恒为 0，而同期"里程计地图(-0.24, 0.22)"与差分差 3m 以上。
+    if (_cfg.rtkFixedDelaySec > 0.05)
+    {
+        _rtkDelaySec = _cfg.rtkFixedDelaySec;
+
+        // 【里程计尺度仍要学】τ 定值直返会跳过下面的拟合块，顺带把 _odomScale
+        // 也一起跳过了（一直停在 1.0）。现场 odom 位移只有差分位移的 1/3，
+        // 尺度错 3 倍是"位姿每秒落后约 1m、再被差分跟随一秒拽回一次"的另一半
+        // 原因（另一半是补偿量取 odom 窗口位移）。这里只学尺度，不动 τ。
+        if (_rkPrevFixMs > 0 && fixMs > _rkPrevFixMs && _nav)
+        {
+            const double dtF = static_cast<double>(fixMs - _rkPrevFixMs) / 1000.0;
+            if (dtF >= 0.05 && dtF <= 1.2)
+            {
+                double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+                if (_nav->odomAt(fixMs, &x0, &y0)
+                    && _nav->odomAt(fixMs - static_cast<qint64>(dtF * 1000.0), &x1, &y1))
+                {
+                    const double dR = std::hypot(ax - _rkPrevFixX, ay - _rkPrevFixY);
+                    const double dO = std::hypot(x1 - x0, y1 - y0);
+                    if (dR > 0.60 && dO > 0.30)
+                    {
+                        const double sRatio = dR / dO;
+                        // 上限放到 4.0：现场 odom 只有真值 1/3，比值约 2.5~3.0
+                        if (sRatio > 0.40 && sRatio < 4.00)
+                        {
+                            _odomScale = 0.98 * _odomScale + 0.02 * sRatio;
+                            if (_odomScale < 0.40) _odomScale = 0.40;
+                            if (_odomScale > 4.00) _odomScale = 4.00;
+                        }
+                    }
+                }
+            }
+        }
+
+        _rkPrevFixMs = fixMs;
+        _rkPrevFixX = ax;
+        _rkPrevFixY = ay;
+        return;
+    }
 
     if (_rkPrevFixMs > 0 && fixMs > _rkPrevFixMs)
     {
@@ -1190,11 +1419,11 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                         if (dR > 0.60 && dO > 0.30)
                         {
                             const double sRatio = dR / dO;
-                            if (sRatio > 0.70 && sRatio < 2.00)
+                            if (sRatio > 0.40 && sRatio < 4.00)
                             {
                                 _odomScale = 0.98 * _odomScale + 0.02 * sRatio;
-                                if (_odomScale < 0.70) _odomScale = 0.70;
-                                if (_odomScale > 2.00) _odomScale = 2.00;
+                                if (_odomScale < 0.40) _odomScale = 0.40;
+                                if (_odomScale > 4.00) _odomScale = 4.00;
                             }
                         }
                     }
@@ -1457,7 +1686,7 @@ void MainController::traceTick(const DogOdom &odom)
     const bool headingValid = (disp >= 0.50);
     if (headingValid)
     {
-        const double a = _map.refYaw() - std::atan2(dy, dx);
+        const double a = DogProtocol::radStd(std::atan2(dy, dx) + _map.refYaw());
         headingDeg = std::atan2(std::sin(a), std::cos(a)) * (180.0 / 3.14159265358979323846);
     }
 

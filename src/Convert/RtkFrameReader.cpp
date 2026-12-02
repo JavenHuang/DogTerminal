@@ -165,19 +165,29 @@ bool RtkFrameReader::parse(const QByteArray &body, qint32 expectedDiffId,
         return false;
     }
 
-    // 原始报文 + 解析结果：现场核对服务端字段名、单位与字节序，只打前几帧避免刷屏
+    // 原始报文 + 解析结果：
+    //   前 3 帧打完整原始报文（供现场核对字段名与字节序）
+    //   之后每 10 帧打一次解析结果（~2.6s 一次，持续追踪差分原始数据）
+    ++_frameCount;
     if (_rawPrinted < 3)
     {
         ++_rawPrinted;
         const bool looksText = trimmed.startsWith('{') || trimmed.startsWith('[');
         if (looksText)
-            qInfo().noquote() << QStringLiteral("[Rtk] 原始报文(%1B): %2")
-                .arg(trimmed.size()).arg(QString::fromUtf8(trimmed.left(240)));
+            qInfo().noquote() << QStringLiteral("[Rtk][RAW-INIT] #%1 原始报文(%2B): %3")
+                .arg(_frameCount).arg(trimmed.size()).arg(QString::fromUtf8(trimmed.left(240)));
         else
-            qInfo().noquote() << QStringLiteral("[Rtk] 原始报文 hex(%1B): %2")
-                .arg(body.size()).arg(hexDump(body, 64));
-        qInfo().noquote() << QStringLiteral("[Rtk] 服务端给值 id=%1 x=%2 y=%3 z=%4 yaw=%5°")
-            .arg(c.diffId).arg(c.x, 0, 'f', 3).arg(c.y, 0, 'f', 3)
+            qInfo().noquote() << QStringLiteral("[Rtk][RAW-INIT] #%1 原始报文 hex(%2B): %3")
+                .arg(_frameCount).arg(body.size()).arg(hexDump(body, 64));
+        qInfo().noquote() << QStringLiteral("[Rtk][RAW-INIT] #%1 服务端解析: id=%2 x=%3 y=%4 z=%5 yaw=%6°")
+            .arg(_frameCount).arg(c.diffId).arg(c.x, 0, 'f', 3).arg(c.y, 0, 'f', 3)
+            .arg(c.z, 0, 'f', 3).arg(c.yawDeg, 0, 'f', 2);
+    }
+    else if ((_frameCount % 10) == 0)
+    {
+        // 持续追踪：差分原始位姿（服务端给的绝对值，未做零位/坐标变换）
+        qInfo().noquote() << QStringLiteral("[Rtk][RAW] #%1 id=%2 x=%3 y=%4 z=%5 yaw=%6°")
+            .arg(_frameCount).arg(c.diffId).arg(c.x, 0, 'f', 3).arg(c.y, 0, 'f', 3)
             .arg(c.z, 0, 'f', 3).arg(c.yawDeg, 0, 'f', 2);
     }
 

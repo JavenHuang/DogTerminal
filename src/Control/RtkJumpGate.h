@@ -52,7 +52,7 @@ private:
     bool   _odomYawValid = false;
 
     // 位置跳变分级钳制
-    enum { kPosJumpConfirmN = 3 };  // 连续同向超限帧数才确认是真位移
+    enum { kPosJumpConfirmN = 2 };  // 连续同向超限帧数才确认是真位移（2026-11-30 3→2：3.5m 门限下 0.8s 太久）
     int    _posJumpRun = 0;          // 连续同向超限已有多少帧（0=未超限）
     double _posJumpAngRad = 0.0;     // 上一次超限的位移方向
     qint64 _posJumpLastMs = 0;       // 最近一次超限时刻（时间窗清零用）

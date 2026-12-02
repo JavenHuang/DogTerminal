@@ -26,75 +26,28 @@ bool RtkJumpGate::accept(double &cx, double &cy, double yawRad, qint64 recvMs,
                          bool hasOdom, double omyawRad)
 {
     // ============================================================
-    // 【位置：分级钳制，不丢帧】
+    // 【信任基线版 2026-11-30】位置不再钳制，坐标原样放行。
     //
-    // 现场口径（2026-11-16）：差分是真值，运行期不丢帧、不重标定。这条原则
-    // 不变，但"真值"不等于"每一帧都可信"：差分相邻帧间隔通常 0.1~0.3s，
-    // 狗最快 2m/s，物理上不可能走出超过 0.6m 的位移。实测出现过
-    //   单帧补 2.92m（断流 1.5s 后一次性补报）
-    //   帧号 537 与 541 值完全相同（解算端卡住，旧值当新值）
-    //   坐标整体平移 3~5m（DiffId=0 时串到别的定位单元）
-    // 这三种"假跳"如果原样进融合，会把位姿一把拽走，再花几秒追回来，
-    // 期间导航算的全是错的。
+    // 现场口径已经反复确认：差分标定后位置是真值，唯一缺陷是每帧延迟在
+    // 0.3~1.3s 之间抖动。而原实现的判据"相邻帧位移不该超过 maxJumpM"默认
+    // 帧间隔=真实时间间隔 —— 这个前提不成立：3.2m/s × 1.1s 抖动 = 3.5m 的
+    // 合法帧间差。现场日志里几乎每一帧都在"[Rtk] 差分位置跳变 … 钳制到门限"，
+    // 真位移被截成 0.8m，位姿越走越落后，导航 dist 乱跳（1.08→1.52→8.99）。
     //
-    // 处理：超门限时按门限截断（沿原方向按比例缩到 maxJumpM），本帧照收，
-    // 不丢数据；连续 3 帧同向超限才确认"狗确实跑过去了"，解除钳制接受原值。
-    // 断流补报会被自然摊平成"按最大修正速率追赶"，串源则永远追不过去。
-    const double maxJump = qMax(0.2, _cfg.rtkMaxJumpM);
+    // 现在只做诊断、不修改坐标 —— 越界处理统一交给上游 Anchor。
+    // ============================================================
     const double dx = cx - baseX;
     const double dy = cy - baseY;
     const double dJump = std::sqrt(dx * dx + dy * dy);
-
-    if (dJump > maxJump && dJump > 1e-6)
+    const double maxJump = qMax(0.2, _cfg.rtkMaxJumpM);
+    if (dJump > maxJump && (recvMs > 0) && (recvMs - _posJumpLogMs > 2000))
     {
-        const double angNow = std::atan2(dy, dx);
-        // 与上一次超限同向（±30° 以内）才算"同一个方向"
-        const bool sameDir = (_posJumpRun > 0)
-                             && (std::fabs(DogProtocol::radStd(angNow - _posJumpAngRad))
-                                 < (30.0 / kRadToDeg));
-        _posJumpRun = sameDir ? (_posJumpRun + 1) : 1;
-        _posJumpAngRad = angNow;
-        if (recvMs > 0)
-            _posJumpLastMs = recvMs;
-
-        if (_posJumpRun >= kPosJumpConfirmN)
-        {
-            // 确认是真位移：放行原值，计数清零（下一次超限重新数）
-            _posJumpRun = 0;
-        }
-        else
-        {
-            const double kScale = maxJump / dJump;
-            cx = baseX + dx * kScale;
-            cy = baseY + dy * kScale;
-            ++_badJumps;
-
-            if ((recvMs > 0) && (recvMs - _posJumpLogMs > 2000))
-            {
-                _posJumpLogMs = recvMs;
-                qWarning().noquote()
-                    << QStringLiteral("[Rtk] 差分位置跳变 %1m 超过门限 %2m，"
-                                      "本帧钳制到门限（连续同向 %3/%4 帧）："
-                                      "断流补报或串源，位姿不会一把拽走")
-                           .arg(dJump, 0, 'f', 2)
-                           .arg(maxJump, 0, 'f', 2)
-                           .arg(_posJumpRun)
-                           .arg(kPosJumpConfirmN);
-            }
-        }
-    }
-    else
-    {
-        // 【不要一帧"正常"就把计数清零】现场 11-27 的钳制日志全是"连续同向 1/3"：
-        // 断流补报与正常帧交替出现（超限 0.98m → 正常 0.3m → 超限 0.95m …），
-        // 原实现每遇到一帧正常就清零，计数永远到不了 3，于是**每一帧都被钳制**，
-        // 位姿永远追不上差分（[Anchor] 偏差从 1.2m 滚到 3.24m，还引出主动停车）。
-        // 改为时间窗：2 秒内没有再出现超限，才清零。
-        if ((recvMs > 0) && (_posJumpLastMs > 0)
-            && ((recvMs - _posJumpLastMs) > 2000))
-        {
-            _posJumpRun = 0;
-        }
+        _posJumpLogMs = recvMs;
+        qWarning().noquote()
+            << QStringLiteral("[Rtk] 差分帧间位移 %1m（诊断用，门限 %2m）："
+                              "按延迟抖动口径放行，不改坐标")
+                   .arg(dJump, 0, 'f', 2)
+                   .arg(maxJump, 0, 'f', 2);
     }
 
     // ============================================================

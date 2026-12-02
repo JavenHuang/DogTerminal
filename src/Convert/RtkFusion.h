@@ -216,6 +216,8 @@ public:
     bool offsetFrozen() const { return _offFrozen; }  // 当前是否冻结 offset（运动中）
     double lastSpeed() const { return _lastSpeed; }
     double frozenDriftM() const { return (_driftCount > 0) ? (_driftSum / _driftCount) : 0.0; } // 冻结期间差分-融合残差均值 m
+    // offset 快照（供日志打印，只读）
+    QString offsetSnapshot() const;
 
     // 一帧差分：rtk* 为差分原始位姿（地图口径，已补偿天线安装偏置），
     // odom* 为"同一时刻"里程计推出的地图位姿（调用方传入当前时刻的姿态，

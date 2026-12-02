@@ -112,10 +112,10 @@ bool MapTransform::calibrateLineVD(double vLocalX, double vLocalY,
     // 局部位移方向 -> 以当前参考朝向推算的地图角（0=东，顺时针为正）
     // odom 系与 IMU 系同轴（真狗数据验证：前进时机体位移方位角=IMU yaw），无 90° 偏置
     const double thetaL = std::atan2(dy, dx);
-    const double predHeading = radStd(_refYaw - thetaL);
-    // 目标位移方向：地图角 = atan2(-南分量, 东分量)
-    // （地图 y 轴朝北，heading 是罗盘角 90°=南，所以 y 取负）
-    const double desHeading = std::atan2(-dMy, dMx);
+    const double predHeading = radStd(thetaL + _refYaw);
+    // 目标位移方向：地图角 = atan2(南分量, 东分量)
+    // （地图 y 轴与 yaw 同向：南=+y、+90°，所以 y 直接取正）
+    const double desHeading = std::atan2(dMy, dMx);
     const double phi = radStd(desHeading - predHeading);
 
     const double absPhi = std::fabs(phi);
@@ -170,20 +170,27 @@ void MapTransform::toMap(double localX, double localY, double localYaw,
     const double dy = localY - _refY;
     const double r = std::sqrt(dx * dx + dy * dy) * _scale;
     const double thetaL = std::atan2(dy, dx);
-    // 地图角：0=东，顺时针为正（反射变换 T：W 角 θ -> 地图角 refYaw-θ，T 自逆）
-    const double heading = radStd(_refYaw - thetaL);
+    // 地图角：0=东，顺时针为正。局部系是地图系绕原点旋转 -refYaw，所以
+    //   heading = thetaL + refYaw（纯旋转，不要再取反）
+    const double heading = radStd(thetaL + _refYaw);
 
-    // 【位置轴 y 取负】地图位置轴与差分同轴（ENU：x 东、y 北），但 heading 是
-    // 罗盘角（顺时针，90°=正南）。两者口径不同：heading=90° 时位移应落在 y
-    // 减小的方向（向南），所以 sin 项必须取负。
+    // 【位置轴 y 与差分同向：x 东、y 南】
+    // 差分 yaw 口径（用户口径，2026-11-30 日志二次核实）：0=东、顺时针为正、
+    // 南=+90、北=-90。yaw 顺时针意味着 heading=+90° 时位移落在 y 增大方向
+    //（向南），所以 sin 项取正，与 yaw 口径同向。
     //
-    // 2026-11-27 18:22 现场铁证（原来写成 +sin，直接导致"直线走成反方向"）：
-    //   · 差分位移 (+0.19, -0.36)（向东、向南），y 在减小；
-    //   · 同一时刻里程计走 +sin 给出 地图 y 从 -9.24 增到 -8.17（向北）；
-    //   → 里程计与差分 y 方向相反 180°，位姿被两股力对冲钉住，导航以为没动，
-    //     forwardJoy 一路给到 2 满速，狗冲出去、轨迹乱走。
+    // 2026-11-30 17:26–17:30 日志的判决性证据（原来写成 -sin + 取反 yaw，就是
+    // "路线走反"的直接原因）：
+    //   · 17:28 任务：服务端 y 从 -11.33 走到 -2.15（Δ+9.18），
+    //     狗实际 y 从 -11.33 走到 -13.35（Δ-2.02）—— 走的正好是反方向；
+    //   · 17:26:59–17:27:03 稳态直线段（turnJoy=0、vx 0.6、差分 yaw 稳定 100°）：
+    //     差分位移 Δ=(-0.75,+3.31)，方位角 atan2(+3.31,-0.75)=102.7°，
+    //     与差分 yaw 100° 只差 2.7° —— y 轴与 yaw 同向（南=+ y），
+    //     而旧代码按"y 朝北 + yaw 取反"算出 257°，差了 180°；
+    //   · 后果：目标方位被镜像 180°，PP 把狗往反方向拧，而航向反馈
+    //     localYaw=refYaw-mapYaw 又是镜像的 → 误差越拧越大 → 满舵打圈。
     if (mapX) *mapX = _params.originX + r * std::cos(heading);
-    if (mapY) *mapY = _params.originY - r * std::sin(heading);
+    if (mapY) *mapY = _params.originY + r * std::sin(heading);
     if (mapYaw) *mapYaw = localYawToMapYaw(localYaw);
 }
 
@@ -198,17 +205,17 @@ void MapTransform::toLocal(double mapX, double mapY, double mapYaw,
         return;
     }
 
-    // 与 toMap 互逆：位置轴 y 朝北、heading 是罗盘角（顺时针、90°=南），
-    // 所以 map 相对原点的 (dx, dy) 转回 heading 时 y 要取负：
-    //   toMap:   dx =  r*cos(h),  dy = -r*sin(h)
-    //   toLocal: h  = atan2(-dy, dx)
+    // 与 toMap 互逆：位置轴 x 东、y 南，heading 是罗盘角（顺时针、90°=南），
+    // 两者同向，直接 atan2(+dy, dx)：
+    //   toMap:   dx =  r*cos(h),  dy =  r*sin(h)
+    //   toLocal: h  = atan2(+dy, dx)
     const double dxm = mapX - _params.originX;
     const double dym = mapY - _params.originY;
     const double rMap = std::sqrt(dxm * dxm + dym * dym);
     // 地图角（0=东，顺时针为正）
-    const double heading = std::atan2(-dym, dxm);
-    // 局部系内方向（逆时针为正）；T 自逆：theta = refYaw - heading
-    const double thetaL = radStd(_refYaw - heading);
+    const double heading = std::atan2(dym, dxm);
+    // 局部系内方向（逆时针为正）；纯旋转：theta = heading - refYaw
+    const double thetaL = radStd(heading - _refYaw);
     const double r = (_scale > 1e-9) ? (rMap / _scale) : rMap;
 
     if (localX) *localX = _refX + r * std::cos(thetaL);
@@ -218,12 +225,12 @@ void MapTransform::toLocal(double mapX, double mapY, double mapYaw,
 
 double MapTransform::localYawToMapYaw(double localYaw) const
 {
-    return radStd(_refYaw - localYaw);
+    return radStd(localYaw + _refYaw);
 }
 
 double MapTransform::mapYawToLocalYaw(double mapYaw) const
 {
-    return radStd(_refYaw - mapYaw);
+    return radStd(mapYaw - _refYaw);
 }
 
 QString MapTransform::describe() const

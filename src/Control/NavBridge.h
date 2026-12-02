@@ -120,6 +120,20 @@ private:
     // 满舵无响应自愈：满舵且完全不动持续多久 / 上次唤醒时刻（10s 内只唤醒一次）
     qint64 _stallMs = 0;
     qint64 _stallWakeMs = 0;
+    qint64 _gearFixMs = 0;       // 档位自愈：上次补发切档命令的时刻
+    // ---- 档位动态管理（2026-12-01）----
+    // 原地对准/旋转阶段强制慢速档：快档满杆 3.2m/s 时 turnJoy 给 0.5 就已经是
+    // 大角速度，现场转身太快导致打滑/过冲。进入 Phase_Align/Phase_Rotate 立刻
+    // 切慢速档（SDK 枚举 1），退出对准回到 Phase_Move/Settle/Idle 再切回配置档位。
+    // -1 表示未初始化，flushNavRemote 首次进入时会立刻按当前状态切一次档。
+    int _desiredGearLv = -1;    // 期望档位 0=慢 1=中 2=快，-1=未初始化
+    // 任务起步边沿用：识别"导航从闲到忙"，在这一拍补发站立+移动模式，
+    // 避免 UIEDC 的 action=1（站立）把狗钉在 stand 姿态、摇杆整段不执行。
+    bool _navKnownActive = false;
+    // 导航本次 active 的起始时刻：满舵自愈只允许在起步 3s 内触发。
+    // 2026-11-30：满舵自愈会发 STAND_UP，狗会先站一下 —— 原地对准/差分延迟
+    // 误判时（turnJoy 满、bodyVx 只有 1Hz 读数）会无故打断正常行进。
+    qint64 _navActiveSinceMs = 0;
     // 上一拍导航是否在跑：用于识别"导航结束边沿"，在边沿上明确停一次，
     // 否则只靠缓存发送时，任务结束/取消后狗会保持最后一条非零遥控量。
     bool _navWasActive = false;

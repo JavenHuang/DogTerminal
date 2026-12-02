@@ -1,5 +1,6 @@
 #include "RtkFusion.h"
 
+#include <QDateTime>
 #include <QDebug>
 #include <QSettings>
 #include <QtMath>
@@ -844,6 +845,32 @@ bool RtkFusion::fusedMapPose(double odomX, double odomY, double odomYaw, qint64 
     if (yaw) *yaw = radStdLocal(odomYaw + _calib.alphaRad + _offYaw);
     const int srcNow = ((_lastFrameMs > 0) && (tMs - _lastFrameMs <= _p.holdMs)) ? SrcRtk : SrcHold;
     if (src) *src = srcNow;
+
+    // ---- 融合全链路快照（每 3s 一次，供数据链路诊断）----
+    static qint64 sFuseSnapMs = 0;
+    if (tMs - sFuseSnapMs >= 3000)
+    {
+        sFuseSnapMs = tMs;
+        const char *srcNames[] = {"None", "Rtk", "Hold"};
+        const char *freezeText = _offFrozen ? "冻结" : "跟踪";
+        qInfo().noquote()
+            << QStringLiteral("[Fuse] odom=(%1,%2) yaw=%3° → fused=(%4,%5) yaw=%6° src=%7(%8) | offset=(%9,%10) yaw=%11° %12 | "
+                              "k=%13 α=%14° rms=%15m | speed=%16m/s 残差=%17m")
+               .arg(odomX, 0, 'f', 2).arg(odomY, 0, 'f', 2)
+               .arg(odomYaw * 180.0 / kPi, 0, 'f', 1)
+               .arg(*x, 0, 'f', 2).arg(*y, 0, 'f', 2)
+               .arg((*yaw) * 180.0 / kPi, 0, 'f', 1)
+               .arg(srcNow).arg(QString::fromUtf8(srcNames[srcNow]))
+               .arg(_offX, 0, 'f', 2).arg(_offY, 0, 'f', 2)
+               .arg(_offYaw * 180.0 / kPi, 0, 'f', 1)
+               .arg(QString::fromUtf8(freezeText))
+               .arg(_calib.k, 0, 'f', 3)
+               .arg(_calib.alphaRad * 180.0 / kPi, 0, 'f', 2)
+               .arg(_calib.rmsM, 0, 'f', 3)
+               .arg(_lastSpeed, 0, 'f', 2)
+               .arg(frozenDriftM(), 0, 'f', 2);
+    }
+
     return true;
 }
 
@@ -900,6 +927,23 @@ bool RtkFusion::saveCalib(const QString &path, QString *message) const
     }
     if (message) *message = QStringLiteral("差分标定已保存: ") + path;
     return true;
+}
+
+QString RtkFusion::offsetSnapshot() const
+{
+    if (!_offInit)
+        return QStringLiteral("offset未初始化");
+    const char *freezeText = _offFrozen ? "冻结" : "跟踪";
+    const char *srcNames[] = {"None", "Rtk", "Hold"};
+    const int src = ((_lastFrameMs > 0) && (QDateTime::currentMSecsSinceEpoch() - _lastFrameMs <= _p.holdMs))
+                        ? SrcRtk : SrcHold;
+    return QStringLiteral("off=(%1,%2) yaw=%3° %4 src=%5 | k=%6 α=%7°")
+               .arg(_offX, 0, 'f', 2).arg(_offY, 0, 'f', 2)
+               .arg(_offYaw * 180.0 / kPi, 0, 'f', 1)
+               .arg(QString::fromUtf8(freezeText))
+               .arg(QString::fromUtf8(srcNames[src]))
+               .arg(_calib.k, 0, 'f', 3)
+               .arg(_calib.alphaRad * 180.0 / kPi, 0, 'f', 2);
 }
 
 QString RtkFusion::describe() const

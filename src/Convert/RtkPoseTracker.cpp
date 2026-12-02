@@ -159,6 +159,11 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     _rtkY = cy;
     _rtkYaw = yawMap;
 
+    // 差分帧历史 buffer（最近 5 帧，供 diffLocalYaw/YawRate/Speed 用）
+    _frameHistory.push_back({cx, cy, yawMap, recvMs});
+    while (_frameHistory.size() > 5)
+        _frameHistory.pop_front();
+
     // 记录本帧被接受时的里程计地图 yaw：下一帧判"真转向 / 假重启"的基准
     _jump.noteAccepted(hasOdomNow, omyawNow);
 
@@ -325,8 +330,9 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
                                      .arg(_rtkBiasLpfDeg, 0, 'f', 1);
         }
 
-        DogLog::qFileOnlyInfo(QStringLiteral(
-            "[Rtk] 帧=%1 周期=%2ms 最大间隔=%3ms 航向范围=%4° 均值=%5° | %6 | "
+        qInfo().noquote()
+            << QStringLiteral(
+            "[Rtk][TRACK] 帧=%1 周期=%2ms 最大间隔=%3ms 航向范围=%4° 均值=%5° | %6 | "
             "补偿后(%7, %8) yaw=%9° | 里程计地图(%10, %11) yaw=%12° 差=%13m/%14° | "
             "上报(差分锚定)(%15, %16) yaw=%17° 对差=%18m/%19° | 跳变=%20 | 速度=%21m/s 偏移=%22 | "
             "锚点=%23 定标=%24 源=%25 零位=%26 %27")
@@ -348,19 +354,20 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
             .arg(gateText)
             .arg(_fusion.staticPoints())
             .arg(calibText).arg(srcText)
-            .arg(zeroText).arg(dpsiText));
+            .arg(zeroText).arg(dpsiText);
     }
     else
     {
-        DogLog::qFileOnlyInfo(QStringLiteral(
-            "[Rtk] 帧=%1 周期=%2ms 最大间隔=%3ms 航向范围=%4° | %5 | "
+        qInfo().noquote()
+            << QStringLiteral(
+            "[Rtk][TRACK] 帧=%1 周期=%2ms 最大间隔=%3ms 航向范围=%4° | %5 | "
             "补偿后(%6, %7) yaw=%8° | 地图参考未建立，暂不比对 | 定标=%9 源=%10 零位=%11")
             .arg(_rtkFrames)
             .arg(avgPeriod, 0, 'f', 0).arg(_rtkMaxGapMs)
             .arg(_rtkYawMaxDeg - _rtkYawMinDeg, 0, 'f', 1)
             .arg(srvText)
             .arg(cx, 0, 'f', 2).arg(cy, 0, 'f', 2).arg(yawNormDeg, 0, 'f', 1)
-            .arg(calibText).arg(srcText).arg(zeroText));
+            .arg(calibText).arg(srcText).arg(zeroText);
     }
 
     // 静置锚点状态（1Hz，仅 AnchorMode=rest 时）：窗口帧数 / 停稳时长 / 弃窗次数
@@ -523,6 +530,91 @@ bool RtkPoseTracker::lastFix(double *x, double *y, qint64 *recvMs, double *yawRa
         *recvMs = _rtkRecvMs;
     if (yawRad)
         *yawRad = _rtkYaw;
+    return true;
+}
+
+// ============================================================
+// 差分帧派生量：不用 IMU gyro/里程计——纯差分帧算
+// 设计原则：狗自旋/漂移/任何狗状态异常都会直接反映在差分航向变化率里，
+// 不经过 MotionState → YawStabilizer → extBias 这条容易被污染的链路。
+// ============================================================
+
+// 地图航向：连续 2 帧差分位移 atan2
+// mapYaw = atan2(my[i]-my[i-1], mx[i]-mx[i-1])
+// 约定：0=正东，顺时针为正（和差分原始 yaw 同口径）
+static double rtkMapYawFromDisplacement(double dx, double dy)
+{
+    // dy 正 = 地图 y 正 = 正南（MapTransform 约定）
+    // dx 正 = 地图 x 正 = 正东
+    return std::atan2(dy, dx);   // atan2(南, 东) → 0=东, +90°=南，顺时针
+}
+
+bool RtkPoseTracker::diffLocalYaw(double *localYawRad) const
+{
+    if (!localYawRad) return false;
+    if (_frameHistory.size() < 2) return false;
+    if (!_map.isActive()) return false;
+
+    const auto &a = _frameHistory[_frameHistory.size() - 2];
+    const auto &b = _frameHistory[_frameHistory.size() - 1];
+    const double dx = b.mx - a.mx;
+    const double dy = b.my - a.my;
+    if (std::fabs(dx) < 0.01 && std::fabs(dy) < 0.01)
+        return false;   // 两帧差分没动，可能是同格冻结
+    const double mapYaw = rtkMapYawFromDisplacement(dx, dy);
+    *localYawRad = _map.mapYawToLocalYaw(mapYaw);
+    return true;
+}
+
+bool RtkPoseTracker::diffLocalYawRate(double *localYawRateRad) const
+{
+    if (!localYawRateRad) return false;
+    if (_frameHistory.size() < 3) return false;
+    if (!_map.isActive()) return false;
+
+    const auto &a = _frameHistory[_frameHistory.size() - 3];
+    const auto &b = _frameHistory[_frameHistory.size() - 2];
+    const auto &c = _frameHistory[_frameHistory.size() - 1];
+
+    const double dx1 = b.mx - a.mx, dy1 = b.my - a.my;
+    const double dx2 = c.mx - b.mx, dy2 = c.my - b.my;
+    const double dt = (c.recvMs - a.recvMs) / 1000.0;   // 2 帧间隔 / 2 秒
+    if (dt < 0.15 || dt > 2.0) return false;
+
+    const double mapYaw1 = (std::fabs(dx1) + std::fabs(dy1) > 0.02)
+                            ? rtkMapYawFromDisplacement(dx1, dy1) : 0.0;
+    const double mapYaw2 = (std::fabs(dx2) + std::fabs(dy2) > 0.02)
+                            ? rtkMapYawFromDisplacement(dx2, dy2) : mapYaw1;
+
+    double dMapYaw = mapYaw2 - mapYaw1;
+    // 归一化到 (-π, π]
+    while (dMapYaw >  M_PI) dMapYaw -= 2.0 * M_PI;
+    while (dMapYaw <= -M_PI) dMapYaw += 2.0 * M_PI;
+
+    // mapYaw 顺时针为正，localYaw 逆时针为正，所以 local dYaw = -map dYaw
+    double rateRad = -dMapYaw / dt;
+
+    // 限幅 ±60°/s（狗端自旋不可能超过这个，差分跳变会被滤掉）
+    const double kLimit = 60.0 * M_PI / 180.0;
+    if (rateRad >  kLimit) rateRad =  kLimit;
+    if (rateRad < -kLimit) rateRad = -kLimit;
+
+    *localYawRateRad = rateRad;
+    return true;
+}
+
+bool RtkPoseTracker::diffLocalSpeed(double *localSpeedMps) const
+{
+    if (!localSpeedMps) return false;
+    if (_frameHistory.size() < 2) return false;
+
+    const auto &a = _frameHistory[_frameHistory.size() - 2];
+    const auto &b = _frameHistory[_frameHistory.size() - 1];
+    const double dt = (b.recvMs - a.recvMs) / 1000.0;
+    if (dt < 0.15 || dt > 2.0) return false;
+
+    const double dist = std::hypot(b.mx - a.mx, b.my - a.my);
+    *localSpeedMps = dist / dt;
     return true;
 }
 

@@ -70,7 +70,8 @@ public:
     //
     // fastTurn = 调用方按差分自身角速度判定（>5°/s）。对齐后快转期也可以正常
     // 收敛，所以 gain 不再降到 0.02；门限仍用于挡真正的野值帧。
-    void applyExternalCorrection(double localYawRad, qint64 fixMs, bool fastTurn);
+    void applyExternalCorrection(double localYawRad, qint64 fixMs, bool fastTurn,
+                                 double maxStepRad = -1.0);
 
     // 兼容旧调用：不带时刻时按"当前陀螺值"比较（等价于未做延迟对齐）。
     void applyExternalCorrection(double localYawRad, bool fastTurn);
@@ -102,6 +103,10 @@ private:
     double _yawCorrected = 0.0;   // 稳定后的局部 yaw（逆时针为正）
     double _lastRawYaw = 0.0;
     double _gyroAccum = 0.0;      // 自上次 raw yaw 变化以来的陀螺积分 rad
+    // 【2026-11-30 18:07】最近一次 z 轴角速度（rad/s，已按 kMaxTurnRateDeg 钳位前）。
+    // 用途：applyExternalCorrection 判"狗是否真在转"。转动期一格差分角都不采信，
+    // 航向完全交给陀螺链（现场 raw 与陀螺链逐帧一致，误差 0.2°/s 级）。
+    double _lastGzRad = 0.0;
     double _yawGyro = 0.0;        // 陀螺积分推算的连续 yaw（raw 停更/突变时保持连续性）
     // 外部真值偏置：输出 = _yawGyro + _extBias。差分只改这里，不改陀螺链。
     double _extBias = 0.0;
@@ -112,6 +117,9 @@ private:
     bool _yawSuspect = false;     // 航向基准可疑（检测到跳变且尚无位移证据）
     qint64 _suspectSinceMs = 0;
     qint64 _lastYawMs = 0;
+    // 【2026-11-30】真实控制节拍时刻：与 _lastYawMs（新帧时刻，姿态 1Hz 时跨 1s）
+    // 分开。重复帧也要按真实节拍用陀螺推进，否则航向变成 1Hz 阶梯。
+    qint64 _lastTickMs = 0;
     bool _staticLocked = false;
     bool _gyroFallbackLogged = false;   // 已提示过"imu 无 gyro 字段、改用里程计角速度"
 

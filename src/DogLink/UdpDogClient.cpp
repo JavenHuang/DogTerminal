@@ -181,7 +181,12 @@ void UdpDogClient::sendRemote(float forward, float turn, float shift, float head
     //   axis1 = 前后平移，正值向后（前进需给负值）
     //   axis2 = 原地旋转，正值航向减小（右转），左转需给负值
     //   axis3 = 头部俯仰
-    // 故按本函数语义（forward 正=前进、turn 正=左转/航向增大、shift 正=左）换算符号。
+    // 故按本函数语义（forward 正=前进、turn 正=地图口径右转/航向增大）换算符号。
+    // 【航向口径统一 2026-11-30】turn 的语义改成"地图口径：正=右转=航向增大"，
+    // 与差分/地图的顺时针为正一致，因此 axis2 直接给 turn（不再取负）。
+    // 现场证据（18:18 段）：turnJoy=+1 时 gyro_z=+29~+56°/s、狗体 raw yaw 增大
+    // （物理左转、地图航向减小），与"正=右转"相反；只修 yaw 符号不改这里会让
+    // 闭环变成正反馈（越修越偏、原地自转）。两处必须同时改。
     // 横向轴实测"正=右"，与 shift"正=左"相反，需取反（A 左移才能真的向左）。
     QJsonObject obj;
     obj.insert(QStringLiteral("type"), QStringLiteral("remote"));
@@ -190,7 +195,7 @@ void UdpDogClient::sendRemote(float forward, float turn, float shift, float head
     QJsonArray joystick;
     joystick.append(double(-shift));
     joystick.append(double(-forward));
-    joystick.append(double(-turn));
+    joystick.append(double(turn));
     joystick.append(double(head));
     obj.insert(QStringLiteral("joystick"), joystick);
 

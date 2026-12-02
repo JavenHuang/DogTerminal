@@ -39,8 +39,9 @@ TerminalConfig::TerminalConfig()
     , rtkRoutingKey(QStringLiteral("la"))
     , rtkDiffId(0)
     , rtkStaleMs(600)
-    , rtkMaxJumpM(1.5)
-    , rtkMaxJumpDeg(30.0)
+    , rtkMaxJumpM(3.5)
+    , rtkMaxJumpDeg(70.0)
+    , rtkFixedDelaySec(0.0)
     , rtkZeroRebaseMax(2)
     , rtkAntennaX(0.0)
     , rtkAntennaY(0.0)
@@ -262,6 +263,8 @@ bool TerminalConfig::load(const QString &iniPath)
     // PP 专用转向角速度上限：与 MaxTurnRate 分开。MaxTurnRate 供原地对准/旋转
     // （需要大转向），PP 直线段只要小修正；用大限速会与腿足惯性形成极限环。
     navParams.ppTurnRateMax        = qBound(0.05, s.value("Nav/PpTurnRateMax", 0.35).toDouble(), 2.0);
+    // PathLegMode 直行段航向 PD 限速：与 ppTurnRateMax 解耦，固定段方向只纠偏不需要大上限
+    navParams.legYawHoldMaxTurnRate = qBound(0.05, s.value("Nav/LegYawHoldMaxTurnRate", 0.35).toDouble(), 2.0);
     // 转向指令每帧最大增量（0=关闭）
     navParams.joyTurnRateLimit     = qBound(0.0, s.value("Nav/JoyTurnRateLimit", 0.10).toDouble(), 1.0);
     navParams.maxLinearSpeed       = s.value("Nav/MaxLinearSpeed", 0.8).toDouble();
@@ -361,6 +364,38 @@ bool TerminalConfig::load(const QString &iniPath)
                                   * 3.14159265358979323846 / 180.0;
     if (navParams.pathTurnStopRad < 0.0)
         navParams.pathTurnStopRad = 0.0;
+
+    // ---- 分段直线模式（整段路径专用，2026-12-01）----
+    // 每段：段首原地用陀螺对准 → 开环速度直行 → 差分位置只做横距慢修正
+    navParams.pathLegMode    = s.value("Nav/PathLegMode", 1).toInt() != 0;
+    navParams.legAlignTolRad = qBound(0.5, s.value("Nav/LegAlignTolDeg", 3.0).toDouble(),
+                                      20.0) * 3.14159265358979323846 / 180.0;
+    navParams.legCteGain     = qBound(0.0, s.value("Nav/LegCteGain", 0.5).toDouble(), 3.0);
+    navParams.legCteMaxRad   = qBound(0.0, s.value("Nav/LegCteMaxDeg", 15.0).toDouble(),
+                                      45.0) * 3.14159265358979323846 / 180.0;
+    navParams.legNearSlowM   = qBound(0.0, s.value("Nav/LegNearSlowM", 2.0).toDouble(), 20.0);
+    navParams.legNearSpeedMps = qBound(0.0, s.value("Nav/LegNearSpeedMps", 0.5).toDouble(),
+                                       5.0);
+
+    // 走—停—校：每走 LegChunkM 停一次，用差分停稳锚点（1.2s）校核位姿。
+    // 0 = 关闭，恢复连续行走。
+    navParams.legChunkM   = qBound(0.0, s.value("Nav/LegChunkM", 3.0).toDouble(), 50.0);
+    navParams.legSettleMs = qBound(qint64(500),
+                                   s.value("Nav/LegSettleMs", 2800).toLongLong(),
+                                   qint64(10000));
+
+    // 轨迹方向闭环 + 安装偏差角自学习（2026-12-02）
+    // 差分 yaw ≠ 狗体实际前进方向，用差分轨迹方向做闭环 + 停稳自学习固定偏差角。
+    navParams.legTrackKp = qBound(0.0, s.value("Nav/LegTrackKp", 0.3).toDouble(), 3.0);
+    navParams.legTrackMaxTurnRate = qBound(0.02, s.value("Nav/LegTrackMaxTurnRate", 0.17).toDouble(), 1.0);
+    navParams.legTrackDeadzoneRad = qBound(0.0, s.value("Nav/LegTrackDeadzoneDeg", 8.0).toDouble(), 45.0) * 3.14159265358979323846 / 180.0;
+    navParams.legTrackMinStepM = qBound(0.05, s.value("Nav/LegTrackMinStepM", 0.3).toDouble(), 2.0);
+    navParams.legTrackBiasAlpha = qBound(0.05, s.value("Nav/LegTrackBiasAlpha", 0.4).toDouble(), 1.0);
+    navParams.legTrackBiasMaxRad = qBound(10.0, s.value("Nav/LegTrackBiasMaxDeg", 60.0).toDouble(), 180.0) * 3.14159265358979323846 / 180.0;
+    // 偏差角初值：跑一次后把 "[Leg] 偏差角学习" 的收敛值抄到 ini，下次启动直接补偿。
+    navParams.headingBiasInitRad = qBound(-navParams.legTrackBiasMaxRad,
+                                          s.value("Nav/HeadingBiasDeg", 0.0).toDouble() * 3.14159265358979323846 / 180.0,
+                                          navParams.legTrackBiasMaxRad);
     // 原地空转脱困（Pure Pursuit 专用）：检测到"在转但在走"却没有实际位移时，
     // 前进量归零、先原地把朝向拧过来，避免原地画圈
     navParams.ppStuckSec     = s.value("Nav/PpStuckSec", 4.0).toDouble();
@@ -410,8 +445,9 @@ bool TerminalConfig::load(const QString &iniPath)
     rtkDiffId       = static_cast<qint32>(s.value("Rtk/DiffId", 0).toInt());
     // 5 帧(1s)内无新帧即判为断流；下限 200ms，避免误配置成"每帧都判断"
     rtkStaleMs      = qBound(200, s.value("Rtk/StaleMs", 600).toInt(), 5000);
-    rtkMaxJumpM     = qBound(0.2, s.value("Rtk/MaxJumpM", 1.5).toDouble(), 20.0);
-    rtkMaxJumpDeg   = qBound(5.0, s.value("Rtk/MaxJumpDeg", 30.0).toDouble(), 179.0);
+    rtkMaxJumpM     = qBound(0.2, s.value("Rtk/MaxJumpM", 3.5).toDouble(), 20.0);
+    rtkMaxJumpDeg   = qBound(5.0, s.value("Rtk/MaxJumpDeg", 70.0).toDouble(), 179.0);
+    rtkFixedDelaySec = qBound(0.0, s.value("Rtk/DelaySec", 0.0).toDouble(), 5.0);
     rtkZeroRebaseMax = qBound(-1, s.value("Rtk/ZeroRebaseMax", 2).toInt(), 100);
     rtkAntennaX     = qBound(-2.0, s.value("Rtk/AntennaOffsetX", 0.0).toDouble(), 2.0);
     rtkAntennaY     = qBound(-2.0, s.value("Rtk/AntennaOffsetY", 0.0).toDouble(), 2.0);
@@ -479,7 +515,7 @@ bool TerminalConfig::load(const QString &iniPath)
         // 差分异常先停车：断流/坐标跳动时零速等数据，恢复后继续同一个任务
         rtkGuardStop = s.value("Rtk/GuardStop", true).toBool();
         rtkGuardStaleMs = qBound(300, s.value("Rtk/GuardStaleMs", 8000).toInt(), 20000);
-        rtkGuardJumpM = qBound(0.2, s.value("Rtk/GuardJumpM", 0.80).toDouble(), 10.0);
+        rtkGuardJumpM = qBound(0.2, s.value("Rtk/GuardJumpM", 3.50).toDouble(), 10.0);
         rtkGuardRecoverFrames = qBound(1, s.value("Rtk/GuardRecoverFrames", 3).toInt(), 50);
         // 主动停车等差分（0 = 关）
         rtkHoldOnLagM = qBound(0.0, s.value("Rtk/HoldOnLagM", 0.0).toDouble(), 10.0);
