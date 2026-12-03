@@ -438,17 +438,35 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
     rawStep = clamp(rawStep, -kSlewStep, kSlewStep);
     _legCtlYaw = radStd(_legCtlYaw + rawStep);
     {
+        // 【角速度估计 2026-12-03 定案】控制律的 D 项与"停转判定"一律用狗体陀螺
+        // （状态包 yawRate），不再用"逐拍航向差分"。
+        // 17:43:01 现场实测同一时刻两个来源：派生值 -87.1°/s（一次 35ms 的密拍 +
+        // rawStep 被 10° 钳位，除出 -282°/s 再低通），状态包 34.2°/s。D 项被
+        // -87 顶成 +0.61 舵量，狗从 11° 一路过冲到 -26°，再花 3s 转回来 ——
+        // 16:42:57 的 120° 对准共 6.3s，其中 4s 全耗在这个过冲/回摆里。
+        // 派生值还有个致命弱点：航向是"差分延迟校核后的值"，1s 前的差分航向
+        // 落下来时会把 yaw 往回拉 10°，派生角速度立刻反号，D 项跟着反打。
+        // 陀螺没有这些问题（物理量、同拍、不分快慢拍），只在它明显为 0 时才认为停转。
+        const double gyro = yawRate;
         const double dtA = (now - _legYawPrevMs) / 1000.0;
-        if (dtA > 0.005 && dtA < 0.5)
+        if (std::fabs(gyro) > (0.3 * PI / 180.0))
         {
-            const double rNow = rawStep / dtA;
             _legYawRateEst = (std::fabs(_legYawRateEst) <= 1e-6)
-                                 ? rNow
-                                 : (0.6 * _legYawRateEst + 0.4 * rNow);
+                                 ? gyro
+                                 : (0.5 * _legYawRateEst + 0.5 * gyro);
         }
-        else if (std::fabs(_legYawRateEst) <= 1e-6)
+        else if (dtA >= 0.08 && dtA < 0.5
+                 && std::fabs(_legYawRateEst) <= (3.0 * PI / 180.0))
         {
-            _legYawRateEst = yawRate;   // 首拍用状态包角速度兜底
+            // 陀螺基本为 0 时只接受"小到能信"的派生值，且夹到物理上限，
+            // 用来把收敛尾巴上的残余角速度抹平（不会把跳变放大成舵量）
+            const double rDer = clamp(rawStep / dtA,
+                                      -70.0 * PI / 180.0, 70.0 * PI / 180.0);
+            _legYawRateEst = 0.6 * _legYawRateEst + 0.4 * rDer;
+        }
+        else if (std::fabs(gyro) <= (0.3 * PI / 180.0))
+        {
+            _legYawRateEst = 0.7 * _legYawRateEst;   // 陀螺说没转：往 0 收
         }
         _legYawPrevMs = now;
     }
