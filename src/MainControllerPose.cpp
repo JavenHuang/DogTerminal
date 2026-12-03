@@ -243,8 +243,11 @@ void MainController::onDogStateData()
     // 差分启用时改成"停稳窗口"判据：开机头几帧 yaw 还在漂，用首帧记零位会把
     // 整张地图转一个常量（现场 refYaw -120.6° → -171.2°）。窗口不满足就等，
     // 绝不建 origin=(0,0)/零位=0 的假参考。
+    // 【2026-12-03】航向偏置自动标定未锁定时也要等：否则会先用"狗朝东时差分
+    // 报的那个安装角"建参考，标定一锁定航向就整体跳一个常量，路径全线偏航。
     if (_map.params().enabled && _map.params().autoReference
-        && !_map.hasReference() && odom.valid && imu.valid)
+        && !_map.hasReference() && odom.valid && imu.valid
+        && (!_rtk || !_cfg.rtkEnabled || !_rtk->seen() || _rtk->yawOffsetLatched()))
     {
         if (tryAutoMapReset(poseX, poseY))
             qInfo().noquote() << "[Map] 参考已建立（终端启动时狗位姿=O点/0°正东）:" << _map.describe();
@@ -673,18 +676,27 @@ bool MainController::resetMapReference(double localX, double localY, double loca
            .arg(refYaw * 180.0 / M_PI, 0, 'f', 1)
            .arg(haveFix ? ryaw * 180.0 / M_PI : -999.0, 0, 'f', 1)
            .arg((localYaw + refYaw) * 180.0 / M_PI, 0, 'f', 1);
-    // 现场自检：参考建立这一刻狗是朝东摆的，航向应当≈0；不是就说明 YawOffsetDeg 不对
+    // 现场自检：参考建立这一刻狗是朝东摆的，航向应当≈0
     if (haveFix)
     {
         const double headDeg = ryaw * 180.0 / M_PI;
         double checkDeg = headDeg - 360.0 * std::floor((headDeg + 180.0) / 360.0);
-        if (std::fabs(checkDeg) > 10.0)
+        if (_cfg.rtkAutoYawOffset)
+        {
+            // 自动标定：偏置是把"启动那几秒的原始航向"反过来算出来的，
+            // 所以建参考时航向必然是 0 附近，这里只报"标定出的安装角"。
+            if (_rtk)
+                qInfo().noquote() << QStringLiteral(
+                    "[Map] 航向偏置自动标定生效：YawOffsetDeg=%1° · 当前航向=%2°（应≈0）")
+                       .arg(_rtk->yawOffsetDeg(), 0, 'f', 1).arg(checkDeg, 0, 'f', 1);
+        }
+        else if (std::fabs(checkDeg) > 10.0)
+        {
             qWarning().noquote() << QStringLiteral(
-                "[Map] 自检：建参考时航向=%1°（狗朝东应≈0°）。若狗确实朝东，"
-                "把 Rtk/YawOffsetDeg 从 %2 改成 %3 后重启再标定")
-                   .arg(checkDeg, 0, 'f', 1)
-                   .arg(_cfg.rtkYawOffsetDeg, 0, 'f', 1)
-                   .arg(_cfg.rtkYawOffsetDeg - checkDeg, 0, 'f', 1);
+                "[Map] 自检：建参考时航向=%1°（狗朝东应≈0°）。要么把狗摆正朝东，"
+                "要么把 Rtk/AutoYawOffset 设为 true 让它自己算")
+                   .arg(checkDeg, 0, 'f', 1);
+        }
     }
 
     // 融合偏移与重启判据基准都绑在旧参考点上，交给跟踪器统一作废（尺度/转角继续沿用）

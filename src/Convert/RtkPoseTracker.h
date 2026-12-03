@@ -90,6 +90,12 @@ public:
 
     // 诊断：是否已收到过差分帧 / 最近一帧时刻（上报与打印用）
     bool seen() const { return _rtkSeen; }
+
+    // 航向偏置是否已可用：AutoYawOffset=false 时恒为 true（直接用 ini 值）；
+    // =true 时只有"启动静止窗口"跑完、自动标定锁定后才为 true。
+    // 参考建立/导航都必须等它，否则整张地图的航向会偏一个安装角。
+    bool yawOffsetLatched() const;
+    double yawOffsetDeg() const;   // 当前实际生效的偏置（自动标定值 或 ini 值）
     qint64 lastRecvMs() const { return _rtkRecvMs; }
     quint32 frames() const { return _rtkFrames; }
     quint32 badJumps() const { return _jump.badJumps(); }
@@ -134,6 +140,16 @@ private:
     double _rtkPrevMapYawRad = 0.0;
     qint64 _rtkPrevCheckMs = 0;
     qint64 _rtkDpsiWarnMs = 0;
+
+    // ---- 航向偏置自动标定（启动一次：靠"狗朝东摆放"这一物理前提）----
+    bool   _yawOffAutoLatched = false;
+    double _yawOffAutoRad = 0.0;      // 锁定的偏置（rad，加在差分原值上）
+    double _yawOffSinSum = 0.0;
+    double _yawOffCosSum = 0.0;
+    double _yawOffSpreadDeg = 0.0;    // 窗口内相对圆周均值的最大偏离
+    int    _yawOffCount = 0;
+    qint64 _yawOffStartMs = 0;
+    qint64 _yawOffLastLogMs = 0;
 };
 
 #endif  // RTK_POSE_TRACKER_H

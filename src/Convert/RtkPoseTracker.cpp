@@ -75,14 +75,77 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     _rtkStaleWarned = false;
     ++_rtkFrames;
 
+    // ---------- 航向偏置自动标定（启动一次，物理前提=狗此刻朝正东） ----------
+    // 差分/服务端刻度是绝对的（0=东、顺时针），唯一未知量是"双天线基线与狗体
+    // 纵轴的安装夹角"。狗朝东摆好时，把这个读数反过来就是偏置：
+    //   offset = -mean(原始 yaw)   →   yawMap = 原始 yaw + offset ≈ 0
+    // 拿静止窗口（散布门控）而不是首帧：开机头几帧航向还在收敛，单帧会把整张
+    // 地图转一个常量。窗口够静 → 立刻锁定；超时 6s 也锁（带告警），绝不空等。
+    if (_cfg.rtkAutoYawOffset && !_yawOffAutoLatched)
+    {
+        const double rawRad = cmd.yawDeg / kRadToDeg;
+        if (_yawOffCount == 0)
+        {
+            _yawOffStartMs = recvMs;
+            _yawOffLastLogMs = recvMs;
+        }
+        _yawOffSinSum += std::sin(rawRad);
+        _yawOffCosSum += std::cos(rawRad);
+        ++_yawOffCount;
+
+        const double meanRad = std::atan2(_yawOffSinSum, _yawOffCosSum);
+        const double devDeg = std::fabs(DogProtocol::radStd(rawRad - meanRad)) * kRadToDeg;
+        if (devDeg > _yawOffSpreadDeg)
+            _yawOffSpreadDeg = devDeg;
+
+        const qint64 spanMs = recvMs - _yawOffStartMs;
+        const bool steady = (_yawOffCount >= 8 && spanMs >= 1500 && _yawOffSpreadDeg <= 10.0);
+        const bool timeout = (spanMs >= 6000);
+
+        // 每 1s 打一条进度，现场能看出"在等狗别动"
+        if (!steady && !timeout && recvMs - _yawOffLastLogMs >= 1000)
+        {
+            _yawOffLastLogMs = recvMs;
+            qInfo().noquote() << QStringLiteral(
+                "[Rtk] 航向偏置标定中：原始航向=%1°，已收 %2 帧/%3s，散布=%4°（请保持狗静止朝东）")
+                   .arg(DogProtocol::radStd(rawRad) * kRadToDeg, 0, 'f', 1)
+                   .arg(_yawOffCount).arg(spanMs / 1000.0, 0, 'f', 1)
+                   .arg(_yawOffSpreadDeg, 0, 'f', 1);
+        }
+
+        if (steady || timeout)
+        {
+            _yawOffAutoRad = DogProtocol::radStd(-meanRad);
+            _yawOffAutoLatched = true;
+            const double offDeg = _yawOffAutoRad * kRadToDeg;
+            if (steady)
+                qInfo().noquote() << QStringLiteral(
+                    "[Rtk] 航向偏置已自动标定：原始航向=%1° → YawOffsetDeg=%2°（%3 帧/%4s/散布%5°）"
+                    " · 输出航向已归零(0=正东)")
+                       .arg(meanRad * kRadToDeg, 0, 'f', 1)
+                       .arg(offDeg, 0, 'f', 1)
+                       .arg(_yawOffCount).arg(spanMs / 1000.0, 0, 'f', 1)
+                       .arg(_yawOffSpreadDeg, 0, 'f', 1);
+            else
+                qWarning().noquote() << QStringLiteral(
+                    "[Rtk] 航向偏置超时锁定：原始航向=%1° → YawOffsetDeg=%2°（散布%3° 偏大，"
+                    "标定期间狗可能被移动过；航向绝对值以本值为准）")
+                       .arg(meanRad * kRadToDeg, 0, 'f', 1).arg(offDeg, 0, 'f', 1)
+                       .arg(_yawOffSpreadDeg, 0, 'f', 1);
+        }
+        return;   // 标定完成前不产生任何位姿/融合/锚点，避免用错航向建参考
+    }
+
     // 【航向口径 2026-12-03 现场定案：差分原值直通，不取负、不镜像】
     // 差分/服务端地图同一口径：正东=0°、顺时针为正（南=90、西=180、北=270）。
     // 终端以前在这里取负、再在 ini 里用 YawOffsetDeg=-139 把它补回 0，
     // 绝对值看着对，但"转弯增量"是反的 → 右转被算成左转，闭环越修越偏。
-    // 现在：yawMap = 差分值 + YawOffsetDeg（ini 现场值 138.8，把零点补到正东）。
-    // YawOffsetDeg 的含义就是"狗朝东时差分会报多少"的相反数，
-    // 符号直观：正值=沿顺时针方向补。刻度方向绝不能在代码里再翻一次。
-    const double yawOffsetRad = _cfg.rtkYawOffsetDeg / kRadToDeg;
+    // 现在：yawMap = 差分值 + 偏置。偏置默认由启动静止窗口自动标定（狗朝东摆放），
+    //      只有 Rtk/AutoYawOffset=false 时才用 ini 手填的 YawOffsetDeg。
+    // 偏置含义 = "狗朝东时差分报多少"的相反数，正值=沿顺时针补；刻度方向绝不能再翻。
+    const double yawOffsetRad = _cfg.rtkAutoYawOffset
+                                    ? _yawOffAutoRad
+                                    : _cfg.rtkYawOffsetDeg / kRadToDeg;
     const double yawMap = DogProtocol::radStd(cmd.yawDeg / kRadToDeg + yawOffsetRad);
 
     // 航向观测范围：服务端若一直给同一个角度（典型是恒 0），说明它没在算航向，
@@ -527,6 +590,18 @@ bool RtkPoseTracker::takeAnchor(double *x, double *y, int *frames, double *sprea
 
 // 最近一帧被接受的差分位姿。注意：被跳变门控挡掉的帧不会更新 _rtkX/_rtkY，
 // 所以"值没变"既可能是同格冻结，也可能是连续被门控挡住——两种情况都不该动位姿。
+bool RtkPoseTracker::yawOffsetLatched() const
+{
+    // 不启用自动标定时，ini 的手填值本身就是"已就绪"，直接放行
+    return !_cfg.rtkAutoYawOffset || _yawOffAutoLatched;
+}
+
+double RtkPoseTracker::yawOffsetDeg() const
+{
+    return (_cfg.rtkAutoYawOffset ? _yawOffAutoRad : _cfg.rtkYawOffsetDeg / kRadToDeg)
+           * kRadToDeg;
+}
+
 bool RtkPoseTracker::lastFix(double *x, double *y, qint64 *recvMs, double *yawRad) const
 {
     if (!_cfg.rtkEnabled || !_rtkSeen || !_rtkOriginValid)

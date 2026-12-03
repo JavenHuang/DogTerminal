@@ -158,6 +158,7 @@ struct TerminalConfig
     double rtkAntennaX;          // 天线相位中心相对狗体中心的前向偏置 m（前为正）
     double rtkAntennaY;          // 天线相位中心相对狗体中心的左向偏置 m（左为正）
     double rtkYawOffsetDeg;      // 天线基线方向与狗体纵轴的固定夹角 度（装反/装偏用）
+    bool   rtkAutoYawOffset;     // 启动静止窗口自动解该夹角（默认 true；此时忽略上面的手填值）
     // ---- 融合与在线标定（第二阶段） ----
     bool   rtkUseForPose;        // 融合位姿是否用于导航与上报（默认 true）
     bool   rtkAutoCalib;         // 是否在线自动解尺度与转角（默认 true）
