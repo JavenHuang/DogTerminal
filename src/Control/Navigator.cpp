@@ -9,6 +9,40 @@ using DogProtocol::radStd;
 static const double PI = 3.14159265358979323846;
 static constexpr double kRad2Deg = 57.29577951308232;   // rad→deg 全文件共用
 
+// ============================================================
+// 【航向口径统一 · "走反"修正 2026-12-03】
+//
+// 位姿 yaw 是"0=东、顺时针为正"口径（MainControllerPose：yaw = -imu.rpy[2]）。
+// 2026-12-03 现场手转 360° 实测：狗顺时针转，raw rpy yaw 由 166.7° 递减到 171.7°
+// （累计 -354.9°），而喂给导航的 yaw 由 13.6° 递增绕过 +360°（累计 +354.9°）——
+// 两者数值相等、符号相反，确认 yaw 是顺时针刻度。
+//
+// 而 std::atan2(dy, dx) 是"0=东、逆时针为正"。两者差一次镜像：
+// 狗顺时针偏 60°，atan2 算 -60°，yaw 报 +60°。
+// 于是 headingErr = targetYaw - yaw 被翻符号，PP 朝反方向纠偏：航向自检显示
+// "已对准（残差 -1.7°）"，位置却越走越远（17:27 段 remaining 12.56m→16.14m
+// 单调增、路径误差 13.17m 一直超限、修偏角被钉在 -5° 上限）。
+//
+// 2026-12-03 17:42 日志的判决性实测（改 -1 之后的那两次跑，正是在这份日志里）：
+//   · 17:42:50 段：狗局部位姿(16.37,-11.09)、航向 40.6°，目标(19.23,-12.90)，
+//     实际走到的下一点是 (17.94,-9.98) → 位移(+1.57,+1.11)，方位 atan2(+dy,dx)=+35.3°
+//     ≈ 航向 40.6°。用 atan2(-dy,dx) 得 -35.3°，与航向差 76° —— 镜像。
+//   · 该段"横距"一直贴死在 -1.80m（CteMaxM 上限）不动、剩余距离 8.8→11 反弹，
+//     就是"段方向被镜像 70° 左右、狗沿着错误方向走"的直接后果。
+// 结论：本地系与地图系同为 x=东、y 同向（位置经 toMap 纯旋转即可对上差分，
+// 实测残差 0.05~0.13m），航向同为顺时针 → 方位角必须用 atan2(+dy,dx)。
+// kNavBearingSense = -1 是"y 朝北"的旧口径留下的，会让每一段都朝镜像方向走。
+//
+// 处理：所有"目标方位角 vs 当前 yaw"的求差，统一用 navBearing()；
+// 横距（cte）本来就按 x=东、y 同向、顺时针推的，不受本项影响。
+// 回退：把 kNavBearingSense 改回 -1.0。
+// ============================================================
+static constexpr double kNavBearingSense = 1.0;
+static inline double navBearing(double dy, double dx)
+{
+    return std::atan2(kNavBearingSense * dy, dx);
+}
+
 Navigator::Navigator(QObject *parent)
     : QObject(parent)
     , _phase(Phase_Idle)
@@ -351,7 +385,7 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
     const double dy = _targetY - _legStartY;
     const double len = std::hypot(dx, dy);
     if (len > 1e-3)
-        _legHeading = std::atan2(dy, dx);
+        _legHeading = navBearing(dy, dx);
     else
         _legHeading = yaw;   // 已经站在目标点上：沿用当前朝向，下一拍 advancePath 会切点
 
@@ -444,7 +478,16 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
 
         const double err    = radStd(alignTgt - _legCtlYaw);
         const double errRaw = radStd(alignTgt - yaw);          // 仅用于"是否到位"判定
-        // 方向锁：反号必须持续 3 拍且反向偏差 >20° 才换向，否则视为过冲，只刹车
+        // 方向锁：反号必须持续 2 拍且反向偏差 >8° 才换向，否则视为过冲，只刹车
+        // 门槛不能太高：航向测量跳变（步态冲击 20° 左右）会导致偏差瞬间反号，
+        // 若门槛 20° + 3 拍，偏差回落时方向锁死不换向，errCtl=0 → 狗不转 → 永远对不准。
+        //
+        // 【死区修复】方向锁门槛(8°) > 对准容差(3°)，中间 5° 形成死区：
+        //   过冲 5° + 停转 → 方向锁锁住(errCtl=0) → 不转向 → 永远停在容差外。
+        // 修复：已停转(|yawRate|<3°/s)且偏差超容差时，立刻换向——都停稳了就不是
+        // 过冲振荡，而是真的停在对侧，必须反方向修正才能进容差。
+        const double absErr = std::fabs(err);
+        const bool stopped = std::fabs(_legYawRateEst) < (3.0 * PI / 180.0);
         const int signNow = (err >= 0.0) ? 1 : -1;
         if (_legAlignSign == 0)
             _legAlignSign = signNow;
@@ -452,7 +495,8 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
         {
             _legSignHoldN = 0;
         }
-        else if (++_legSignHoldN >= 3 && std::fabs(err) > (20.0 * PI / 180.0))
+        else if ((++_legSignHoldN >= 2 && absErr > (8.0 * PI / 180.0))
+                 || (stopped && absErr > _params.legAlignTolRad))
         {
             _legAlignSign = signNow;
             _legSignHoldN = 0;
@@ -487,6 +531,17 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
             && std::fabs(tr) < kickRate)
         {
             tr = (errCtl >= 0.0 ? 1.0 : -1.0) * kickRate;
+        }
+        // 微动补偿：接近容差时 PD 输出可能低于转向死区，狗不转 → 永远对不准。
+        // 偏差超过容差、且角速度几乎为 0 时，把舵量抬到死区以上，确保能微动。
+        // 用死区×1.2，刚好能克服静摩擦，又不会过冲太多。
+        if (absCtl > _params.legAlignTolRad
+            && std::fabs(_legYawRateEst) < (5.0 * PI / 180.0)
+            && std::fabs(tr) < _params.minAxisOutTurn * _params.joyTurnScale * 1.2
+            && errCtl != 0.0)
+        {
+            tr = (errCtl > 0.0 ? 1.0 : -1.0)
+                 * _params.minAxisOutTurn * _params.joyTurnScale * 1.2;
         }
         turnRate = tr;
 
@@ -555,7 +610,7 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
         const double ey = _path.at(_pathIdx + 1).y() - _targetY;
         if (std::hypot(ex, ey) > 0.20)
         {
-            const double turn = std::fabs(radStd(std::atan2(ey, ex) - _legHeading));
+            const double turn = std::fabs(radStd(navBearing(ey, ex) - _legHeading));
             needSlow = (turn > (25.0 * PI / 180.0));
         }
     }
@@ -1103,8 +1158,10 @@ void Navigator::computePurePursuit(double dx, double dy, double yaw,
     // 2m/s 只瞄 0.4s 前方，仍偏保守但不至于抖。
     ld = qMin(ld, qMax(dist * 0.80, 0.70));
 
-    // --- 目标方位角（局部系，与 yaw 同向）---
-    const double alpha = radStd(std::atan2(dy, dx) - yaw);
+    // --- 目标方位角 ---
+    // 原写法 atan2(dy,dx) 是逆时针口径，与顺时针的 yaw 差一次镜像，alpha 反号
+    // → 曲率律 w=2v·sin(alpha)/ld 把狗往反侧拧。统一走 navBearing（顺时针口径）。
+    const double alpha = radStd(navBearing(dy, dx) - yaw);
 
     // --- 末段（到终点 ≤2.2m）：退出曲率律，直接朝终点低速直进 ---
     // 曲率律在末段只会让轨迹绕（前视点被压到 0.6m 以下，ω=2v sinα/ld 增益极高），
@@ -1318,7 +1375,7 @@ void Navigator::update(double localX, double localY, double localYaw,
                     && std::fabs(yawRate) < (20.0 * PI / 180.0))
                 {
                     const double yawMid = radStd(yaw - radStd(yaw - _vSampleYaw) * 0.5);
-                    const double beta = radStd(std::atan2(dyV, dxV) - yawMid);
+                    const double beta = radStd(navBearing(dyV, dxV) - yawMid);
                     if (std::fabs(beta) <= _params.legCrabMaxRad)
                         _crabRad += (beta - _crabRad) * 0.20;
                     if (now - _crabLogMs >= 2000)
@@ -1621,7 +1678,8 @@ void Navigator::update(double localX, double localY, double localYaw,
         _escapeSinceMs = 0;
     }
 
-    const double targetYaw = std::atan2(dy, dx);
+    // 【走反修正】目标方位角必须与顺时针口径的 yaw 同向，否则误差被镜像
+    const double targetYaw = navBearing(dy, dx);
     const double yawErr = radStd(targetYaw - yaw);
 
     // 目标在侧后方且允许倒退时，改为机尾对准目标、后退接近

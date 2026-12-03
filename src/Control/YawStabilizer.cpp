@@ -302,9 +302,9 @@ void YawStabilizer::applyExternalCorrection(double localYawRad, qint64 fixMs,
     // 真转弯由陀螺链自己跟、不经过这里。
     //
     // maxStepRad：外部指定的单帧偏置吸收上限（rad）。
-    //   - 默认值 -1.0 → 用硬编码 10°/帧（对准/快转阶段，快速收敛）
-    //   - 直行阶段传 2°/帧（只吸收漂移，不被自旋/差分跳变带飞）
-    const double kDefaultMaxStep = 10.0 / kRadToDeg;
+    //   - 默认值 -1.0 → 用硬编码 2°/帧（≈32°/s @16Hz，只吸收漂移，不被自旋/差分跳变带飞）
+    //   - 需要快速收敛的场景可传更大值（如初始建参考时）
+    const double kDefaultMaxStep = 2.0 / kRadToDeg;
     const double maxStep = (maxStepRad > 0.0) ? maxStepRad : kDefaultMaxStep;
     double step = err;
     if (step > maxStep) step = maxStep;
@@ -767,7 +767,12 @@ void YawStabilizer::updateMotionHeading(const DogOdom &odom, const DogImu &imu)
         return;
     }
 
-    const double dispYaw = std::atan2(dy, dx);
+    // 【走反修正 2026-12-03】_yawCorrected 是"0=东、顺时针为正"口径
+    // （MainControllerPose：yaw = -imu.rpy[2]），而 atan2(dy,dx) 是逆时针口径。
+    // 两者差一次镜像：原地直行时 res 恒为 ~2θ，一旦超过 reanchor 门限就会
+    // "依据直行位移重建航向"，把顺时针航向硬写成逆时针值 → 航向被反复拉歪，
+    // 下游 PP 的 headingErr 随之反号（走反）。这里把位移方向换到同一口径。
+    const double dispYaw = std::atan2(-dy, dx);
     const double res = DogProtocol::radStd(dispYaw - _yawCorrected);
     _dispYaw = dispYaw;
     _dispYawValid = true;

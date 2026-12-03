@@ -673,6 +673,19 @@ bool MainController::resetMapReference(double localX, double localY, double loca
            .arg(refYaw * 180.0 / M_PI, 0, 'f', 1)
            .arg(haveFix ? ryaw * 180.0 / M_PI : -999.0, 0, 'f', 1)
            .arg((localYaw + refYaw) * 180.0 / M_PI, 0, 'f', 1);
+    // 现场自检：参考建立这一刻狗是朝东摆的，航向应当≈0；不是就说明 YawOffsetDeg 不对
+    if (haveFix)
+    {
+        const double headDeg = ryaw * 180.0 / M_PI;
+        double checkDeg = headDeg - 360.0 * std::floor((headDeg + 180.0) / 360.0);
+        if (std::fabs(checkDeg) > 10.0)
+            qWarning().noquote() << QStringLiteral(
+                "[Map] 自检：建参考时航向=%1°（狗朝东应≈0°）。若狗确实朝东，"
+                "把 Rtk/YawOffsetDeg 从 %2 改成 %3 后重启再标定")
+                   .arg(checkDeg, 0, 'f', 1)
+                   .arg(_cfg.rtkYawOffsetDeg, 0, 'f', 1)
+                   .arg(_cfg.rtkYawOffsetDeg - checkDeg, 0, 'f', 1);
+    }
 
     // 融合偏移与重启判据基准都绑在旧参考点上，交给跟踪器统一作废（尺度/转角继续沿用）
     _rtk->onMapRefReset();
