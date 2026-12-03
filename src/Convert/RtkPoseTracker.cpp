@@ -75,7 +75,13 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     _rtkStaleWarned = false;
     ++_rtkFrames;
 
-    // 航向：服务端已是"度、正东 0、顺时针"，与地图 yaw 同口径，只需转弧度并归一化
+    // 【航向口径 2026-12-03 现场定案：差分原值直通，不取负、不镜像】
+    // 差分/服务端地图同一口径：正东=0°、顺时针为正（南=90、西=180、北=270）。
+    // 终端以前在这里取负、再在 ini 里用 YawOffsetDeg=-139 把它补回 0，
+    // 绝对值看着对，但"转弯增量"是反的 → 右转被算成左转，闭环越修越偏。
+    // 现在：yawMap = 差分值 + YawOffsetDeg（ini 现场值 138.8，把零点补到正东）。
+    // YawOffsetDeg 的含义就是"狗朝东时差分会报多少"的相反数，
+    // 符号直观：正值=沿顺时针方向补。刻度方向绝不能在代码里再翻一次。
     const double yawOffsetRad = _cfg.rtkYawOffsetDeg / kRadToDeg;
     const double yawMap = DogProtocol::radStd(cmd.yawDeg / kRadToDeg + yawOffsetRad);
 
@@ -86,16 +92,18 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     if (yawNormDeg > _rtkYawMaxDeg) _rtkYawMaxDeg = yawNormDeg;
 
     // 安装偏置：天线相位中心 → 狗体中心（机体系 前/左 → 地图系）
-    // 【y 轴口径】地图系位置轴是 ENU（x 东、y 北），与差分的 (x, y) 完全同轴，
-    // 所以这里位置的 y 不需要任何翻转 —— 镜像发生在 MapTransform 的
-    // "极坐标→直角"一步（heading 是顺时针罗盘角，sin 项要取负）。
+    // 旋转矩阵：yawMap 是顺时针罗盘角（0=东，顺时针增加），
+    // 机体系(前,左) → 地图系(东,北) 的顺时针旋转矩阵为：
+    //   [cos α   sin α]
+    //   [-sin α  cos α]
+    // 即：前向 → (cos α, -sin α)，左向 → (sin α, cos α)
     // 2026-11-27 18:22 现场已确认：差分 y 减小（向南）时地图 y 也必须减小。
     const double ax = _cfg.rtkAntennaX;
     const double ay = _cfg.rtkAntennaY;
 
     // 不是 const：位置门控在超门限时会把 cx/cy 钳制后再放行（见 RtkJumpGate）
     double cx = cmd.x - ax * std::cos(yawMap) - ay * std::sin(yawMap);
-    double cy = cmd.y - ax * std::sin(yawMap) + ay * std::cos(yawMap);
+    double cy = cmd.y + ax * std::sin(yawMap) - ay * std::cos(yawMap);
 
     // 同一帧的里程计地图 yaw：判"狗是不是真在转"的唯一佐证
     double omyawNow = 0.0;
@@ -149,7 +157,8 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     {
         _rtkOriginValid = true;
         qInfo().noquote() << QStringLiteral(
-            "[Rtk] 首帧差分位姿已接收 id=%1 ENU(%2, %3) yaw=%4°（位置轴与地图同轴，y 无需翻转）")
+            "[Rtk] 首帧差分位姿已接收 id=%1 ENU(%2, %3) yaw=%4°"
+            "（口径：正东=0·顺时针为正·南=90；狗朝东时应报 0°，若不是说明差分零点不在正东）")
             .arg(cmd.diffId)
             .arg(cx, 0, 'f', 3).arg(cy, 0, 'f', 3)
             .arg(degNorm360(yawMap * kRadToDeg), 0, 'f', 1);
@@ -267,7 +276,7 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     _rtkPrevMapYawRad = mapYaw;
     _rtkPrevCheckMs = recvMs;
 
-    // 打印顺序：服务端原值 → 补偿后 → 里程计地图位姿（含与差分的差）→ 实际上报值
+    // 打印顺序：服务端原值(逆时针) → 修正后(顺时针·0=东·含偏置) → 里程计地图位姿 → 实际上报值
     // 上报值必须与差分原值同一点位（差分给 2,2 就报 2,2），对差≈0 即证明链路正确
     const QString srvText = QStringLiteral("服务端 id=%1 x=%2 y=%3 z=%4 yaw=%5°")
                                 .arg(cmd.diffId)
@@ -336,7 +345,7 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
         qInfo().noquote()
             << QStringLiteral(
             "[Rtk][TRACK] 帧=%1 周期=%2ms 最大间隔=%3ms 航向范围=%4° 均值=%5° | %6 | "
-            "补偿后(%7, %8) yaw=%9° | 里程计地图(%10, %11) yaw=%12° 差=%13m/%14° | "
+            "修正后(%7, %8) yaw=%9°(顺) | 里程计地图(%10, %11) yaw=%12° 差=%13m/%14° | "
             "上报(融合)%15 | 跳变=%16 | 速度=%17m/s 偏移=%18 | "
             "锚点=%19 定标=%20 源=%21 零位=%22 %23")
             .arg(_rtkFrames)
@@ -361,7 +370,7 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
         qInfo().noquote()
             << QStringLiteral(
             "[Rtk][TRACK] 帧=%1 周期=%2ms 最大间隔=%3ms 航向范围=%4° | %5 | "
-            "补偿后(%6, %7) yaw=%8° | 地图参考未建立，暂不比对 | 定标=%9 源=%10 零位=%11")
+            "修正后(%6, %7) yaw=%8°(顺) | 地图参考未建立，暂不比对 | 定标=%9 源=%10 零位=%11")
             .arg(_rtkFrames)
             .arg(avgPeriod, 0, 'f', 0).arg(_rtkMaxGapMs)
             .arg(_rtkYawMaxDeg - _rtkYawMinDeg, 0, 'f', 1)
