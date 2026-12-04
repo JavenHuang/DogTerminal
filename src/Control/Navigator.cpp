@@ -762,6 +762,26 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     }
 
     // ============================================================
+    // 【拐角限速 · 边走边转】路径中点的拐角不是终点，上面的收油曲线按"到终点"算，
+    // 不作用于它，于是狗会以 1.4m/s 冲进直角弯：边走边转时半径 = v/ω，
+    // 1.4 ÷ 0.7 ≈ 2m，切角 2m。这里离当前航点 CornerSlowDist 内、
+    // 且下一步要拐 > CornerSlowDeg 就压到 CornerSlowSpeed：
+    // 0.45 ÷ 0.7 ≈ 0.64m 半径，切角约 0.6m，还在 1m 口径内。
+    // ============================================================
+    if (_pathMode && (_pathIdx + 1) < _path.size() && dist < _params.cornerSlowDistM)
+    {
+        const QPointF &nxt = _path.at(_pathIdx + 1);
+        const double d2x = nxt.x() - _targetX;
+        const double d2y = nxt.y() - _targetY;
+        if (std::hypot(d2x, d2y) > 1e-6)
+        {
+            const double turnAng = std::fabs(radStd(std::atan2(d2y, d2x) - _legHeading));
+            if (turnAng > _params.cornerSlowRad)
+                v = qMin(v, _params.cornerSlowMps);
+        }
+    }
+
+    // ============================================================
     // 【满杆实测地速 · 诊断】12-04 17:28 这跑：vDes=2.00、forwardJoy 已经打满 1.0，
     // 差分实测地速只有 1.30~1.44m/s —— 终端这边再没有可加的余量了。
     // FullStickMps=1.8 是标称值，狗端满杆到底给多少必须实测，这里 3s 打一条。
@@ -785,23 +805,22 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     // 日志里 yaw 每秒 ±30° 就是这么来的。这里 1° 偏差也会给 1° 的修正。
     const double aerr = std::fabs(err);
     double want = std::sqrt(2.0 * 0.15 * aerr);
-    want = qMin(want, 0.35);
+    want = qMin(want, _params.moveTurnCapRad);
     if (aerr > (3.0 * PI / 180.0))
         want = qMax(want, 0.06);
     if (aerr < (6.0 * PI / 180.0))
         want = qMin(want, 0.10);            // 小偏差只轻修，别把噪声换成舵量
     double tr = (err >= 0.0) ? want : -want;
     tr -= 0.30 * _simpleRateF;              // 同一个阻尼：压掉左右摆
-    tr = clamp(tr, -0.40, 0.40);
+    tr = clamp(tr, -_params.moveTurnCapRad * 1.15, _params.moveTurnCapRad * 1.15);
     // 死区 3°：航向真值 1Hz、步态摆动 ±6°，再往下修就是在追噪声
     if (aerr < (3.0 * PI / 180.0))
         tr = 0.0;
 
-    // 【停车重转判据 2026-12-04 18:22】门限 30°→35°，且要求连续 3 拍（150ms）
-    // 都在门限外、且距上次转正完成已过 4s 才允许停。
-    // 原因：差分航向 1Hz + 步态摆动，单拍就能甩出 40°，原来一帧越限就"停车转正"，
-    // 这台狗 30s 的段能被打断 5 次，用户看到的就是"走起来总停 / 小碎步"。
-    const bool bigErr = std::fabs(errBody) > (35.0 * PI / 180.0);
+    // 【停车重转判据 2026-12-04】门限由 Nav/MoveTurnStopDeg 决定（默认 35°），
+    // 且要求连续 3 拍都在门限外、距上次转正完成已过 4s 才允许停。
+    // 想"边走边转"就把门限放到 >90°：直角弯不再停车，只有接近掉头才停。
+    const bool bigErr = std::fabs(errBody) > _params.moveTurnStopRad;
     if (bigErr)
         ++_simpleErrBigN;
     else
@@ -818,12 +837,13 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         vDes = 0.0;
         turnRate = 0.0;
         qWarning().noquote() << QStringLiteral(
-            "[LegS] 航向偏差 %1° 连续 3 拍 > 35°：停车转正（不走弧线）")
-            .arg(errBody * kRad2Deg, 0, 'f', 1);
+            "[LegS] 航向偏差 %1° 连续 3 拍 > %2°：停车转正（不走弧线）")
+            .arg(errBody * kRad2Deg, 0, 'f', 1)
+            .arg(_params.moveTurnStopRad * kRad2Deg, 0, 'f', 1);
         return;
     }
     if (std::fabs(errBody) > (15.0 * PI / 180.0))
-        v = qMin(v, 0.45);   // 偏 15~35° 时限速但不停车，让转向边收边走
+        v = qMin(v, qMax(0.30, _params.cornerSlowMps));   // 大偏差：限速边走边收
 
     vDes = qMax(0.0, v);
     turnRate = tr;

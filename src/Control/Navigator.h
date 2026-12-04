@@ -241,6 +241,15 @@ public:
         double legCrabMaxRad;         // |β| 上限（默认 20°）
         double legNearSlowM;          // 距当前航点多远开始收油（默认 2.0m）
         double legNearSpeedMps;       // 收油后的速度（默认 0.5m/s）
+        // ---- 边走边转（2026-12-04）----
+        // 原来有两道闸都会让狗停下来原地转：①段首 |偏差|>LegAlignTolDeg；
+        // ②直行中 |偏差|>35° 连 3 拍。把这两道闸放宽、并把"移动中的转向能力"
+        // 抬上去，就变成走弧线过弯；代价是切角，所以配一条拐角限速。
+        double moveTurnStopRad;       // 直行中允许的最大航向偏差，超过才停车转（默认 35°）
+        double moveTurnCapRad;        // 直行中的转向角速度上限 rad/s（默认 0.35≈20°/s）
+        double cornerSlowRad;         // 下一步要拐超过该角就限速（默认 180°=关）
+        double cornerSlowMps;         // 拐角限速值（默认 0.45m/s）
+        double cornerSlowDistM;       // 离当前航点多远开始拐角限速（默认 1.2m）
 
         // ---- 摇杆输出限幅 / 单一控制（默认关闭，多轴并行）----
         // 单轴输出上限：1.00 = 不限幅；小于 1.0 才启用（如 0.70 回到旧口径）
@@ -322,6 +331,11 @@ public:
             , legCrabMaxRad(20.0 * 3.14159265358979323846 / 180.0)
             , legNearSlowM(2.0)
             , legNearSpeedMps(0.5)
+            , moveTurnStopRad(35.0 * 3.14159265358979323846 / 180.0)
+            , moveTurnCapRad(0.35)
+            , cornerSlowRad(180.0 * 3.14159265358979323846 / 180.0)
+            , cornerSlowMps(0.45)
+            , cornerSlowDistM(1.2)
             , joyMaxOut(0.75)
             , joySingleControl(false) {}
     };

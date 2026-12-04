@@ -373,7 +373,19 @@ bool TerminalConfig::load(const QString &iniPath)
     // 每段：段首原地用陀螺对准 → 开环速度直行 → 差分位置只做横距慢修正
     navParams.pathLegMode    = s.value("Nav/PathLegMode", 1).toInt() != 0;
     navParams.legAlignTolRad = qBound(0.5, s.value("Nav/LegAlignTolDeg", 3.0).toDouble(),
-                                      20.0) * 3.14159265358979323846 / 180.0;
+                                      179.0) * 3.14159265358979323846 / 180.0;
+    // ---- 边走边转（2026-12-04）----
+    // 两道"停车转正"的闸：LegAlignTolDeg（段首）与 MoveTurnStopDeg（直行中）。
+    // 都放到 >90° 就是"过弯不站住、走弧线转过去"；180°掉头建议仍留一道闸。
+    navParams.moveTurnStopRad = qBound(10.0, s.value("Nav/MoveTurnStopDeg", 35.0).toDouble(),
+                                       179.0) * 3.14159265358979323846 / 180.0;
+    navParams.moveTurnCapRad  = qBound(0.05, s.value("Nav/MoveTurnCapRad", 0.35).toDouble(), 1.20);
+    // 拐角限速：离当前航点 CornerSlowDist 内、且下一步要拐 > CornerSlowDeg，
+    // 速度压到 CornerSlowSpeed。不压速就会以大半径切角（v/ω：1.4m/s÷0.7rad/s=2m）。
+    navParams.cornerSlowRad   = qBound(0.0, s.value("Nav/CornerSlowDeg", 180.0).toDouble(),
+                                       180.0) * 3.14159265358979323846 / 180.0;
+    navParams.cornerSlowMps   = qBound(0.0, s.value("Nav/CornerSlowSpeed", 0.45).toDouble(), 2.0);
+    navParams.cornerSlowDistM = qBound(0.2, s.value("Nav/CornerSlowDist", 1.2).toDouble(), 6.0);
     navParams.legCteGain     = qBound(0.0, s.value("Nav/LegCteGain", 0.5).toDouble(), 3.0);
     navParams.legCteMaxRad   = qBound(0.0, s.value("Nav/LegCteMaxDeg", 5.0).toDouble(),
                                       45.0) * 3.14159265358979323846 / 180.0;
