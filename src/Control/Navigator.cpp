@@ -254,8 +254,12 @@ bool Navigator::advancePath(double localX, double localY, double localYaw, bool 
             // 而下一个点方位角在狗身后 → PP 掉头，于是 dist 0.57→1.05→1.59→1.97
             // 一路走远，位姿一跳回来又切下一代点 → 观感"走过终点又回头"。
             // 加 0.80m 闸门（> _passRadius 0.40，不影响正常短段切点）。
-            const double passedGate = qMax(_passRadius, 0.80);
             const double slSeg = std::hypot(segX, segY);
+            // 【2026-12-04】过点门限不能大于段长本身：段长 0.50m 时 0.80m 的闸门
+            // 让狗"刚进这段就算过了这个点"，一串 1m 点被瞬间连切，路径直接被抹直。
+            // 门限压到不超过 0.60×段长（下限 0.35m，别比到达半径还小）。
+            const double passedGate = qMin(qMax(_passRadius, 0.80),
+                                           qMax(0.35, 0.60 * slSeg));
             double alongSeg = 0.0;
             double latSeg = 0.0;
             if (slSeg > 1e-6)
@@ -265,7 +269,8 @@ bool Navigator::advancePath(double localX, double localY, double localYaw, bool 
                                     + (localY - cur.y()) * segX) / slSeg);
             }
             passed = (d <= passedGate && alongSeg >= 0.0)
-                     || (alongSeg >= 0.0 && latSeg <= latGate)
+                     || (alongSeg >= 0.0 && latSeg <= latGate
+                         && d <= qMax(passedGate + 0.60, 0.90))
                      || (alongSeg >= alongFree);
         }
         else if (_path.size() >= 2)
@@ -1086,6 +1091,15 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
         }
     }
     vDes = _maxSpeed;
+    // 【2026-12-04 密集路径限速】UIEDC 下发的点间距只有 0.5~1.1m（18:43 那跑：
+    // 1.95/1.03/0.50/1.08/2.94m）。满杆 1.4m/s 时 1 秒冲过一段，而 30° 的折角
+    // 在 1m 内需要 40~50°/s 转向，狗实测只有 20~30°/s —— 物理上跟不上，于是
+    // 每段都被"越过换点"吃掉（0.5m 的段还没有 0.80m 的过点门限大，进段即算过点），
+    // 5 个点被抹成一条直线，横距从 1.06 涨到 3.85m。
+    // 口径：每段至少给它 1.8s 走完，短段自然降到 0.45~0.8m/s，转弯来得及。
+    const double legLenM = std::hypot(_targetX - _legStartX, _targetY - _legStartY);
+    if (legLenM > 0.20)
+        vDes = qMin(vDes, qMax(0.45, legLenM / 1.8));
     if (needSlow && _params.legNearSlowM > 0.05 && dist < _params.legNearSlowM)
     {
         const double k = clamp(dist / _params.legNearSlowM, 0.0, 1.0);
