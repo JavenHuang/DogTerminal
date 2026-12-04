@@ -473,6 +473,7 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     {
         beginLeg(localX, localY, yaw);
         _simpleAlignMs = 0;         // 新段：对准计时/日志从头算
+        _simpleAlignBeginMs = 0;
         _simpleAlignLogged = false;
     }
     // ============================================================
@@ -581,9 +582,9 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         const double aerr = std::fabs(err);
         double cap = 0.10;                                  // ≈5.7°/s
         if (aerr >= (15.0 * PI / 180.0))
-            cap = 0.40;                                     // ≈23°/s
+            cap = 0.55;                                     // ≈28°/s（慢速档下 0.40 只有 ~18°/s）
         else if (aerr >= (4.0 * PI / 180.0))
-            cap = 0.22;                                     // ≈12.6°/s
+            cap = 0.28;                                     // ≈15°/s
         double want = std::sqrt(2.0 * 0.15 * aerr);
         want = qMin(want, cap);
         if (aerr > (3.0 * PI / 180.0))
@@ -602,10 +603,10 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         const bool stuckStart = (aerr > (10.0 * PI / 180.0))
                                 && (std::fabs(_simpleRateF) < (3.0 * PI / 180.0))
                                 && ((now - _simpleAlignMs) > 1000)
-                                && ((now - _simpleAlignMs) < 6000);   // 只在起步段抬油
+                                && ((now - _simpleAlignMs) < 12000);  // 只管前 12s，之后交给 20s 硬止损
         if (stuckStart)
         {
-            want = qMax(want, 0.35);
+            want = qMax(want, 0.45);
             tr = (err >= 0.0) ? want : -want;
             if ((now - _simpleKickMs) > 2000)
             {
@@ -616,16 +617,19 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
                     .arg(_simpleRateF * kRad2Deg, 0, 'f', 1);
             }
         }
-        vDes = stuckStart ? 0.45
-                          : ((_params.rotateCreepHoldFwd > 0.0)
-                                 ? _params.rotateCreepHoldFwd : _params.rotateCreepFwd);
-        // 【起步就地抬油 2026-12-04】腿足从静止进 walk 有 2~4s 死区，只给 0.22
-        // 的 creep 常常推不进去（日志里"转不动（转速 0.0°/s）"连刷 9 次）。
-        // 大偏差对准的前 3 秒直接给 0.40，把步态先踩起来；转起来后自然回落。
-        if (aerr > (15.0 * PI / 180.0) && (now - _simpleAlignMs) < 3000)
-            vDes = 0.40;
+        // ============================================================
+        // 【对准期前进量 · 2026-12-04 18:51 现场】
+        // 原来给 0.22~0.45m/s，狗是绕着半径 0.7~1.7m 的弧转的：18:51:10→20
+        // 原地掉头 196°，横向画出去 1.4m —— 用户看到的"转身不是原地转"，
+        // 以及"冲出终点 2m"（下一个任务一来就先走 1.5~2m 再转），都是它。
+        // 降到 0.06m/s：r = v/ω = 0.06/0.35 ≈ 0.17m，视觉上就是原地转。
+        // 只有确实转不动（stuckStart）才临时抬到 0.25m/s 破腿足死区。
+        // 注意：不能直接给 0 —— 这台固件 forward=0 时给舵不转（此前实测证伪）。
+        // ============================================================
+        vDes = stuckStart ? 0.25 : 0.06;
         // 快到位且还在同向转：先给反向刹车，别让 1Hz 的陀螺残值把狗带过头
-        if (aerr < (8.0 * PI / 180.0) && std::fabs(_simpleRateF) > (6.0 * PI / 180.0)
+        if (!stuckStart && aerr < (8.0 * PI / 180.0)
+            && std::fabs(_simpleRateF) > (6.0 * PI / 180.0)
             && ((err > 0.0) == (_simpleRateF < 0.0)))
             tr = (_simpleRateF > 0.0) ? -0.15 : 0.15;
         turnRate = tr;
@@ -690,16 +694,25 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     _alignCreepActive = false;
     _phase = Phase_Move;
 
-    // 速度：下发值；最后 1.5m 线性收到 0.7，0.45m 内停车（0.45 < arriveRadius 0.5）
+    // ============================================================
+    // 【收油曲线 · 2026-12-04 18:51 现场】
+    // 原来"最后 1.5m 线性收到 0.70"在 1.5m 处仍给 1.5m/s，根本刹不住：
+    // 18:51:07 判到达时差分剩 0.39m、真值还有 1.20m，狗以 1.4m/s 又走了 3m，
+    // 冲出终点 2.4m。改成物理刹车曲线 v = √(2·a·(d−0.30))，a=1.0m/s²：
+    //   1.5m→1.55  1.0m→1.18  0.6m→0.77  0.4m→0.45  0.30m→0
+    // 到点那一刻速度已经很低，滑行只剩 0.2~0.3m。
+    // 多段路径按"到终点"的距离收油（同 distJudge 的口径），不在中间点停车。
+    // ============================================================
     double v = _maxSpeed;
-    const double slowBand = qMax(1.5, _params.legNearSlowM);
-    if (dist < slowBand)
     {
-        const double k = clamp(dist / slowBand, 0.0, 1.0);
-        v = 0.70 + (_maxSpeed - 0.70) * k;
+        double dToEnd = dist;
+        if (_pathMode && !_path.isEmpty())
+            dToEnd = std::hypot(_path.last().x() - localX, _path.last().y() - localY);
+        const double d = qMax(0.0, dToEnd - 0.30);
+        v = qMin(_maxSpeed, std::sqrt(2.0 * 1.0 * d));
+        if (dToEnd < 0.30)
+            v = 0.0;
     }
-    if (dist < 0.45)
-        v = 0.0;
 
     // 航向：同一套刹车曲线，上限 0.35（≈20°/s）——高速 walk 步态狗自己会转
     // （现场实测 ≈20°/s），上限压太低就压不住自旋，只能"偏 20°→停车重对准"，
