@@ -385,77 +385,155 @@ void NavBridge::stepFromCache()
     _rtk.setNavActive(_navigator.isActive());
 
     // ============================================================
-    // 【任务起步补"可走姿态"】2026-11-30 18:22 现场（task22）：
-    // UIEDC 在下发路径前一拍先发 action=1（AA_STAND_UP=站立），狗于是停在 stand；
-    // 终端接着发 remote 摇杆，狗体 180s 内 yawRate 恒 0.2~0.4°/s、vx 0.00，
-    // 满舵一点不吃，直到导航超时剩 6.41m。日志自己给的就是"满舵无响应：查狗端
-    // stand/walk 状态"。stand/park 姿态下 MC 不执行 walk 分量，只发 MOVE_MODE
-    // 也不够（那份日志里每 10s 重发过 MOVE_MODE，狗始终不动）。
-    // 处置：在"导航从闲到忙"的那一拍补一条 STAND_UP + MOVE_MODE，先把姿态链路
-    // 打通；它不碰地图参考、不碰标定、不碰速度上限。
+    // 【起步/卡住时的"可走姿态"处置 · 2026-12-04 现场实测改口径】
+    // 12-04 17:29 两次运行狗全程不动，日志给全了因果链：
+    //   17:29:10.581 action=3(AA_BALANCE_STAND)→0x9A：狗 control_mode 变 6(stay)，
+    //                但姿态仍是站立（pitch 0.4~1.0°、odom z=0.32），能站不能走
+    //                （motion_mode=3 forbid）。
+    //   17:29:18.570 action=1(AA_STAND_UP)→0x7A：0.5s 后狗开始前倾下沉，
+    //                pitch 0.13°→-12.85°、odom z 0.32→0.29，之后 3 分钟钉死在
+    //                (-17.62,-1.57)、vBody=0.00、yawRate≈0.2°/s。
+    // 结论：0x7A 在这台固件上不是"站起来"，而是把狗放倒（趴下保持），
+    //       发它等于主动把狗按在地上 —— 旧代码在起步时补的 STAND_UP 正是元凶。
+    // 新口径：站着的狗绝不发 0x7A；唤醒只用 0x8A(MOVE_MODE)，压不住再用
+    //       实测无害的 0x9A 重置姿态；只有 pitch<-5°（确实被放倒）才允许
+    //       按原义试一次 0x7A，因为它已经在地上，试错成本为零。
     // ============================================================
     const bool navActiveNow = _navigator.isActive();
     if (navActiveNow && !_navKnownActive)
     {
-        _dog->sendCmd(Zsibot::CMD_STAND_UP);
         _dog->sendCmd(Zsibot::CMD_MOVE_MODE);
+        _wakeStage = 1;
+        _wakeStandMs = nowMs();
+        _stallWakes = 0;
         _navActiveSinceMs = nowMs();
         qInfo().noquote()
-            << QStringLiteral("[Nav] 任务起步：补发站立+移动模式"
-                              "（UIEDC 的 action=1 站立会把狗钉在 stand，摇杆不执行）");
+            << QStringLiteral("[Nav] 任务起步：发移动模式（不再补 STAND_UP：实测 0x7A 会把狗放倒）"
+                              " pitch=%1° z=%2")
+                   .arg(_dog->imu().rpy[1] * 57.2957795, 0, 'f', 1)
+                   .arg(_dog->odom().position[2], 0, 'f', 2);
     }
     _navKnownActive = navActiveNow;
 
     // ============================================================
-    // 【满舵无响应 · 只唤醒不重标定】
-    // 现场 18:39 段：turnJoy 饱和 1 连发 12s，狗体 gyro_z 恒 -0.2°/s、raw yaw 12 秒
-    // 只漂 2.6°、位置 0.00m —— 遥控帧在发（上行 remote=20pps）、狗端没执行，
-    // 怀疑 stand/jointlock 状态把 walk 分量吞掉（MATRiX 需 forward≠0 才走）。
-    // 处置：只重发一次 CMD_MOVE_MODE（MatrixDogClient 内部会切回 walk action），
-    // 不碰地图参考、不碰标定、不碰速度上限；10s 内最多一次，避免和步态打架。
+    // 【走不动检测 · 分级唤醒 2026-12-04】
+    // 判定：正在发指令(|turn|≥0.30 或 |fwd|≥0.10)、狗体却完全不动
+    //      (|vBody|<0.05 且 |yawRate|<3°/s) 连续 1.5s → 唤醒一次，5s 内最多一次。
+    // 旧实现要求 |turn|≥0.95 且只在起步 3s 内，而原地对准舵量只有 0.71，
+    // 条件永不成立 → 180s 一次都没唤醒。
+    // 每一步都打印 pitch（>0 站立 / ≈-13° 已被放倒）与 mode，现场一眼能判。
     // ============================================================
-    if (_navigator.isActive())
+    if (navActiveNow)
     {
-        const bool turnSaturated = (std::fabs(_pendTurn) >= 0.95);
-        const bool bodyFrozen = (std::fabs(_st.yawRate) < (2.0 * 3.14159265358979 / 180.0))
+        const qint64 wnow = nowMs();
+        const auto &fbm = _dog->feedback();
+        const double pitchDeg = _dog->imu().rpy[1] * 57.2957795;
+        const bool cmdMove = (std::fabs(_pendTurn) >= 0.30) || (std::fabs(_pendFwd) >= 0.10);
+        const bool bodyFrozen = (std::fabs(_st.yawRate) < (3.0 * 3.14159265358979 / 180.0))
                                 && (std::fabs(_st.vx) < 0.05);
-        // 【信任基线版 2026-11-30】只在任务起步 3s 内允许唤醒。
-        // 原来任何时候都触发：原地对准时 turnJoy 本来就接近满舵，而 bodyVx 只有
-        // 1Hz 状态包、打滑时读数常在 0.05 以下，于是持续 3s 就发一次 STAND_UP
-        // —— 狗先站一下，正在走的任务被打断。18:22 那次"满舵无响应"已确认是
-        // 遥控器锁狗，不是终端能自救的，这个自愈留在起步窗口内就够。
-        const bool inStartWindow =
-            (_navActiveSinceMs != 0) && ((nowMs() - _navActiveSinceMs) <= 3000);
-        if (inStartWindow && turnSaturated && bodyFrozen)
+        if (_pendValid && cmdMove && bodyFrozen)
         {
             if (_stallMs == 0)
-                _stallMs = nowMs();
+                _stallMs = wnow;
         }
         else
         {
             _stallMs = 0;
+            // 狗确实动起来了 → 唤醒链收尾，下一段若再卡住可重新唤醒
+            if (!bodyFrozen && _wakeStage != 0)
+                _wakeStage = 0;
         }
-        if (_stallMs != 0 && (nowMs() - _stallMs) >= 3000
-            && (nowMs() - _stallWakeMs) >= 5000)
+
+        if (_wakeStage == 1 && bodyFrozen && (wnow - _wakeStandMs) >= 2500)
         {
-            _stallWakeMs = nowMs();
-            _stallMs = 0;
-            // 只发 MOVE_MODE 不够：stand/park 姿态下 MC 不执行 walk 分量，
-            // 2026-11-30 18:22 那份日志每 10s 重发 MOVE_MODE 全程没唤醒。
-            // 先补 STAND_UP 把姿态拉起来，再进移动模式，两包同拍、MC 顺序执行。
-            _dog->sendCmd(Zsibot::CMD_STAND_UP);
+            if (pitchDeg < -5.0)
+            {
+                // 已被放倒（趴下保持）：这时只能按 0x7A=站立的原义再试一次；
+                // 站着的狗绝不给 0x7A（17:29 那次就是它把狗放倒的）
+                _dog->sendCmd(Zsibot::CMD_STAND_UP);
+                qWarning().noquote()
+                    << QStringLiteral("[Nav] 移动模式未生效且狗已放倒（pitch=%1°，"
+                                      "mode=%2/%3/%4/%5）→ 补一次站立")
+                           .arg(pitchDeg, 0, 'f', 1)
+                           .arg(fbm.functionMode).arg(fbm.controlMode)
+                           .arg(fbm.motionMode).arg(fbm.motionType);
+            }
+            else
+            {
+                // 站着却走不了（stay+forbid）：用实测无害的 0x9A 把姿态链路重置
+                _dog->sendCmd(Zsibot::CMD_BALANCE_STAND_MODE);
+                qWarning().noquote()
+                    << QStringLiteral("[Nav] 移动模式未生效（pitch=%1°，mode=%2/%3/%4/%5）"
+                                      "→ 先回平衡站立")
+                           .arg(pitchDeg, 0, 'f', 1)
+                           .arg(fbm.functionMode).arg(fbm.controlMode)
+                           .arg(fbm.motionMode).arg(fbm.motionType);
+            }
+            _wakeStage = 2;
+            _wakeStandMs = wnow;
+        }
+        else if (_wakeStage == 2 && (wnow - _wakeStandMs) >= 2500)
+        {
             _dog->sendCmd(Zsibot::CMD_MOVE_MODE);
+            _wakeStage = 3;
+            _wakeStandMs = wnow;
+            qInfo().noquote()
+                << QStringLiteral("[Nav] 平衡站立后补发移动模式（pitch=%1° z=%2）")
+                       .arg(pitchDeg, 0, 'f', 1)
+                       .arg(_dog->odom().position[2], 0, 'f', 2);
+        }
+        // 三步走完 3s 还不动：本轮作废，退回待唤醒态等 5s 节流再重试
+        else if (_wakeStage == 3 && bodyFrozen && (wnow - _wakeStandMs) >= 3000)
+        {
+            _wakeStage = 0;
+            _stallMs = wnow;
             qWarning().noquote()
-                << QStringLiteral("[Nav] 满舵 3s 无响应 → 重发移动模式唤醒一次"
-                                  "（turn=%1 yawRate=%2°/s vx=%3m/s）")
-                       .arg(_pendTurn, 0, 'f', 2)
+                << QStringLiteral("[Nav] 站立+移动模式均未生效（mode=%1/%2/%3/%4 pitch=%5°）→ 下轮重试")
+                       .arg(fbm.functionMode).arg(fbm.controlMode)
+                       .arg(fbm.motionMode).arg(fbm.motionType)
+                       .arg(pitchDeg, 0, 'f', 1);
+        }
+        else if (_wakeStage == 0 && _stallMs != 0
+                 && (wnow - _stallMs) >= 1500 && (wnow - _stallWakeMs) >= 5000)
+        {
+            _stallMs = 0;
+            _stallWakeMs = wnow;
+            ++_stallWakes;
+            _dog->sendCmd(Zsibot::CMD_MOVE_MODE);
+            _wakeStage = 1;
+            _wakeStandMs = wnow;
+            qWarning().noquote()
+                << QStringLiteral("[Nav] 指令在发但狗体不动（vBody=%1 yawRate=%2°/s pitch=%3° · "
+                                  "mode=%4/%5/%6/%7）→ 第%8次唤醒：移动模式")
+                       .arg(_st.vx, 0, 'f', 2)
                        .arg(_st.yawRate * 57.2957795, 0, 'f', 2)
-                       .arg(_st.vx, 0, 'f', 2);
+                       .arg(pitchDeg, 0, 'f', 1)
+                       .arg(fbm.functionMode).arg(fbm.controlMode)
+                       .arg(fbm.motionMode).arg(fbm.motionType)
+                       .arg(_stallWakes);
+        }
+        // 长期 stay/forbid：把结论直接写进日志，现场不用再猜
+        if (_stallWakes >= 2 && fbm.valid && fbm.controlMode == 6 && fbm.motionMode == 3
+            && (wnow - _stallWakeMs) >= 4000)
+        {
+            static qint64 s_lastForbidLogMs = 0;
+            if ((wnow - s_lastForbidLogMs) >= 10000)
+            {
+                s_lastForbidLogMs = wnow;
+                qWarning().noquote()
+                    << QStringLiteral("[Nav] 狗端持续 control=stay(6)/motion=forbid(3)、pitch=%1°："
+                                      "终端已重发移动模式%2次仍不执行。"
+                                      "pitch≈-13° 说明狗被放倒（趴下保持），需人工让它站起后再下发任务；"
+                                      "pitch≈0 说明站立但 MC 拒绝 SDK 运动指令（查遥控器锁/双控抢权）")
+                           .arg(pitchDeg, 0, 'f', 1)
+                           .arg(_stallWakes);
+            }
         }
     }
     else
     {
         _stallMs = 0;
+        _wakeStage = 0;
     }
 }
 
