@@ -36,10 +36,14 @@ public:
     // 转向律：腿足平台"原地转向"是最大的打滑源（实测里程计单帧跳 1~2m），
     // 所以默认走 PurePursuit —— 不停车、边走边转、连续曲率跟踪。
     // AlignThenGo 保留用于回归对比。
+    // SimpleLeg（2026-12-04）：用户口径的"简单版"——段首原地转正，然后
+    // 只锁段方向直走。不做前视、不做横距修正、不做侧滑角β、不做横距积分，
+    // 横距精度全靠"对准准不准"，10m 段 2° 残差 ≈ 0.35m。
     enum SteeringMode
     {
         Steering_AlignThenGo = 0,
-        Steering_PurePursuit = 1
+        Steering_PurePursuit = 1,
+        Steering_SimpleLeg   = 2
     };
 
     struct Params
@@ -57,6 +61,9 @@ public:
         double alignSlowBandRad;
         double alignSlowMaxTurnRate;
         double kpHoldYaw;             // 直行中航向保持增益
+        // 简单版的航向延迟补偿时间常数（秒）：控制用 yaw + 转速×该值。
+        // 12-04 实测撤舵后仍冲过目标 37°（≈0.9s 滞后），取 0.70。
+        double ctrlLeadSec;
         double kpVel;                 // 速度闭环P增益（输出 m/s 修正）
         double maxTurnRate;           // 最大转向角速度 rad/s
         double maxLinearSpeed;        // 最大线速度 m/s（终端上限）
@@ -149,7 +156,7 @@ public:
         double maxDecel;              // 最大减速度 m/s²（默认 2.0，收油比加速快）
 
         // ---- Pure Pursuit 转向律 ----
-        SteeringMode steeringMode;    // 0=AlignThenGo(旧) 1=PurePursuit(默认)
+        SteeringMode steeringMode;    // 0=AlignThenGo 1=PurePursuit 2=SimpleLeg
         double ppLookaheadMin;        // 前视距离下限 m（必须 > 到达半径，否则曲率病态）
         double ppLookaheadMax;        // 前视距离上限 m
         double ppYawDamp;             // 转向阻尼（乘 yawRate），抑制左右摆头极限环
@@ -250,6 +257,7 @@ public:
             , alignSlowBandRad(25.0 * 3.14159265358979323846 / 180.0)
             , alignSlowMaxTurnRate(0.4)
             , kpHoldYaw(1.0)
+            , ctrlLeadSec(0.70)
             , kpVel(0.2)
             , maxTurnRate(1.2)
             , maxLinearSpeed(0.8)
@@ -482,7 +490,22 @@ private:
     // 段内控制：对准（陀螺 P+D）→ 直行（开环速度 + 横距慢修正）
     void updateLeg(double localX, double localY, double yaw, double yawRate,
                    double dist, double &vDes, double &turnRate, qint64 now);
-    double _legHeading = 0.0;      // 本段方向（局部系，进入段时锁定）
+    // 简单版段控制器：段首原地转正 → 只锁段方向直走 → 近点收油停车。
+    // 不用前视点、不用横距、不用 β、不用横距积分，也不吃外层的自旋阻尼。
+    void updateLegSimple(double localX, double localY, double yaw, double yawRate,
+                         double dist, double &vDes, double &turnRate, qint64 now);
+    bool _simpleLegActive = false;   // 本次控制拍是否由简单版产出（用于跳过自旋阻尼）
+    qint64 _simpleLogMs = 0;         // 简单版诊断日志节流
+    qint64 _simpleAlignMs = 0;       // 本次对准起始时刻
+    bool _simpleAlignLogged = false;
+    // 简单版的角速度估计：状态包陀螺只有 1Hz，做不了 D 项和前瞻。
+    // 用差分航向自己算（0.25s 窗口 + 一阶滤波），只给简单版用。
+    double _simpleRateYaw = 0.0;
+    qint64 _simpleRateMs = 0;
+    double _simpleRateF = 0.0;           // rad/s，顺时针为正
+    qint64 _simpleKickMs = 0;            // 转不动的"起转踢"节流
+    // 本段方向（局部系，进入段时锁定）
+    double _legHeading = 0.0;
     // 偏航角 β = 实测航迹角 − 体轴航向。狗体步态左右不对称、天线与体轴不平行、
     // 地面倾斜都会产生常值 β：只发前进时狗会斜着走，段内越走越偏，看起来就是
     // "对准了却走不直/绕圈"。补偿方式：把体轴目标故意偏 −β，让实际前进方向

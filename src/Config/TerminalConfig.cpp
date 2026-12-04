@@ -257,6 +257,10 @@ bool TerminalConfig::load(const QString &iniPath)
                                         * 3.14159265358979323846 / 180.0;
     navParams.alignSlowMaxTurnRate = s.value("Nav/AlignSlowMaxTurnRate", 0.4).toDouble();
     navParams.kpHoldYaw            = s.value("Nav/KpHoldYaw", 1.0).toDouble();
+    // 简单版(SteeringMode=2)的航向延迟补偿：控制用 yaw + yawRate×本值。
+    // 差分/状态反馈比狗体晚约 1s，对准时 40°/s 会冲过目标 37°（12-04 实测
+    // 89.7° 的段方向冲到 127.4°），补偿后控制器能提前收油。
+    navParams.ctrlLeadSec          = qBound(0.0, s.value("Nav/CtrlLeadSec", 0.70).toDouble(), 1.5);
     navParams.kpVel                = s.value("Nav/KpVel", 0.2).toDouble();
     navParams.maxTurnRate          = s.value("Nav/MaxTurnRate", 1.2).toDouble();
     // PP 专用转向角速度上限：与 MaxTurnRate 分开。MaxTurnRate 供原地对准/旋转
@@ -339,10 +343,13 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.maxAccel             = s.value("Nav/MaxAccel", 1.0).toDouble();
     navParams.maxDecel             = s.value("Nav/MaxDecel", 2.0).toDouble();
 
-    // ---- 转向律：1=PurePursuit（默认，边走边转，避免腿足原地打滑）0=AlignThenGo ----
-    navParams.steeringMode = (s.value("Nav/SteeringMode", 1).toInt() == 1)
-                                 ? Navigator::Steering_PurePursuit
-                                 : Navigator::Steering_AlignThenGo;
+    // ---- 转向律：2=SimpleLeg（段首转正→直走，简单版）1=PurePursuit 0=AlignThenGo ----
+    {
+        const int sm = s.value("Nav/SteeringMode", 2).toInt();
+        navParams.steeringMode = (sm == 2) ? Navigator::Steering_SimpleLeg
+                               : (sm == 1) ? Navigator::Steering_PurePursuit
+                                           : Navigator::Steering_AlignThenGo;
+    }
     navParams.ppLookaheadMin = s.value("Nav/PpLookaheadMin", 1.5).toDouble();
     navParams.ppLookaheadMax = s.value("Nav/PpLookaheadMax", 2.4).toDouble();
     navParams.ppLookaheadK   = s.value("Nav/PpLookaheadK", 0.70).toDouble();
@@ -697,7 +704,9 @@ QStringList TerminalConfig::dumpParams() const
            .arg(navParams.speedMode == Navigator::SpeedMode_Profile
                     ? QStringLiteral("profile") : QStringLiteral("cruise"))
            .arg(navParams.steeringMode == Navigator::Steering_PurePursuit
-                    ? QStringLiteral("purepursuit") : QStringLiteral("alignthengo"))
+                    ? QStringLiteral("purepursuit")
+                    : (navParams.steeringMode == Navigator::Steering_SimpleLeg
+                           ? QStringLiteral("simpleleg") : QStringLiteral("alignthengo")))
            .arg(navParams.maxTurnRate, 0, 'f', 2)
            .arg(navParams.maxLinearSpeed, 0, 'f', 2)
            .arg(navParams.arriveRadiusDefault, 0, 'f', 2)

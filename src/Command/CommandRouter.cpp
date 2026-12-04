@@ -176,16 +176,18 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
     // 服务端常下发 1.00m，会把终端 0.4 的默认盖掉，导致每次停在离末点 1m。
     // 按 Nav/ArriveRadiusMax 钳位（默认 0.5），服务端要更细可给 0.4~0.5。
     const double arriveMax = _cfg.navParams.arriveRadiusMax;
-    // 【2026-11-29 不再钳位服务端下发值】用户口径：服务端下发是啥就是啥。
-    // 原来超过 ArriveRadiusMax(0.5) 会被砍到 0.5 —— 这是终端单方面篡改下发值。
-    // 现在原样使用，只在超出精度预算时告警，由 UIEDC 侧决定要不要把
-    // arriveRadius 调到 0.3~0.4（路径误差预算 ≤1m）。
+    // 【2026-12-04 改回钳位】服务端固定下发 1.00m，而位姿还要按链路延迟做
+    // v·τ 外推 —— 12-04 17:42 现场：真值离终点还有 2.41m，终端已经报
+    // "剩余 0.949m 已到达" 停车，等于每段都差 2m 没走到。
+    // 精度预算 ≤1m，半径本身不能吃掉整个预算：按 ArriveRadiusMax(0.5) 钳位，
+    // 不改 UIEDC，最多在日志里提示。
     if (arriveMax > 0.0 && arriveRadius > arriveMax)
     {
         qWarning().noquote()
-            << QStringLiteral("[Nav] 服务端下发到达半径 %1m 超过 %2m：按原值执行"
-                              "（路径误差预算 ≤1m，建议把 UIEDC 的 arriveRadius 改到 0.3~0.4）")
+            << QStringLiteral("[Nav] 服务端到达半径 %1m > 终端上限 %2m：按 %2m 执行"
+                              "（否则会提前 1m 停车，路径误差直接吃掉整个预算）")
                    .arg(arriveRadius, 0, 'f', 2).arg(arriveMax, 0, 'f', 2);
+        arriveRadius = arriveMax;
     }
 
     // 地图坐标启用时服务器下发的是地图坐标，需反变换为狗局部坐标
@@ -371,16 +373,18 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
     // 服务端常下发 1.00m，会把终端 0.4 的默认盖掉，导致每次停在离末点 1m。
     // 按 Nav/ArriveRadiusMax 钳位（默认 0.5），服务端要更细可给 0.4~0.5。
     const double arriveMax = _cfg.navParams.arriveRadiusMax;
-    // 【2026-11-29 不再钳位服务端下发值】用户口径：服务端下发是啥就是啥。
-    // 原来超过 ArriveRadiusMax(0.5) 会被砍到 0.5 —— 这是终端单方面篡改下发值。
-    // 现在原样使用，只在超出精度预算时告警，由 UIEDC 侧决定要不要把
-    // arriveRadius 调到 0.3~0.4（路径误差预算 ≤1m）。
+    // 【2026-12-04 改回钳位】服务端固定下发 1.00m，而位姿还要按链路延迟做
+    // v·τ 外推 —— 12-04 17:42 现场：真值离终点还有 2.41m，终端已经报
+    // "剩余 0.949m 已到达" 停车，等于每段都差 2m 没走到。
+    // 精度预算 ≤1m，半径本身不能吃掉整个预算：按 ArriveRadiusMax(0.5) 钳位，
+    // 不改 UIEDC，最多在日志里提示。
     if (arriveMax > 0.0 && arriveRadius > arriveMax)
     {
         qWarning().noquote()
-            << QStringLiteral("[Nav] 服务端下发到达半径 %1m 超过 %2m：按原值执行"
-                              "（路径误差预算 ≤1m，建议把 UIEDC 的 arriveRadius 改到 0.3~0.4）")
+            << QStringLiteral("[Nav] 服务端到达半径 %1m > 终端上限 %2m：按 %2m 执行"
+                              "（否则会提前 1m 停车，路径误差直接吃掉整个预算）")
                    .arg(arriveRadius, 0, 'f', 2).arg(arriveMax, 0, 'f', 2);
+        arriveRadius = arriveMax;
     }
 
     // 地图坐标 → 狗局部坐标

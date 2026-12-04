@@ -392,7 +392,13 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
     // 偏差必须按"体轴目标"算，不能按段方向算：体轴目标 = 段方向 − β。
     // 现场"每 3m 又找一次方向"就是这个漏了 β —— β≈10° 时每个航点都判成
     // 偏差 10°>3°，于是每段都停车重对准，对完还是歪的，反复绕圈。
-    const double legTgt = _legHeading - (_params.legCrabComp ? _crabRad : 0.0);
+    // 【简单版不用 β】β 估计在现场已炸（实测 153°，采用 -2.4°），而且
+    // _crabRad 会被掺进对准目标 —— [LegAlign] 偏差从 23.0° 瞬间跳到 -92.7°
+    // 就是这样来的。简单版直接按段方向对准，不掺 β。
+    const double legTgt = _legHeading
+                          - ((_params.legCrabComp
+                              && _params.steeringMode != Steering_SimpleLeg)
+                                 ? _crabRad : 0.0);
     const double err = radStd(legTgt - yaw);
     _legNeedAlign = std::fabs(err) > _params.legAlignTolRad;
 
@@ -417,9 +423,242 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
 // 段方向只在进段时锁一次：位置是延迟真值，段内反复用它算方向就是 Pure
 // Pursuit 出错的原因。
 // ============================================================
+// ============================================================
+// 【简单版段控制器 2026-12-04】用户口径：段首把方向转正，然后直着走，到点停。
+//
+// 12-04 17:41 现场日志给出的三条硬数据：
+//  ① 航向在直行段每秒摆动 ±30°（110/117/144/139/81/95/128/110/72°），
+//     平均比段方向（≈90°）偏 +20°，6.5m 走下来横距就 1.8m —— 就是"兜圈"。
+//     原因在输出级：SpinDampK=1.0 是"单位增益阻尼"，KpHoldYaw 只有 1.2，
+//     闭环平衡点被推到 |err|≈20~25°（1.2·err = 1.0·yawRate 才有输出），
+//     于是狗必须偏到 25° 才肯转，转过去又因 1s 延迟冲过头，形成极限环。
+//  ② 对准一次要 13.8s（86.7°→无），turnJoy 在 +0.55/−0.55 之间来回踢，
+//     方向锁在过冲后把输出锁成 0（只刹车不反打），越等越偏 —— "小碎步"。
+//  ③ 到达判定用 1.0s 速度外推的位姿 + arriveRadius=1.0m，
+//     在真值离终点还有 2.41m 时就报"剩余 0.949m 已到达"。
+//
+// 这一版只保留最必要的东西：
+//   ① 段首原地转正：刹车曲线 √(2a|err|)，上限 0.40rad/s，进 2.5° 且停转即完成；
+//   ② 直行：同一套刹车曲线，上限 0.35rad/s，1° 死区；
+//   ③ 航向用"差分航向 0.25s 窗口"算出的转速做 τ 前瞻（不用 1Hz 陀螺）；
+//   ④ 横距、侧滑角 β、横距积分、前视点全部不参与 —— 横距精度 = 对准精度
+//      （10m 段 2° ≈ 0.35m），不再"边走边纠"画弧。
+// ============================================================
+void Navigator::updateLegSimple(double localX, double localY, double yaw, double yawRate,
+                                double dist, double &vDes, double &turnRate, qint64 now)
+{
+    Q_UNUSED(yawRate);   // 简单版不用状态包陀螺（1Hz 太旧），角速度自己从差分算
+    if (!_legInit)
+    {
+        beginLeg(localX, localY, yaw);
+        _simpleAlignMs = 0;         // 新段：对准计时/日志从头算
+        _simpleAlignLogged = false;
+    }
+    // 【为什么必须做延迟补偿】12-04 真值（差分）实测对准过程：
+    //   17:41:45 yaw=26.2° → 46: 66.7 → 47: 103.4 → 48: 127.4（段方向 89.7°）
+    // 以 ~40°/s 转过目标 37° 才停 —— 控制看到"还没到"就一直转，因为反馈里
+    // 的 yaw 比狗体晚。位置早就在做 v·τ 外推，航向这一层是漏的。
+    //
+    // 角速度来源也很关键：状态包陀螺只有 1Hz（dt≈1006ms，读数最多 1s 旧），
+    // 拿它做 D 项和前瞻等于用 1s 前的转速判断现在该不该停 —— 老代码 ±40°
+    // 来回踢一大半是这个。这里改成用差分航向自己算转速：0.25s 窗口
+    // （差分 yaw 4~10Hz）+ 一阶滤波，只给简单版用。
+    const qint64 rateDtMs = now - _simpleRateMs;
+    if (rateDtMs > 1500)
+    {
+        _simpleRateYaw = yaw;        // 断流或首拍：重置参考，不拿旧值瞎补
+        _simpleRateMs = now;
+        _simpleRateF = 0.0;
+    }
+    else if (rateDtMs >= 250)
+    {
+        const double r = radStd(yaw - _simpleRateYaw) / (rateDtMs / 1000.0);
+        if (std::fabs(r) <= 2.0)     // >115°/s 视为差分跳变，不采信
+            _simpleRateF = (_simpleRateF == 0.0) ? r
+                                                 : (_simpleRateF * 0.55 + r * 0.45);
+        _simpleRateYaw = yaw;
+        _simpleRateMs = now;
+    }
+
+    const double leadRad = clamp(_params.ctrlLeadSec * _simpleRateF,
+                                 -60.0 * PI / 180.0, 60.0 * PI / 180.0);
+    _legCtlYaw = radStd(yaw + leadRad);
+    _legCtlYawValid = true;
+    _legYawPrevMs = now;
+
+    const double err = radStd(_legHeading - _legCtlYaw);   // >0 = 需要右转
+
+    // ---------- ① 段首原地转正 ----------
+    if (_legNeedAlign)
+    {
+        _phase = Phase_Align;
+        _alignCreepActive = true;    // 只保留微量前进维持 walk 步态
+        if (_simpleAlignMs == 0)
+        {
+            _simpleAlignMs = now;
+            _simpleAlignLogged = false;
+            _simpleKickMs = 0;
+        }
+        if (!_simpleAlignLogged)
+        {
+            _simpleAlignLogged = true;
+            qInfo().noquote() << QStringLiteral(
+                "[LegS] 段%1 原地转正：偏差 %2° → 段方向 %3°（简单版：无前视/无β/无横距）")
+                .arg(_pathIdx + 1)
+                .arg(err * kRad2Deg, 0, 'f', 1)
+                .arg(_legHeading * kRad2Deg, 0, 'f', 1);
+        }
+
+        // 转向用「刹车曲线」而不是固定 P 增益：想要的转速 = √(2·a·|偏差|)，
+        // a=0.15rad/s² 是保守的角减速度（含停转滞后）。偏差越小、转速越低，
+        // 到点前自然减速，不会像 ±0.55/±0.714 那样"满舵踢过去再反踢回来"。
+        // 分档上限只是别把大偏差当小偏差猛打，不再参与收敛。
+        // 1 单位 turnJoy ≈ 50°/s（实测 0.605→30°/s、0.785→40°/s）。
+        const double aerr = std::fabs(err);
+        double cap = 0.10;                                  // ≈5.7°/s
+        if (aerr >= (15.0 * PI / 180.0))
+            cap = 0.40;                                     // ≈23°/s
+        else if (aerr >= (4.0 * PI / 180.0))
+            cap = 0.22;                                     // ≈12.6°/s
+        double want = std::sqrt(2.0 * 0.15 * aerr);
+        want = qMin(want, cap);
+        if (aerr > (3.0 * PI / 180.0))
+            want = qMax(want, 0.10);      // 腿足起步死区：不给够力原地不走
+        double tr = (err >= 0.0) ? want : -want;
+        if (aerr < (0.6 * PI / 180.0))
+            tr = 0.0;
+
+        // 【起转】腿足静止摩擦大，P 律算出来的 0.1~0.2rad/s 可能推不动：
+        // 12-04 现场转向前 2.2s 狗完全不动（位置 0.03m、角速度 -1.7°/s）。
+        // 只在这一拍确实没转（转速 <3°/s）、偏差还大、且已经等了 1s 时，
+        // 把转速抬到 0.35rad/s 直到它真的转起来；一转起来这个分支就失效。
+        if (aerr > (10.0 * PI / 180.0)
+            && std::fabs(_simpleRateF) < (3.0 * PI / 180.0)
+            && (now - _simpleAlignMs) > 1000)
+        {
+            want = qMax(want, 0.35);
+            tr = (err >= 0.0) ? want : -want;
+            if ((now - _simpleKickMs) > 2000)
+            {
+                _simpleKickMs = now;
+                qInfo().noquote() << QStringLiteral(
+                    "[LegS] 段%1 转不动（转速 %2°/s）：转速抬到 0.35rad/s 起转")
+                    .arg(_pathIdx + 1)
+                    .arg(_simpleRateF * kRad2Deg, 0, 'f', 1);
+            }
+        }
+        vDes = (_params.rotateCreepHoldFwd > 0.0) ? _params.rotateCreepHoldFwd
+                                                 : _params.rotateCreepFwd;
+        turnRate = tr;
+
+        const bool inTol = aerr <= (2.5 * PI / 180.0);
+        const bool calm = std::fabs(_simpleRateF) <= (6.0 * PI / 180.0);
+        const bool timeout = (_params.alignStartTimeoutMs > 0)
+                             && ((now - _simpleAlignMs) > _params.alignStartTimeoutMs);
+        const bool forceGo = timeout && (std::fabs(err) <= (10.0 * PI / 180.0));
+        if ((inTol && calm) || forceGo)
+        {
+            _legNeedAlign = false;
+            _phase = Phase_Move;
+            _alignCreepActive = false;
+            vDes = 0.0;
+            turnRate = 0.0;
+            qInfo().noquote() << QStringLiteral("[LegS] 段%1 转正完成：残差 %2° 用时 %3s%4")
+                .arg(_pathIdx + 1)
+                .arg(err * kRad2Deg, 0, 'f', 1)
+                .arg((now - _simpleAlignMs) / 1000.0, 0, 'f', 1)
+                .arg(forceGo ? QStringLiteral("（超时放行）") : QString());
+            _simpleAlignMs = 0;
+        }
+        else if (timeout)
+        {
+            _simpleAlignMs = now;   // 残差 >10°：不放行，重新计时继续转
+            qWarning().noquote() << QStringLiteral(
+                "[LegS] 转正超时但残差 %1°（>10°）：继续对准").arg(err * kRad2Deg, 0, 'f', 1);
+        }
+        return;
+    }
+
+    // ---------- ② 直行：只锁段方向 ----------
+    _alignCreepActive = false;
+    _phase = Phase_Move;
+
+    // 速度：下发值；最后 1.5m 线性收到 0.7，0.45m 内停车（0.45 < arriveRadius 0.5）
+    double v = _maxSpeed;
+    const double slowBand = qMax(1.5, _params.legNearSlowM);
+    if (dist < slowBand)
+    {
+        const double k = clamp(dist / slowBand, 0.0, 1.0);
+        v = 0.70 + (_maxSpeed - 0.70) * k;
+    }
+    if (dist < 0.45)
+        v = 0.0;
+
+    // 航向：同一套刹车曲线，上限 0.35（≈20°/s）——高速 walk 步态狗自己会转
+    // （现场实测 ≈20°/s），上限压太低就压不住自旋，只能"偏 20°→停车重对准"，
+    // 又变成小碎步。小偏差时曲线自己给低转速，不会来回摆。
+    // 这是"单位增益阻尼"(SpinDampK=1.0)的反面：那个把闭环平衡点推到
+    // |err|≈20~25°（1.2·err = 1.0·yawRate 才有输出），狗只能"偏到 25° 才转"，
+    // 日志里 yaw 每秒 ±30° 就是这么来的。这里 1° 偏差也会给 1° 的修正。
+    const double aerr = std::fabs(err);
+    double want = std::sqrt(2.0 * 0.15 * aerr);
+    want = qMin(want, 0.35);
+    if (aerr > (2.0 * PI / 180.0))
+        want = qMax(want, 0.06);
+    double tr = (err >= 0.0) ? want : -want;
+    if (aerr < (1.0 * PI / 180.0))
+        tr = 0.0;
+
+    // 跑偏超过 20°：停车、回对准，绝不再"边走边纠"画弧
+    if (std::fabs(err) > (20.0 * PI / 180.0))
+    {
+        _legNeedAlign = true;
+        _simpleAlignMs = 0;
+        _simpleAlignLogged = false;
+        vDes = 0.0;
+        turnRate = 0.0;
+        qWarning().noquote() << QStringLiteral(
+            "[LegS] 航向偏差 %1° > 20°：停车转正（不走弧线）").arg(err * kRad2Deg, 0, 'f', 1);
+        return;
+    }
+    if (std::fabs(err) > (8.0 * PI / 180.0))
+        v = qMin(v, 0.50);   // 偏 8~20° 时限速，等航向收回来
+
+    vDes = qMax(0.0, v);
+    turnRate = tr;
+
+    // 1Hz 诊断：段方向 / 偏差 / 横距（只用于验收，不参与控制）
+    if ((now - _simpleLogMs) >= 1000)
+    {
+        _simpleLogMs = now;
+        const double sx = _targetX - _legStartX;
+        const double sy = _targetY - _legStartY;
+        const double segLen = std::hypot(sx, sy);
+        double cte = 0.0;
+        if (segLen > 0.30)
+            cte = ((localX - _legStartX) * (-sy) + (localY - _legStartY) * sx) / segLen;
+        qInfo().noquote() << QStringLiteral(
+            "[LegS] 段%1/%2 段方向%3° 航向偏差%4° 横距%5m 剩余%6m vDes=%7 turn=%8 gyro=%9°/s")
+            .arg(_pathIdx + 1).arg(_path.size())
+            .arg(_legHeading * kRad2Deg, 0, 'f', 1)
+            .arg(err * kRad2Deg, 0, 'f', 1)
+            .arg(cte, 0, 'f', 2)
+            .arg(dist, 0, 'f', 2)
+            .arg(vDes, 0, 'f', 2)
+            .arg(turnRate, 0, 'f', 3)
+            .arg(_simpleRateF * kRad2Deg, 0, 'f', 1);
+    }
+}
+
 void Navigator::updateLeg(double localX, double localY, double yaw, double yawRate,
                           double dist, double &vDes, double &turnRate, qint64 now)
 {
+    if (_params.steeringMode == Steering_SimpleLeg)
+    {
+        updateLegSimple(localX, localY, yaw, yawRate, dist, vDes, turnRate, now);
+        return;
+    }
+
     if (!_legInit)
         beginLeg(localX, localY, yaw);
 
@@ -1387,7 +1626,9 @@ void Navigator::update(double localX, double localY, double localYaw,
                 // 只在直线、速度够、位移够时采样；窗口内转向则丢弃（航迹角会被
                 // 圆弧平均掉）。航向取窗口中点，抵消 0.4s 内的真实转动。
                 // ============================================================
-                if (_params.legCrabComp && _phase == Phase_Move
+                if (_params.legCrabComp
+                    && _params.steeringMode != Steering_SimpleLeg   // 简单版不用 β
+                    && _phase == Phase_Move
                     && dV >= 0.18 && vNow >= 0.25
                     && std::fabs(yawRate) < (20.0 * PI / 180.0))
                 {
@@ -1747,7 +1988,9 @@ void Navigator::update(double localX, double localY, double localYaw,
             .arg(targetYaw * kRad2Deg, 0, 'f', 1)
             .arg(headingErr * kRad2Deg, 0, 'f', 1)
             .arg(_params.steeringMode == Steering_PurePursuit
-                     ? QStringLiteral("PP") : QStringLiteral("ATG"))
+                     ? QStringLiteral("PP")
+                     : (_params.steeringMode == Steering_SimpleLeg
+                            ? QStringLiteral("SIMPLE") : QStringLiteral("ATG")))
             .arg(static_cast<int>(_phase))
             .arg(bodyVx, 0, 'f', 2)
             .arg(yawRate * kRad2Deg, 0, 'f', 1)
@@ -1807,7 +2050,9 @@ void Navigator::update(double localX, double localY, double localYaw,
             .arg(_taskId)
             .arg(_pathMode ? "true" : "false")
             .arg(_params.pathLegMode ? "true" : "false")
-            .arg(_params.steeringMode == Steering_PurePursuit ? "PP" : "ATG")
+            .arg(_params.steeringMode == Steering_PurePursuit
+                     ? "PP"
+                     : (_params.steeringMode == Steering_SimpleLeg ? "SIMPLE" : "ATG"))
             .arg(_phase)
             .arg(_path.size());
     }
@@ -2217,7 +2462,12 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 因此阻尼必须是 turnRate += -K·yawRate（命令与当前转向相反）。
     // ============================================================
     const bool movingPhase = (_phase == Phase_Move || _phase == Phase_Idle);
-    if (movingPhase && _params.spinDampK > 0.0
+    // 简单版用「刹车曲线 + 差分转速前瞻」自己闭环，转向量按偏差连续给，
+    // 不再叠一层单位增益阻尼（那会把闭环平衡点推回 20~25°，
+    // 12-04 日志里直行段 ±30°/s 的蛇形就是它造成的）。
+    const bool simpleCtl = (_params.steeringMode == Steering_SimpleLeg
+                            && _pathMode && _params.pathLegMode);
+    if (movingPhase && !simpleCtl && _params.spinDampK > 0.0
         && std::fabs(yawRate) > (8.0 * PI / 180.0))
     {
         const double dampTurn = -_params.spinDampK * yawRate;
