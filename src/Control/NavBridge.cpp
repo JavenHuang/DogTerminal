@@ -188,8 +188,24 @@ void NavBridge::flushNavRemote()
         const auto &fb = _dog->feedback();
         const bool navActive = _navigator.isActive();
         const bool aligning = navActive && _navigator.isAligning();
+        // 【档位去抖 2026-12-04】只在对准持续 >1.5s 时才切慢速档。
+        // 现场 18:22 那跑 13 分钟切了 54 次档，18:33:08~19 的 11 秒里
+        // 慢/快/慢/快/慢/快 切了 6 次：每次切档狗都要重新进一次步态，
+        // 用户看到的"起步太慢、走起来总停"有一半是切档切出来的。
+        // 短对准（<1.5s，占多数）就不切，继续用配置档位。
+        if (aligning)
+        {
+            if (_alignGearSinceMs == 0)
+                _alignGearSinceMs = gnow;
+        }
+        else
+        {
+            _alignGearSinceMs = 0;
+        }
+        const bool gearSlow = aligning && (_alignGearSinceMs > 0)
+                              && ((gnow - _alignGearSinceMs) > 1500);
         // 对准/旋转阶段 → 强制慢速档 (0)；其他阶段 → 配置档位
-        const int desiredLv = aligning ? 0 : _cfg.dogSpeedLevel;
+        const int desiredLv = gearSlow ? 0 : _cfg.dogSpeedLevel;
 
         // 边沿检测：期望档位变化时立刻切档（不等 5s 自愈周期）
         if (_desiredGearLv != desiredLv)
@@ -200,7 +216,7 @@ void NavBridge::flushNavRemote()
                                                      : Zsibot::CMD_FAST_SPEED;
             _dog->sendCmd(lvCode);
             const char *lvNames[] = {"慢速", "中速", "快速"};
-            const char *reason = aligning ? "原地对准/旋转中（强制慢速）"
+            const char *reason = gearSlow ? "原地对准/旋转中（强制慢速）"
                                 : navActive ? "直行/校核阶段"
                                             : "导航空闲（回到配置档位）";
             qInfo().noquote()

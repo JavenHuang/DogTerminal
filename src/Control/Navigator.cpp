@@ -393,6 +393,10 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
     _legCtlYawValid = false;
     _legYawRateEst = 0.0;
     _legYawPrevMs = 0;
+    _simpleAlignOkN = 0;    // 新段：对准到位计数/越限计数清零
+    _simpleErrBigN = 0;
+    _simpleAlignDoneMs = 0;
+    _simpleRateF = 0.0;
     _legAlignSign = 0;
     _legSignHoldN = 0;
     _cteIntRad = 0.0;      // 换段清零：上一段的积分不能带进新方向
@@ -456,57 +460,70 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
 //     在真值离终点还有 2.41m 时就报"剩余 0.949m 已到达"。
 //
 // 这一版只保留最必要的东西：
-//   ① 段首原地转正：刹车曲线 √(2a|err|)，上限 0.40rad/s，进 2.5° 且停转即完成；
-//   ② 直行：同一套刹车曲线，上限 0.35rad/s，1° 死区；
-//   ③ 航向用"差分航向 0.25s 窗口"算出的转速做 τ 前瞻（不用 1Hz 陀螺）；
+//   ① 段首原地转正：刹车曲线 √(2a|err|)，上限 0.40rad/s，连续 2 拍到 3° 或 6° 内停转即完成；
+//   ② 直行：同一套刹车曲线，上限 0.35rad/s，3° 死区；
+//   ③ 航向用状态包陀螺做阻尼/前瞻，绝对航向先过 τ=0.7s 低通（差分 1Hz 台阶）；
 //   ④ 横距只折成 ≤12° 的航向偏置（等价于"稍微朝端点瞄一点"），不做前视点、
 //      不做 β、不做横距积分；横距不会被开环走飞，也不会画弧兜圈。
 // ============================================================
 void Navigator::updateLegSimple(double localX, double localY, double yaw, double yawRate,
                                 double dist, double &vDes, double &turnRate, qint64 now)
 {
-    Q_UNUSED(yawRate);   // 简单版不用状态包陀螺（1Hz 太旧），角速度自己从差分算
     if (!_legInit)
     {
         beginLeg(localX, localY, yaw);
         _simpleAlignMs = 0;         // 新段：对准计时/日志从头算
         _simpleAlignLogged = false;
     }
-    // 【为什么必须做延迟补偿】12-04 真值（差分）实测对准过程：
-    //   17:41:45 yaw=26.2° → 46: 66.7 → 47: 103.4 → 48: 127.4（段方向 89.7°）
-    // 以 ~40°/s 转过目标 37° 才停 —— 控制看到"还没到"就一直转，因为反馈里
-    // 的 yaw 比狗体晚。位置早就在做 v·τ 外推，航向这一层是漏的。
-    //
-    // 角速度来源也很关键：状态包陀螺只有 1Hz（dt≈1006ms，读数最多 1s 旧），
-    // 拿它做 D 项和前瞻等于用 1s 前的转速判断现在该不该停 —— 老代码 ±40°
-    // 来回踢一大半是这个。这里改成用差分航向自己算转速：0.25s 窗口
-    // （差分 yaw 4~10Hz）+ 一阶滤波，只给简单版用。
-    const qint64 rateDtMs = now - _simpleRateMs;
-    if (rateDtMs > 1500)
+    // ============================================================
+    // 【角速度来源 · 2026-12-04 18:22 现场改口径】
+    // 原实现用差分 yaw 的 0.25s 差分当转速。这份日志揭穿了它：差分是 8Hz 帧、
+    // 但内容只有 1Hz 真更新（70s 内 57 个新帧 + 34 个重复帧，平均 996ms 一帧），
+    // 0.25s 窗口一旦跨在台阶上就除出恒定假转速 —— 18:23:16~21 连续 5 秒
+    // yawRate=-41.2°/s、yaw 从 171.7° 被"带着"转到 -57.2°，对准段十几秒白烧。
+    // 状态包陀螺虽然也是 1Hz 采样，但它是"速率"量：日志里 -41.2°/s 与 yaw 每秒
+    // 变化 -41.2° 完全吻合，保持 1 秒仍然有效，做阻尼/前瞻比台阶差分稳得多。
+    // ============================================================
+    double gz = yawRate;
+    if (!std::isfinite(gz))
+        gz = 0.0;
+    gz = clamp(gz, -1.2, 1.2);
+
+    // ============================================================
+    // 【控制航向做一阶低通，时间常数 = CtrlLeadSec】
+    // 差分航向单帧会跳 30~60°（步态摆动 + 双天线安装点不在旋转中心 + 1Hz 采样），
+    // 直接拿它闭环＝每秒追一次台阶，现场就是"原地左右拧 + 走起来总停"。
+    // τ=0.7s 的 EMA 把 1Hz 台阶压到原幅度 ~20%（±30° → ±6°），
+    // 而恒速转动带来的 0.7s 滞后由下面的前瞻原样补回来，净滞后≈0。
+    // 陀螺转速同样过 0.4s 低通：步态摆动让 yawRate 每步都在 ±20°/s 上跳，
+    // 直接做阻尼/前瞻等于把步态噪声换成舵量（"走不直"的一半）。
+    // ============================================================
+    double dtS = (_simpleSlewMs > 0) ? (now - _simpleSlewMs) / 1000.0 : 0.05;
+    if (dtS <= 0.0 || dtS > 0.50)
+        dtS = 0.05;
+    _simpleSlewMs = now;
+
+    const double aR = dtS / (0.40 + dtS);
+    _simpleRateF += (gz - _simpleRateF) * aR;
+
+    if (!_legCtlYawValid)
     {
-        _simpleRateYaw = yaw;        // 断流或首拍：重置参考，不拿旧值瞎补
-        _simpleRateMs = now;
-        _simpleRateF = 0.0;
+        _legCtlYaw = yaw;
+        _legCtlYawValid = true;
     }
-    else if (rateDtMs >= 250)
     {
-        const double r = radStd(yaw - _simpleRateYaw) / (rateDtMs / 1000.0);
-        if (std::fabs(r) <= 2.0)     // >115°/s 视为差分跳变，不采信
-            _simpleRateF = (_simpleRateF == 0.0) ? r
-                                                 : (_simpleRateF * 0.55 + r * 0.45);
-        _simpleRateYaw = yaw;
-        _simpleRateMs = now;
+        const double tau = qMax(0.25, _params.ctrlLeadSec);
+        const double a = dtS / (tau + dtS);
+        _legCtlYaw = radStd(_legCtlYaw + radStd(yaw - _legCtlYaw) * a);
     }
 
-    // 转速小到噪声量级（<1.5°/s）时不给前瞻：18:13 这跑直行段
-    // 差分转速在 ±7°/s 上抖，0.7s 前瞻会把噪声放大成 ±5° 的假航向误差，
-    // 控制器跟着抖 —— 直行段 yaw 每秒摆动 ±10° 有一半是这么来的。
+    // 前瞻只用可信转速（>1.5°/s）：噪声量级的转速外推会把 0.7s 放大成假误差
     const double rateForLead =
         (std::fabs(_simpleRateF) > (1.5 * PI / 180.0)) ? _simpleRateF : 0.0;
     const double leadRad = clamp(_params.ctrlLeadSec * rateForLead,
-                                 -60.0 * PI / 180.0, 60.0 * PI / 180.0);
-    _legCtlYaw = radStd(yaw + leadRad);
-    _legCtlYawValid = true;
+                                 -45.0 * PI / 180.0, 45.0 * PI / 180.0);
+    // 带前瞻的控制航向（用于算偏差）；不带前瞻的 _legCtlYaw 只用于判"真跑歪了"
+    const double ctlYaw = radStd(_legCtlYaw + leadRad);
     _legYawPrevMs = now;
 
     // ============================================================
@@ -530,9 +547,9 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     const double cteBias = clamp(-std::atan2(cteNow, qMax(dist, 1.0)),
                                  -12.0 * PI / 180.0, 12.0 * PI / 180.0);
 
-    const double err = radStd(_legHeading + cteBias - _legCtlYaw);   // >0 = 需要右转
+    const double err = radStd(_legHeading + cteBias - ctlYaw);   // >0 = 需要右转
     // 纯段方向的偏差：只用来判"是不是真的跑歪了要停车重转"。
-    // 用带偏置的 err 判会被 cte 偏置顶过门限，反而变成没必要的停车。
+    // 用带偏置/带前瞻的 err 判会被顶过门限，反而变成没必要的停车。
     const double errBody = radStd(_legHeading - _legCtlYaw);
     // ---------- ① 段首原地转正 ----------
     if (_legNeedAlign)
@@ -584,7 +601,8 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         // 其中 4s 全耗在这个起步死区里。
         const bool stuckStart = (aerr > (10.0 * PI / 180.0))
                                 && (std::fabs(_simpleRateF) < (3.0 * PI / 180.0))
-                                && ((now - _simpleAlignMs) > 1000);
+                                && ((now - _simpleAlignMs) > 1000)
+                                && ((now - _simpleAlignMs) < 6000);   // 只在起步段抬油
         if (stuckStart)
         {
             want = qMax(want, 0.35);
@@ -601,20 +619,39 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         vDes = stuckStart ? 0.45
                           : ((_params.rotateCreepHoldFwd > 0.0)
                                  ? _params.rotateCreepHoldFwd : _params.rotateCreepFwd);
+        // 【起步就地抬油 2026-12-04】腿足从静止进 walk 有 2~4s 死区，只给 0.22
+        // 的 creep 常常推不进去（日志里"转不动（转速 0.0°/s）"连刷 9 次）。
+        // 大偏差对准的前 3 秒直接给 0.40，把步态先踩起来；转起来后自然回落。
+        if (aerr > (15.0 * PI / 180.0) && (now - _simpleAlignMs) < 3000)
+            vDes = 0.40;
+        // 快到位且还在同向转：先给反向刹车，别让 1Hz 的陀螺残值把狗带过头
+        if (aerr < (8.0 * PI / 180.0) && std::fabs(_simpleRateF) > (6.0 * PI / 180.0)
+            && ((err > 0.0) == (_simpleRateF < 0.0)))
+            tr = (_simpleRateF > 0.0) ? -0.15 : 0.15;
         turnRate = tr;
 
-        const bool inTol = aerr <= (2.5 * PI / 180.0);
-        const bool calm = std::fabs(_simpleRateF) <= (6.0 * PI / 180.0);
+        const bool inTol = aerr <= (3.0 * PI / 180.0);
+        const bool calm = std::fabs(_simpleRateF) <= (8.0 * PI / 180.0);
+        if (inTol && calm)
+            ++_simpleAlignOkN;
+        else
+            _simpleAlignOkN = 0;
         const bool timeout = (_params.alignStartTimeoutMs > 0)
                              && ((now - _simpleAlignMs) > _params.alignStartTimeoutMs);
+        // 残差 ≤6° 且基本停转也认（1Hz 反馈下卡 3° 容易永远蹭不进去）
+        const bool closeEnough = aerr <= (6.0 * PI / 180.0)
+                                 && std::fabs(_simpleRateF) <= (4.0 * PI / 180.0);
         const bool forceGo = timeout && (std::fabs(err) <= (10.0 * PI / 180.0));
-        if ((inTol && calm) || forceGo)
+        if ((_simpleAlignOkN >= 2) || closeEnough || forceGo)
         {
             _legNeedAlign = false;
             _phase = Phase_Move;
             _alignCreepActive = false;
+            _simpleAlignDoneMs = now;   // 停车重转冷却计时起点
+            _simpleErrBigN = 0;
             vDes = 0.0;
             turnRate = 0.0;
+            _simpleAlignOkN = 0;
             qInfo().noquote() << QStringLiteral("[LegS] 段%1 转正完成：残差 %2° 用时 %3s%4")
                 .arg(_pathIdx + 1)
                 .arg(err * kRad2Deg, 0, 'f', 1)
@@ -673,30 +710,44 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     const double aerr = std::fabs(err);
     double want = std::sqrt(2.0 * 0.15 * aerr);
     want = qMin(want, 0.35);
-    if (aerr > (2.0 * PI / 180.0))
+    if (aerr > (3.0 * PI / 180.0))
         want = qMax(want, 0.06);
+    if (aerr < (6.0 * PI / 180.0))
+        want = qMin(want, 0.10);            // 小偏差只轻修，别把噪声换成舵量
     double tr = (err >= 0.0) ? want : -want;
-    tr -= 0.30 * _simpleRateF;              // 同一个阻尼：压掉 ±10° 的左右摆
+    tr -= 0.30 * _simpleRateF;              // 同一个阻尼：压掉左右摆
     tr = clamp(tr, -0.40, 0.40);
-    if (aerr < (1.0 * PI / 180.0))
+    // 死区 3°：航向真值 1Hz、步态摆动 ±6°，再往下修就是在追噪声
+    if (aerr < (3.0 * PI / 180.0))
         tr = 0.0;
 
-    // 跑偏超过 30°（按纯段方向算）：停车、回对准，绝不在高速下画弧。
-    // 门限从 20° 放到 30°：18:13 这跑 30s 内触发了 2 次"停车转正"，
-    // 每次 4s —— 用户看到的"小碎步"就是这个。
-    if (std::fabs(errBody) > (30.0 * PI / 180.0))
+    // 【停车重转判据 2026-12-04 18:22】门限 30°→35°，且要求连续 3 拍（150ms）
+    // 都在门限外、且距上次转正完成已过 4s 才允许停。
+    // 原因：差分航向 1Hz + 步态摆动，单拍就能甩出 40°，原来一帧越限就"停车转正"，
+    // 这台狗 30s 的段能被打断 5 次，用户看到的就是"走起来总停 / 小碎步"。
+    const bool bigErr = std::fabs(errBody) > (35.0 * PI / 180.0);
+    if (bigErr)
+        ++_simpleErrBigN;
+    else
+        _simpleErrBigN = 0;
+    const bool cooldownOk = (_simpleAlignDoneMs == 0)
+                            || ((now - _simpleAlignDoneMs) > 4000);
+    if (bigErr && _simpleErrBigN >= 3 && cooldownOk)
     {
         _legNeedAlign = true;
         _simpleAlignMs = 0;
         _simpleAlignLogged = false;
+        _simpleAlignOkN = 0;
+        _simpleErrBigN = 0;
         vDes = 0.0;
         turnRate = 0.0;
         qWarning().noquote() << QStringLiteral(
-            "[LegS] 航向偏差 %1° > 30°：停车转正（不走弧线）").arg(errBody * kRad2Deg, 0, 'f', 1);
+            "[LegS] 航向偏差 %1° 连续 3 拍 > 35°：停车转正（不走弧线）")
+            .arg(errBody * kRad2Deg, 0, 'f', 1);
         return;
     }
     if (std::fabs(errBody) > (15.0 * PI / 180.0))
-        v = qMin(v, 0.50);   // 偏 15~30° 时限速，等航向收回来
+        v = qMin(v, 0.45);   // 偏 15~35° 时限速但不停车，让转向边收边走
 
     vDes = qMax(0.0, v);
     turnRate = tr;
@@ -1129,7 +1180,10 @@ void Navigator::start(quint32 taskId, double localX, double localY,
                .arg(localX, 0, 'f', 2).arg(localY, 0, 'f', 2)
                .arg(_maxSpeed, 0, 'f', 2).arg(_arriveRadius, 0, 'f', 2)
                .arg(_timeoutMs).arg(_params.speedMode == SpeedMode_Cruise ? "Cruise" : "Profile")
-               .arg(_params.steeringMode == Steering_PurePursuit ? "PurePursuit" : "AlignThenGo");
+               .arg(_params.steeringMode == Steering_PurePursuit
+                     ? "PurePursuit"
+                     : (_params.steeringMode == Steering_SimpleLeg ? "SimpleLeg"
+                                                                   : "AlignThenGo"));
 }
 
 void Navigator::startRotate(quint32 taskId, double currentYaw, double angleRad,

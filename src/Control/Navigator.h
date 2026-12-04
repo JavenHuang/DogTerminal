@@ -498,11 +498,11 @@ private:
     qint64 _simpleLogMs = 0;         // 简单版诊断日志节流
     qint64 _simpleAlignMs = 0;       // 本次对准起始时刻
     bool _simpleAlignLogged = false;
-    // 简单版的角速度估计：状态包陀螺只有 1Hz，做不了 D 项和前瞻。
-    // 用差分航向自己算（0.25s 窗口 + 一阶滤波），只给简单版用。
-    double _simpleRateYaw = 0.0;
-    qint64 _simpleRateMs = 0;
-    double _simpleRateF = 0.0;           // rad/s，顺时针为正
+    double _simpleRateF = 0.0;           // rad/s，顺时针为正（取状态包陀螺）
+    qint64 _simpleSlewMs = 0;            // 控制航向斜率限制的上拍时刻
+    int _simpleAlignOkN = 0;             // 对准到位连续拍数（滤 1Hz 台阶）
+    int _simpleErrBigN = 0;              // 直行段"偏差 >35°"连续拍数
+    qint64 _simpleAlignDoneMs = 0;       // 上次转正完成时刻（停车重转冷却）
     qint64 _simpleKickMs = 0;            // 转不动的"起转"节流
     qint64 _simpleAlignBeginMs = 0;      // 本次对准的累计起点（20s 硬止损用）
     // 本段方向（局部系，进入段时锁定）

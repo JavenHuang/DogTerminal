@@ -127,6 +127,7 @@ private:
     qint64 _wakeStandMs = 0;
     int    _stallWakes = 0;      // 本次任务唤醒次数（日志用）
     qint64 _gearFixMs = 0;       // 档位自愈：上次补发切档命令的时刻
+    qint64 _alignGearSinceMs = 0; // 对准起始时刻：<1.5s 的短对准不切慢速档（去抖）
     // ---- 档位动态管理（2026-12-01）----
     // 原地对准/旋转阶段强制慢速档：快档满杆 3.2m/s 时 turnJoy 给 0.5 就已经是
     // 大角速度，现场转身太快导致打滑/过冲。进入 Phase_Align/Phase_Rotate 立刻
