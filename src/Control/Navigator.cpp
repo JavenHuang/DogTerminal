@@ -228,6 +228,14 @@ bool Navigator::advancePath(double localX, double localY, double localYaw, bool 
         return false;
 
     bool advanced = false;
+    // 【简单版过点闸门放宽到 1.2m】18:13 这跑：狗体走向比体轴偏 ~4°，
+    // 一段 10m 走下来横向偏了 1.4m；而 0.40/0.80 的过点判据要求"离点 0.8m 内"，
+    // 于是狗从终点旁边 1.4m 平行走过去，既不算过点也不算到达 —— 剩余距离
+    // 从 1.03m 一路涨到 6.16m，观感就是"绕着终点跑掉"。横向 1.2m 以内、
+    // 或沿段方向已经越过 2m，就认过点，宁可切角也不能跑飞。
+    const bool simpleLeg = (_params.steeringMode == Steering_SimpleLeg);
+    const double latGate = simpleLeg ? 1.20 : 0.80;
+    const double alongFree = simpleLeg ? 2.00 : 1e9;
     while (_pathIdx + 1 < _path.size())
     {
         const QPointF &cur = _path.at(_pathIdx);
@@ -247,9 +255,18 @@ bool Navigator::advancePath(double localX, double localY, double localYaw, bool 
             // 一路走远，位姿一跳回来又切下一代点 → 观感"走过终点又回头"。
             // 加 0.80m 闸门（> _passRadius 0.40，不影响正常短段切点）。
             const double passedGate = qMax(_passRadius, 0.80);
-            passed = (d <= passedGate)
-                     && (((localX - cur.x()) * segX
-                          + (localY - cur.y()) * segY) >= 0.0);
+            const double slSeg = std::hypot(segX, segY);
+            double alongSeg = 0.0;
+            double latSeg = 0.0;
+            if (slSeg > 1e-6)
+            {
+                alongSeg = ((localX - cur.x()) * segX + (localY - cur.y()) * segY) / slSeg;
+                latSeg = std::fabs(((localX - cur.x()) * (-segY)
+                                    + (localY - cur.y()) * segX) / slSeg);
+            }
+            passed = (d <= passedGate && alongSeg >= 0.0)
+                     || (alongSeg >= 0.0 && latSeg <= latGate)
+                     || (alongSeg >= alongFree);
         }
         else if (_path.size() >= 2)
         {
@@ -268,7 +285,8 @@ bool Navigator::advancePath(double localX, double localY, double localYaw, bool 
                                       + (localY - cur.y()) * sy0) / sl0;
                 const double lat = ((localX - cur.x()) * (-sy0)
                                     + (localY - cur.y()) * sx0) / sl0;
-                passed = (along >= 0.0) && (std::fabs(lat) <= 0.80);
+                passed = ((along >= 0.0) && (std::fabs(lat) <= latGate))
+                         || (along >= alongFree);
             }
         }
         if (!(d <= _passRadius || passed))
@@ -441,8 +459,8 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
 //   ① 段首原地转正：刹车曲线 √(2a|err|)，上限 0.40rad/s，进 2.5° 且停转即完成；
 //   ② 直行：同一套刹车曲线，上限 0.35rad/s，1° 死区；
 //   ③ 航向用"差分航向 0.25s 窗口"算出的转速做 τ 前瞻（不用 1Hz 陀螺）；
-//   ④ 横距、侧滑角 β、横距积分、前视点全部不参与 —— 横距精度 = 对准精度
-//      （10m 段 2° ≈ 0.35m），不再"边走边纠"画弧。
+//   ④ 横距只折成 ≤12° 的航向偏置（等价于"稍微朝端点瞄一点"），不做前视点、
+//      不做 β、不做横距积分；横距不会被开环走飞，也不会画弧兜圈。
 // ============================================================
 void Navigator::updateLegSimple(double localX, double localY, double yaw, double yawRate,
                                 double dist, double &vDes, double &turnRate, qint64 now)
@@ -480,14 +498,42 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         _simpleRateMs = now;
     }
 
-    const double leadRad = clamp(_params.ctrlLeadSec * _simpleRateF,
+    // 转速小到噪声量级（<1.5°/s）时不给前瞻：18:13 这跑直行段
+    // 差分转速在 ±7°/s 上抖，0.7s 前瞻会把噪声放大成 ±5° 的假航向误差，
+    // 控制器跟着抖 —— 直行段 yaw 每秒摆动 ±10° 有一半是这么来的。
+    const double rateForLead =
+        (std::fabs(_simpleRateF) > (1.5 * PI / 180.0)) ? _simpleRateF : 0.0;
+    const double leadRad = clamp(_params.ctrlLeadSec * rateForLead,
                                  -60.0 * PI / 180.0, 60.0 * PI / 180.0);
     _legCtlYaw = radStd(yaw + leadRad);
     _legCtlYawValid = true;
     _legYawPrevMs = now;
 
-    const double err = radStd(_legHeading - _legCtlYaw);   // >0 = 需要右转
+    // ============================================================
+    // 【横距闭环：只折成一个很小的航向偏置】2026-12-04 18:13 这跑的硬数据：
+    //   航向偏差全程在 ±10° 内、平均值≈0（控制环没问题），
+    //   但横距 -0.56 → -0.62 → -0.79 → -0.92 → -1.39 → -1.61m 单调放大。
+    // 说明"体轴朝向对、实际走向不对"：狗体实际走向比体轴偏 ≈4°
+    // （同一条日志里差分自己就报了「航向常值偏差 当前=-3.4° 累计均值=-3.2°」）。
+    // 只锁段方向是开环，这种常值偏置永远补不回来，只能看着横距一路涨。
+    // 修法保持简单：把"到段线的横向偏差"折成一个 ≤12° 的航向偏置
+    // —— 等价于"稍微朝着端点瞄一点"，不做前视点、不画弧、不积分。
+    // 偏置角随剩余距离收缩（atan(cte/dist)），越接近终点瞄得越准，
+    // 常值偏置造成的漂移在终点处收敛到 0，正好补掉差分那 3.5° 的航向零位漂移。
+    const double segDx = _targetX - _legStartX;
+    const double segDy = _targetY - _legStartY;
+    const double segLen = std::hypot(segDx, segDy);
+    double cteNow = 0.0;
+    if (segLen > 0.30)
+        cteNow = ((localX - _legStartX) * (-segDy) + (localY - _legStartY) * segDx)
+                 / segLen;
+    const double cteBias = clamp(-std::atan2(cteNow, qMax(dist, 1.0)),
+                                 -12.0 * PI / 180.0, 12.0 * PI / 180.0);
 
+    const double err = radStd(_legHeading + cteBias - _legCtlYaw);   // >0 = 需要右转
+    // 纯段方向的偏差：只用来判"是不是真的跑歪了要停车重转"。
+    // 用带偏置的 err 判会被 cte 偏置顶过门限，反而变成没必要的停车。
+    const double errBody = radStd(_legHeading - _legCtlYaw);
     // ---------- ① 段首原地转正 ----------
     if (_legNeedAlign)
     {
@@ -496,6 +542,7 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         if (_simpleAlignMs == 0)
         {
             _simpleAlignMs = now;
+            _simpleAlignBeginMs = now;   // 累计止损用的起点（不被超时重置）
             _simpleAlignLogged = false;
             _simpleKickMs = 0;
         }
@@ -503,7 +550,7 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         {
             _simpleAlignLogged = true;
             qInfo().noquote() << QStringLiteral(
-                "[LegS] 段%1 原地转正：偏差 %2° → 段方向 %3°（简单版：无前视/无β/无横距）")
+                "[LegS] 段%1 原地转正：偏差 %2° → 段方向 %3°（无前视/无β，横距只折 ≤12° 偏置）")
                 .arg(_pathIdx + 1)
                 .arg(err * kRad2Deg, 0, 'f', 1)
                 .arg(_legHeading * kRad2Deg, 0, 'f', 1);
@@ -525,16 +572,20 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         if (aerr > (3.0 * PI / 180.0))
             want = qMax(want, 0.10);      // 腿足起步死区：不给够力原地不走
         double tr = (err >= 0.0) ? want : -want;
+        tr -= 0.30 * _simpleRateF;          // 阻尼：正在转就少给点，别冲过头
+        tr = clamp(tr, -0.45, 0.45);
         if (aerr < (0.6 * PI / 180.0))
             tr = 0.0;
 
-        // 【起转】腿足静止摩擦大，P 律算出来的 0.1~0.2rad/s 可能推不动：
-        // 12-04 现场转向前 2.2s 狗完全不动（位置 0.03m、角速度 -1.7°/s）。
-        // 只在这一拍确实没转（转速 <3°/s）、偏差还大、且已经等了 1s 时，
-        // 把转速抬到 0.35rad/s 直到它真的转起来；一转起来这个分支就失效。
-        if (aerr > (10.0 * PI / 180.0)
-            && std::fabs(_simpleRateF) < (3.0 * PI / 180.0)
-            && (now - _simpleAlignMs) > 1000)
+        // 【起转】腿足静止摩擦大，P 律算出来的 0.1~0.2rad/s 推不动：
+        // 12-04 两次现场都是"指令已发 2~4s、狗一动不动"（位置 0.03m、
+        // 角速度 -1.7°/s），进 walk 之后才开始转。这里把转速和前进量一起抬，
+        // 一转起来（转速 >3°/s）分支立刻失效。18:13 这跑对准用了 8.9s，
+        // 其中 4s 全耗在这个起步死区里。
+        const bool stuckStart = (aerr > (10.0 * PI / 180.0))
+                                && (std::fabs(_simpleRateF) < (3.0 * PI / 180.0))
+                                && ((now - _simpleAlignMs) > 1000);
+        if (stuckStart)
         {
             want = qMax(want, 0.35);
             tr = (err >= 0.0) ? want : -want;
@@ -542,13 +593,14 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
             {
                 _simpleKickMs = now;
                 qInfo().noquote() << QStringLiteral(
-                    "[LegS] 段%1 转不动（转速 %2°/s）：转速抬到 0.35rad/s 起转")
+                    "[LegS] 段%1 转不动（转速 %2°/s）：转速/前进一起抬，破起步死区")
                     .arg(_pathIdx + 1)
                     .arg(_simpleRateF * kRad2Deg, 0, 'f', 1);
             }
         }
-        vDes = (_params.rotateCreepHoldFwd > 0.0) ? _params.rotateCreepHoldFwd
-                                                 : _params.rotateCreepFwd;
+        vDes = stuckStart ? 0.45
+                          : ((_params.rotateCreepHoldFwd > 0.0)
+                                 ? _params.rotateCreepHoldFwd : _params.rotateCreepFwd);
         turnRate = tr;
 
         const bool inTol = aerr <= (2.5 * PI / 180.0);
@@ -575,6 +627,24 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
             _simpleAlignMs = now;   // 残差 >10°：不放行，重新计时继续转
             qWarning().noquote() << QStringLiteral(
                 "[LegS] 转正超时但残差 %1°（>10°）：继续对准").arg(err * kRad2Deg, 0, 'f', 1);
+        }
+
+        // 【硬止损】对准累计超过 20s 还没转正：不许再往前蹭。
+        // 起转阶段会刻意给 0.45m/s 和 0.35rad/s，如果狗是真的转不动
+        // （被卡住/腿坏了），不设上限就会一路往前跑出去。
+        if (_legNeedAlign && (now - _simpleAlignBeginMs) > 20000)
+        {
+            vDes = 0.0;
+            turnRate = 0.0;
+            if ((now - _simpleKickMs) > 2000)
+            {
+                _simpleKickMs = now;
+                qWarning().noquote() << QStringLiteral(
+                    "[LegS] 段%1 对准累计 %2s 仍未转正（残差 %3°）：停车等待，不再前进")
+                    .arg(_pathIdx + 1)
+                    .arg((now - _simpleAlignBeginMs) / 1000.0, 0, 'f', 0)
+                    .arg(err * kRad2Deg, 0, 'f', 1);
+            }
         }
         return;
     }
@@ -606,11 +676,15 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     if (aerr > (2.0 * PI / 180.0))
         want = qMax(want, 0.06);
     double tr = (err >= 0.0) ? want : -want;
+    tr -= 0.30 * _simpleRateF;              // 同一个阻尼：压掉 ±10° 的左右摆
+    tr = clamp(tr, -0.40, 0.40);
     if (aerr < (1.0 * PI / 180.0))
         tr = 0.0;
 
-    // 跑偏超过 20°：停车、回对准，绝不再"边走边纠"画弧
-    if (std::fabs(err) > (20.0 * PI / 180.0))
+    // 跑偏超过 30°（按纯段方向算）：停车、回对准，绝不在高速下画弧。
+    // 门限从 20° 放到 30°：18:13 这跑 30s 内触发了 2 次"停车转正"，
+    // 每次 4s —— 用户看到的"小碎步"就是这个。
+    if (std::fabs(errBody) > (30.0 * PI / 180.0))
     {
         _legNeedAlign = true;
         _simpleAlignMs = 0;
@@ -618,11 +692,11 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         vDes = 0.0;
         turnRate = 0.0;
         qWarning().noquote() << QStringLiteral(
-            "[LegS] 航向偏差 %1° > 20°：停车转正（不走弧线）").arg(err * kRad2Deg, 0, 'f', 1);
+            "[LegS] 航向偏差 %1° > 30°：停车转正（不走弧线）").arg(errBody * kRad2Deg, 0, 'f', 1);
         return;
     }
-    if (std::fabs(err) > (8.0 * PI / 180.0))
-        v = qMin(v, 0.50);   // 偏 8~20° 时限速，等航向收回来
+    if (std::fabs(errBody) > (15.0 * PI / 180.0))
+        v = qMin(v, 0.50);   // 偏 15~30° 时限速，等航向收回来
 
     vDes = qMax(0.0, v);
     turnRate = tr;
@@ -631,18 +705,12 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     if ((now - _simpleLogMs) >= 1000)
     {
         _simpleLogMs = now;
-        const double sx = _targetX - _legStartX;
-        const double sy = _targetY - _legStartY;
-        const double segLen = std::hypot(sx, sy);
-        double cte = 0.0;
-        if (segLen > 0.30)
-            cte = ((localX - _legStartX) * (-sy) + (localY - _legStartY) * sx) / segLen;
         qInfo().noquote() << QStringLiteral(
             "[LegS] 段%1/%2 段方向%3° 航向偏差%4° 横距%5m 剩余%6m vDes=%7 turn=%8 gyro=%9°/s")
             .arg(_pathIdx + 1).arg(_path.size())
             .arg(_legHeading * kRad2Deg, 0, 'f', 1)
             .arg(err * kRad2Deg, 0, 'f', 1)
-            .arg(cte, 0, 'f', 2)
+            .arg(cteNow, 0, 'f', 2)
             .arg(dist, 0, 'f', 2)
             .arg(vDes, 0, 'f', 2)
             .arg(turnRate, 0, 'f', 3)
@@ -1886,15 +1954,41 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 时间窗，一旦真的走到 arriveRadius（例如 0.5m）就必须停下来，
     // 否则目标点跑到脚下后方位角病态，狗会在原地反复转圈直到超时。
     // ============================================================
-    if (isFinalPoint && (distJudge <= _arriveRadius || crossedTarget))
+    // ============================================================
+    // 【简单版的沿段到达】18:13 这跑现场：狗体走向比体轴偏 ~4°，10m 段横向
+    // 偏到 1.4m；末点半径只有 0.40m，狗从终点旁边 1.4m 平行走过去，
+    // 既不进半径也不算过点 —— 剩余距离 1.03 → 3.73 → 6.16m 一路涨，
+    // 观感就是"绕着终点跑掉"。半径判据在横向偏差 > 半径时天然失效，
+    // 这里补一条几何判据：沿段方向已越过末点、横向 ≤1.2m 即算到段末。
+    // ============================================================
+    bool overshootLeg = false;
+    if (_params.steeringMode == Steering_SimpleLeg && _pathMode && _legInit)
+    {
+        const double sxL = _targetX - _legStartX;
+        const double syL = _targetY - _legStartY;
+        const double lenL = std::hypot(sxL, syL);
+        if (lenL > 0.60)
+        {
+            const double along = ((localX - _legStartX) * sxL
+                                  + (localY - _legStartY) * syL) / lenL;
+            const double lat = std::fabs(((localX - _legStartX) * (-syL)
+                                          + (localY - _legStartY) * sxL) / lenL);
+            overshootLeg = (along >= lenL) && (lat <= 1.20);
+        }
+    }
+
+    if (isFinalPoint && (distJudge <= _arriveRadius || crossedTarget || overshootLeg))
     {
         finishHard(DogProtocol::MR_ARRIVED,
                    crossedTarget
                        ? QStringLiteral("线段穿过到达半径(%1m)，剩余 %2m，已停车")
                              .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
-                       : QStringLiteral("进入到达半径(%1m)，剩余 %2m（前瞻 %3m），已停车")
-                             .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
-                             .arg(leadM, 0, 'f', 2));
+                       : (overshootLeg
+                              ? QStringLiteral("沿段已越过末点（横向 ≤1.2m），剩余 %1m，已停车")
+                                    .arg(dist, 0, 'f', 3)
+                              : QStringLiteral("进入到达半径(%1m)，剩余 %2m（前瞻 %3m），已停车")
+                                    .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
+                                    .arg(leadM, 0, 'f', 2)));
         return;
     }
 

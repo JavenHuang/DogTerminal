@@ -503,7 +503,8 @@ private:
     double _simpleRateYaw = 0.0;
     qint64 _simpleRateMs = 0;
     double _simpleRateF = 0.0;           // rad/s，顺时针为正
-    qint64 _simpleKickMs = 0;            // 转不动的"起转踢"节流
+    qint64 _simpleKickMs = 0;            // 转不动的"起转"节流
+    qint64 _simpleAlignBeginMs = 0;      // 本次对准的累计起点（20s 硬止损用）
     // 本段方向（局部系，进入段时锁定）
     double _legHeading = 0.0;
     // 偏航角 β = 实测航迹角 − 体轴航向。狗体步态左右不对称、天线与体轴不平行、
