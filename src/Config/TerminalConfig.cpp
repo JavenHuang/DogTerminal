@@ -459,6 +459,7 @@ bool TerminalConfig::load(const QString &iniPath)
     // 默认开：启动静止窗口自动解"狗朝东时差分报多少"，把 YawOffsetDeg 算出来，
     // 现场只需把狗摆朝东，不用再手改 ini（安装角变了也能自己跟上）。
     rtkAutoYawOffset = s.value("Rtk/AutoYawOffset", true).toBool();
+    rtkCheckEastAtBoot = s.value("Rtk/CheckEastAtBoot", rtkAutoYawOffset).toBool();
 
     // ---- 融合位姿源与在线标定（第二阶段）----
     rtkUseForPose    = s.value("Rtk/UseForPose", true).toBool();

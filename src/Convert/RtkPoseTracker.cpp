@@ -135,6 +135,21 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
         }
         return;   // 标定完成前不产生任何位姿/融合/锚点，避免用错航向建参考
     }
+    // 【2026-12-04 定案：差分航向即狗体真值，取消启动标定】
+    // 现场确认：狗体实际朝向多少，差分就报多少，且每次重启读数一致 ——
+    // "狗朝东=0°"这个前提根本不存在，启动静止窗口算出来的偏置完全取决于
+    // 开机瞬间狗恰好在朝哪儿。18:42~18:43 三次启动分别标出 -70.8° / -76.4° /
+    // +27.5°，每次换一个朝向基准；18:43:53 那次还在跑动中重标，偏置一次跳
+    // 104°，地图原点跟着重建 → 位姿与 UIEDC 下发的路径不在同一个系里，
+    // 观感就是"越跑越不对"。现在 AutoYawOffset=false + YawOffsetDeg=0，
+    // 差分原值直通，不再有任何启动标定与东向假设。
+    else if (!_cfg.rtkAutoYawOffset && !_yawOffFixedLogged)
+    {
+        _yawOffFixedLogged = true;
+        qInfo().noquote() << QStringLiteral(
+            "[Rtk] 航向偏置固定 %1°（AutoYawOffset=false）：不做启动标定，直接用差分绝对航向")
+               .arg(_cfg.rtkYawOffsetDeg, 0, 'f', 1);
+    }
 
     // 【航向口径 2026-12-03 现场定案：差分原值直通，不取负、不镜像】
     // 差分/服务端地图同一口径：正东=0°、顺时针为正（南=90、西=180、北=270）。

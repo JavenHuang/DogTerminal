@@ -143,6 +143,7 @@ private:
 
     // ---- 航向偏置自动标定（启动一次：靠"狗朝东摆放"这一物理前提）----
     bool   _yawOffAutoLatched = false;
+    bool   _yawOffFixedLogged = false;   // 固定偏置模式只打一次口径日志
     double _yawOffAutoRad = 0.0;      // 锁定的偏置（rad，加在差分原值上）
     double _yawOffSinSum = 0.0;
     double _yawOffCosSum = 0.0;

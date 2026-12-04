@@ -690,7 +690,7 @@ bool MainController::resetMapReference(double localX, double localY, double loca
                     "[Map] 航向偏置自动标定生效：YawOffsetDeg=%1° · 当前航向=%2°（应≈0）")
                        .arg(_rtk->yawOffsetDeg(), 0, 'f', 1).arg(checkDeg, 0, 'f', 1);
         }
-        else if (std::fabs(checkDeg) > 10.0)
+        else if (_cfg.rtkCheckEastAtBoot && std::fabs(checkDeg) > 10.0)
         {
             qWarning().noquote() << QStringLiteral(
                 "[Map] 自检：建参考时航向=%1°（狗朝东应≈0°）。要么把狗摆正朝东，"
