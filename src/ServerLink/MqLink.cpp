@@ -280,7 +280,9 @@ void MqLink::onClientError()
     {
         const QString text = ch->errorString();
         if (!text.isEmpty())
-            what = QStringLiteral("AMQP错误 code=%1（%2）").arg(int(ch->error()), text);
+            what = QStringLiteral("AMQP错误 code=%1（%2）")
+                       .arg(int(ch->error()))
+                       .arg(text);
     }
     if (what.isEmpty())
         what = QStringLiteral("AMQP错误 code=%1").arg(int(_client ? _client->error() : -1));

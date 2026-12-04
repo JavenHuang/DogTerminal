@@ -425,8 +425,7 @@ void Navigator::updateLeg(double localX, double localY, double yaw, double yawRa
 
     // ---------- ⓪ 航向驯服 ----------
     // 控制律不用会跳的绝对航向：_legCtlYaw 单拍最多走 10°（20Hz 下 200°/s 上限，
-    // 远高于物理可能的转向速度，只挡数据跳变）；_legYawRateEst 由逐拍航向差分
-    // 得到，比状态包里的 yawRate 新鲜。
+    // 远高于物理可能的转向速度，只挡数据跳变）；角速度用狗体陀螺（见下方）。
     if (!_legCtlYawValid)
     {
         _legCtlYaw = yaw;
