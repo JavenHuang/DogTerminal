@@ -619,19 +619,23 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         // 到点前自然减速，不会像 ±0.55/±0.714 那样"满舵踢过去再反踢回来"。
         // 分档上限只是别把大偏差当小偏差猛打，不再参与收敛。
         // 1 单位 turnJoy ≈ 50°/s（实测 0.605→30°/s、0.785→40°/s）。
+        // 【12-04 17:28 实测】turnJoy 0.409 → 22.5°/s（≈55°/s 每单位），
+        // 而 tr 被下面那行 clamp 死在 ±0.45，等于转速上限只有 ~22°/s：
+        // 90° 要 6.1s、176° 要 7.8s，一趟下来对准吃掉 30% 时间。
+        // 转速现在由 10Hz 差分算、阻尼也准了，上限放到 0.85rad/s（≈0.77 杆 →40°/s）。
         const double aerr = std::fabs(err);
         double cap = 0.10;                                  // ≈5.7°/s
         if (aerr >= (15.0 * PI / 180.0))
-            cap = 0.55;                                     // ≈28°/s（慢速档下 0.40 只有 ~18°/s）
+            cap = 0.80;                                     // ≈40°/s
         else if (aerr >= (4.0 * PI / 180.0))
-            cap = 0.28;                                     // ≈15°/s
+            cap = 0.35;                                     // ≈18°/s
         double want = std::sqrt(2.0 * 0.15 * aerr);
         want = qMin(want, cap);
         if (aerr > (3.0 * PI / 180.0))
             want = qMax(want, 0.10);      // 腿足起步死区：不给够力原地不走
         double tr = (err >= 0.0) ? want : -want;
         tr -= 0.30 * _simpleRateF;          // 阻尼：正在转就少给点，别冲过头
-        tr = clamp(tr, -0.45, 0.45);
+        tr = clamp(tr, -0.85, 0.85);
         if (aerr < (0.6 * PI / 180.0))
             tr = 0.0;
 
@@ -741,6 +745,9 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     // 冲出终点 2.4m。改成物理刹车曲线 v = √(2·a·(d−0.30))，a=1.0m/s²：
     //   1.5m→1.55  1.0m→1.18  0.6m→0.77  0.4m→0.45  0.30m→0
     // 到点那一刻速度已经很低，滑行只剩 0.2~0.3m。
+    // 【12-04 17:28 校准】到点残差实测 0.195~0.399m（都在半径内、没有过冲），
+    // 说明这条曲线偏保守：a 从 1.0 提到 1.5，1.5m 内才明显收油，
+    // 10m 段省掉约 1s。若出现冲过终点，先把它调回 1.0。
     // 多段路径按"到终点"的距离收油（同 distJudge 的口径），不在中间点停车。
     // ============================================================
     double v = _maxSpeed;
@@ -749,9 +756,25 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         if (_pathMode && !_path.isEmpty())
             dToEnd = std::hypot(_path.last().x() - localX, _path.last().y() - localY);
         const double d = qMax(0.0, dToEnd - 0.30);
-        v = qMin(_maxSpeed, std::sqrt(2.0 * 1.0 * d));
+        v = qMin(_maxSpeed, std::sqrt(2.0 * 1.5 * d));
         if (dToEnd < 0.30)
             v = 0.0;
+    }
+
+    // ============================================================
+    // 【满杆实测地速 · 诊断】12-04 17:28 这跑：vDes=2.00、forwardJoy 已经打满 1.0，
+    // 差分实测地速只有 1.30~1.44m/s —— 终端这边再没有可加的余量了。
+    // FullStickMps=1.8 是标称值，狗端满杆到底给多少必须实测，这里 3s 打一条。
+    // ============================================================
+    if (v >= (0.98 * _maxSpeed) && _maxSpeed > 0.2 && (now - _simpleSatMs) > 3000)
+    {
+        _simpleSatMs = now;
+        qInfo().noquote() << QStringLiteral(
+            "[LegS] 满杆实测 %1m/s（请求 %2m/s，标称满杆 %3m/s，摇杆 %4）")
+            .arg(std::fabs(_vMeasMps), 0, 'f', 2)
+            .arg(v, 0, 'f', 2)
+            .arg(_params.fullStickMps, 0, 'f', 2)
+            .arg(qMin(1.0, v / qMax(0.2, _params.fullStickMps)), 0, 'f', 2);
     }
 
     // 航向：同一套刹车曲线，上限 0.35（≈20°/s）——高速 walk 步态狗自己会转

@@ -496,6 +496,7 @@ private:
                          double dist, double &vDes, double &turnRate, qint64 now);
     bool _simpleLegActive = false;   // 本次控制拍是否由简单版产出（用于跳过自旋阻尼）
     qint64 _simpleLogMs = 0;         // 简单版诊断日志节流
+    qint64 _simpleSatMs = 0;         // 满杆实测地速诊断节流
     qint64 _simpleAlignMs = 0;       // 本次对准起始时刻
     bool _simpleAlignLogged = false;
     double _simpleRateF = 0.0;           // rad/s，顺时针为正（优先用差分航向算，退回状态包陀螺）
