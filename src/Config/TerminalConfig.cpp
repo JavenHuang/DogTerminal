@@ -206,6 +206,7 @@ bool TerminalConfig::load(const QString &iniPath)
     poseDispAssist = s.value("Pose/DispHdgAssist", true).toBool();
     poseExternalYawRef = s.value("Pose/ExternalYawRef", true).toBool();
     poseExtRejectPersistN = qBound(0, s.value("Pose/ExtRejectPersistN", 6).toInt(), 100);
+    poseRawYawHold  = s.value("Pose/RawYawHoldOnJump", true).toBool();
     poseDispMinDist = s.value("Pose/DispHdgMinDist", 0.8).toDouble();
     poseDispMinSpeed = s.value("Pose/DispHdgMinSpeed", 0.12).toDouble();
     poseDispCorrectDeg = s.value("Pose/DispHdgCorrectDeg", 15.0).toDouble();

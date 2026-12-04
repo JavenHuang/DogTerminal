@@ -106,6 +106,12 @@ struct TerminalConfig
     // 与实际差几十度、headingErr 算出来≈0，狗满速自转也没人管（16:35 段）。
     // 0 = 关闭（回到"超门限一律丢弃"的旧行为）。
     int    poseExtRejectPersistN = 6;   // [Pose] ExtRejectPersistN（默认 6 帧 ≈ 1.6s）
+    // 【raw yaw 单帧物理上限 · 2026-12-04】差分升到 10Hz 后，raw 航向仍会偶发
+    // 单帧跳 50~170°（当晚 8 分钟 10 次，且陀螺同期只转 1~8°、"同号=否"）。
+    // 这种帧原来只告警、照旧推进，等于把整条航向链平移 170°，导航立刻满舵乱走
+    // （18:07 那跑"跑飞"就是它）。true = 超过物理上限的这一帧丢掉、沿用陀螺推进，
+    // 连续 3 帧同号超限则认作真实转向放行。
+    bool   poseRawYawHold = true;       // [Pose] RawYawHoldOnJump（默认 true）
     double poseDispMinDist;     // 直线位移窗口长度（m）
     double poseDispMinSpeed;    // 进入窗口的最小速度（m/s）
     double poseDispCorrectDeg;  // 轻度修正门限（度）

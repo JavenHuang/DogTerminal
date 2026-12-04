@@ -2123,7 +2123,12 @@ void Navigator::update(double localX, double localY, double localYaw,
                                   + (localY - _legStartY) * syL) / lenL;
             const double lat = std::fabs(((localX - _legStartX) * (-syL)
                                           + (localY - _legStartY) * sxL) / lenL);
-            overshootLeg = (along >= lenL) && (lat <= 1.20);
+            // 【2026-12-04】原来只卡横向、没卡"越过多少"：18:07:13 那跑狗已经
+            // 冲出去 5.359m、横向仍在 1.2m 内，照样被判到达，任务提前收工，
+            // 下一个任务又从这个偏出 5m 的位置起算 → 观感就是"跑飞、和路线无关"。
+            // 越过量必须有上限，超过 1.5m 不算到达，让它继续朝点收敛。
+            const double overrun = along - lenL;
+            overshootLeg = (along >= lenL) && (overrun <= 1.50) && (lat <= 1.20);
         }
     }
 
