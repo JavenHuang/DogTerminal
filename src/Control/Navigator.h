@@ -498,8 +498,16 @@ private:
     qint64 _simpleLogMs = 0;         // 简单版诊断日志节流
     qint64 _simpleAlignMs = 0;       // 本次对准起始时刻
     bool _simpleAlignLogged = false;
-    double _simpleRateF = 0.0;           // rad/s，顺时针为正（取状态包陀螺）
+    double _simpleRateF = 0.0;           // rad/s，顺时针为正（优先用差分航向算，退回状态包陀螺）
     qint64 _simpleSlewMs = 0;            // 控制航向斜率限制的上拍时刻
+    // 【差分 10Hz 转速】状态包陀螺仍只有 1Hz，拿它做阻尼/判"停转了"永远是上一秒的
+    // 均值。差分航向现在 10Hz，用最近 ~0.25s 的两帧差分算真转速；样本不够时退回陀螺。
+    static const int kYawHistN = 16;
+    qint64 _yawHistMs[kYawHistN] = {0};
+    double _yawHistYaw[kYawHistN] = {0.0};
+    int    _yawHistHead = 0;             // 下一个写入位
+    int    _yawHistCount = 0;
+    double _yawHistLast = 1e9;           // 上次入样的航向（重复帧不入样）
     int _simpleAlignOkN = 0;             // 对准到位连续拍数（滤 1Hz 台阶）
     int _simpleErrBigN = 0;              // 直行段"偏差 >35°"连续拍数
     qint64 _simpleAlignDoneMs = 0;       // 上次转正完成时刻（停车重转冷却）

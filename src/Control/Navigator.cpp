@@ -397,6 +397,8 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
     _simpleErrBigN = 0;
     _simpleAlignDoneMs = 0;
     _simpleRateF = 0.0;
+    _yawHistCount = 0;      // 新段：差分航向转速的样本窗口从零开始（防止跨段拿旧样本）
+    _yawHistLast = 1e9;
     _legAlignSign = 0;
     _legSignHoldN = 0;
     _cteIntRad = 0.0;      // 换段清零：上一段的积分不能带进新方向
@@ -496,16 +498,54 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     // 直接拿它闭环＝每秒追一次台阶，现场就是"原地左右拧 + 走起来总停"。
     // τ=0.7s 的 EMA 把 1Hz 台阶压到原幅度 ~20%（±30° → ±6°），
     // 而恒速转动带来的 0.7s 滞后由下面的前瞻原样补回来，净滞后≈0。
-    // 陀螺转速同样过 0.4s 低通：步态摆动让 yawRate 每步都在 ±20°/s 上跳，
-    // 直接做阻尼/前瞻等于把步态噪声换成舵量（"走不直"的一半）。
     // ============================================================
     double dtS = (_simpleSlewMs > 0) ? (now - _simpleSlewMs) / 1000.0 : 0.05;
     if (dtS <= 0.0 || dtS > 0.50)
         dtS = 0.05;
     _simpleSlewMs = now;
 
-    const double aR = dtS / (0.40 + dtS);
-    _simpleRateF += (gz - _simpleRateF) * aR;
+    // 【12-04 差分升到 10Hz】转速改用差分航向自己算：
+    // 状态包陀螺仍是 1Hz，拿它做阻尼/判"是不是停转了"，用的永远是上一秒的均值；
+    // 差分现在 10Hz、内容真在变，最近 ~0.25s 两帧差分就是真转速。
+    // 样本不够（刚起步、差分掉帧）时退回陀螺，EMA 仍按 1Hz 的 0.40s 压台阶。
+    double rateRtk = 0.0;
+    bool haveRateRtk = false;
+    {
+        const bool isNewFix = (_yawHistCount == 0)
+                              || (std::fabs(radStd(yaw - _yawHistLast)) > (0.05 * PI / 180.0));
+        if (isNewFix)
+        {
+            _yawHistMs[_yawHistHead] = now;
+            _yawHistYaw[_yawHistHead] = yaw;
+            _yawHistHead = (_yawHistHead + 1) % kYawHistN;
+            if (_yawHistCount < kYawHistN)
+                ++_yawHistCount;
+            _yawHistLast = yaw;
+        }
+        for (int k = 1; k < _yawHistCount; ++k)
+        {
+            const int idx = (_yawHistHead - 1 - k + 2 * kYawHistN) % kYawHistN;
+            const qint64 dtMs = now - _yawHistMs[idx];
+            if (dtMs > 600)
+                break;                  // 太旧的样本不可信（中途断过流）
+            if (dtMs >= 150)
+            {
+                rateRtk = radStd(yaw - _yawHistYaw[idx]) / (dtMs / 1000.0);
+                haveRateRtk = true;
+                break;
+            }
+        }
+    }
+    if (haveRateRtk)
+    {
+        const double aR = dtS / (0.12 + dtS);
+        _simpleRateF += (clamp(rateRtk, -1.2, 1.2) - _simpleRateF) * aR;
+    }
+    else
+    {
+        const double aR = dtS / (0.40 + dtS);
+        _simpleRateF += (gz - _simpleRateF) * aR;
+    }
 
     if (!_legCtlYawValid)
     {
@@ -513,7 +553,7 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         _legCtlYawValid = true;
     }
     {
-        const double tau = qMax(0.25, _params.ctrlLeadSec);
+        const double tau = qMax(0.10, _params.ctrlLeadSec);
         const double a = dtS / (tau + dtS);
         _legCtlYaw = radStd(_legCtlYaw + radStd(yaw - _legCtlYaw) * a);
     }

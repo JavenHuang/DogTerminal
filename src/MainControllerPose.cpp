@@ -1473,14 +1473,12 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                 // 采信条件（三条都要满足）：
                 // 1) 相对改善：最优残差必须明显优于 τ=0（<60%）；
                 // 2) 绝对残差：最优残差必须 <0.15m，才算"真的对齐上了"；
-                // 3) 【τ 合理区间 0.5~2.2s】现场实测这条链路的延迟是 1.0~1.3s。
-                //    bestTau 落在 0 附近不是"没有延迟"，而是"不可辨识"：
-                //    打滑时里程计位移是差分位移的一个比例缩放，任何 τ 都拟合得上，
-                //    最优点就随机落在 0~0.3。采信它等于把补偿关掉，位姿立刻落后 1m+。
-                //    落在 3.0 也不对：那是断流补帧被当成了"延迟很长"。
+                // 3) 【τ 合理区间】12-04 差分升到 10Hz 之后，链路延迟就是
+                //    一帧的传输量级（0.1~0.3s），窗口改成 0.10~0.80s。
+                //    原来按 1Hz 链路写的 0.5~2.2s 在这条链路上永远不会采信。
                 const bool accept = (bestRes < res0 * 0.6)
                                     && (std::sqrt(bestRes) < 0.15)
-                                    && (bestTau >= 0.5) && (bestTau <= 2.2);
+                                    && (bestTau >= 0.10) && (bestTau <= 0.80);
                 if (accept)
                 {
                     // 指数平滑（0.85/0.15）：单帧估计算受格点锯齿影响很大，
@@ -1489,8 +1487,8 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                     _rtkDelayLastAcceptMs = nowMs();
                 }
                 // 无论采信与否，都不允许跌破链路常数下限（见函数尾部说明）
-                if (_rtkDelaySec < 0.80)
-                    _rtkDelaySec = 0.80;
+                if (_rtkDelaySec < 0.15)
+                    _rtkDelaySec = 0.15;
 
                 const qint64 now = nowMs();
                 if (bestRes < 1e17 && (_rtkDelayLogMs == 0 || (now - _rtkDelayLogMs) >= 10000))
@@ -1513,13 +1511,12 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
     _rkPrevFixX = ax;
     _rkPrevFixY = ay;
 
-    // 【τ 不许归零】现场已实测这条链路的延迟就是 1.0~1.3s（狗走了 1 秒多之后
-    // 差分才报出刚才的坐标）。原来"20s 没采信就 ×0.98 衰减到 0"的做法会让补偿
-    // 整段失效：位姿永久落后 v·τ≈1~1.3m，导航据此判"还没到"就一路冲过头。
-    // 现在宁可留一个保守下限，也不退回"不补偿"：
-    //   · 采信到过 → 只在超过下限时缓慢回落
-    //   · 从未采信 → 直接给下限（这一秒多的滞后是链路常数，不是待估量）
-    const double kDelayFloorSec = 0.80;
+    // 【τ 不许归零】12-04 差分升到 10Hz（约 100ms 一帧、内容真的在变）之后，
+    // 这条链路只剩"一帧传输"的固定滞后，所以下限从 0.80s 收到 0.15s。
+    // 0.80s 是 1Hz 时代的链路常数：那时它会按 v·τ 把位姿往前推 1.1m（1.4m/s），
+    // 于是"差分剩 0.39m、真值还有 1.20m"——18:51 冲出终点 2m 的一半在这儿。
+    // 但也不能给 0：断流/补帧时外推量归零，位姿会瞬间落后。
+    const double kDelayFloorSec = 0.15;
     const qint64 nowTail = nowMs();
     if (_rtkDelayLastAcceptMs == 0 || (nowTail - _rtkDelayLastAcceptMs) > 20000)
     {
