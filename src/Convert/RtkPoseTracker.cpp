@@ -59,6 +59,13 @@ void RtkPoseTracker::onFrame(const QByteArray &body)
     if (!_reader.parse(body, _cfg.rtkDiffId, &cmd))
         return;   // 载荷非法/ID 不匹配都在读取器里判掉并已打日志
 
+    onAbsPose(cmd);
+}
+
+// 串口 NMEA 通道：[Rtk] Source=serial 时由 NmeaRtkSource 换算好 AbsPoseCmd 直接送进来，
+// 少了"载荷解析"这一步，后面的门控/融合/标定/面板与 MQ 通道完全共用。
+void RtkPoseTracker::onAbsPose(const DogProtocol::AbsPoseCmd &cmd)
+{
     const qint64 recvMs = nowMs();
     if (!_rtkSeen)
     {

@@ -22,6 +22,7 @@
 
 class DetectionLink;
 class CalibPanel;
+class NmeaRtkSource;
 
 // ============================================================
 // 主控制器：装配北向(RabbitMQ)/南向(UDP)链路与控制逻辑
@@ -113,6 +114,7 @@ private:
     AttitudeExecutor *_attitude;
     YawStabilizer *_yaw;     // 航向稳定 + 位移方向校验 + 直线尺度
     RtkPoseTracker *_rtk;    // 差分位姿跟踪（收帧/校验/融合/标定）
+    NmeaRtkSource *_nmea;    // 串口 NMEA 差分源（[Rtk] Source=serial 时创建，否则空）
     ReportService *_report;  // 上行上报（状态/心跳/反馈）
     StatePrinter *_printer;  // 控制台诊断打印
     CommandRouter *_cmd;     // 下行指令处理（姿态/移动/旋转/标定/速度/停止/档位）

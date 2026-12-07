@@ -126,6 +126,7 @@ SOURCES += \
     src/Command/CommandRouter.cpp \
     src/Convert/RtkPoseTracker.cpp \
     src/Convert/RtkFrameReader.cpp \
+    src/Convert/NmeaRtkSource.cpp \
     src/Control/RtkJumpGate.cpp \
     src/Control/YawStabilizer.cpp \
     src/Control/NavBridge.cpp \
@@ -166,6 +167,7 @@ HEADERS += \
     src/Convert/RtkFusion.h \
     src/Convert/RtkPoseTracker.h \
     src/Convert/RtkFrameReader.h \
+    src/Convert/NmeaRtkSource.h \
     src/Control/RtkJumpGate.h \
     src/Control/MotionState.h \
     src/Control/YawStabilizer.h \

@@ -37,6 +37,18 @@ TerminalConfig::TerminalConfig()
     , rtkEnabled(false)
     , rtkRoutingKey(QStringLiteral("la"))
     , rtkDiffId(0)
+    , rtkSource(QStringLiteral("mq"))
+    , rtkCenterLat(0.0)
+    , rtkCenterLon(0.0)
+    , rtkCenterAlt(0.0)
+    , rtkSerialPort(QStringLiteral("/dev/rtk_nmea"))
+    , rtkSerialBaud(115200)
+    , rtkSerialDataBits(8)
+    , rtkSerialStopBits(1)
+    , rtkSerialParity(0)
+    , rtkSerialReopenMs(2000)
+    , rtkNmeaHeadingNorth(true)
+    , rtkNmeaHeadingOffsetDeg(0.0)
     , rtkStaleMs(600)
     , rtkMaxJumpM(3.5)
     , rtkMaxJumpDeg(70.0)
@@ -447,6 +459,26 @@ bool TerminalConfig::load(const QString &iniPath)
     if (rtkRoutingKey.isEmpty())
         rtkRoutingKey = QStringLiteral("la");
     rtkDiffId       = static_cast<qint32>(s.value("Rtk/DiffId", 0).toInt());
+    // ---- 来源与中心点（2026-12-07）----
+    // 只认 mq/serial 两个值；写错按 mq 处理并告警，避免现场一个拼写错误变成"完全收不到差分"。
+    rtkSource = s.value("Rtk/Source", QStringLiteral("mq")).toString().trimmed().toLower();
+    if (rtkSource != QStringLiteral("serial"))
+    {
+        if (!rtkSource.isEmpty() && rtkSource != QStringLiteral("mq"))
+            qWarning().noquote() << QStringLiteral("[Rtk] Source=%1 无法识别，按 mq 处理").arg(rtkSource);
+        rtkSource = QStringLiteral("mq");
+    }
+    rtkCenterLat = qBound(-89.9, s.value("Rtk/CenterLat", 0.0).toDouble(), 89.9);
+    rtkCenterLon = qBound(-180.0, s.value("Rtk/CenterLon", 0.0).toDouble(), 180.0);
+    rtkCenterAlt = s.value("Rtk/CenterAlt", 0.0).toDouble();
+    rtkSerialPort = s.value("Rtk/Port", QStringLiteral("/dev/rtk_nmea")).toString().trimmed();
+    rtkSerialBaud = qBound(1200, s.value("Rtk/Baud", 115200).toInt(), 4000000);
+    rtkSerialDataBits = qBound(5, s.value("Rtk/DataBits", 8).toInt(), 8);
+    rtkSerialStopBits = (s.value("Rtk/StopBits", 1).toInt() == 2) ? 2 : 1;
+    rtkSerialParity = qBound(0, s.value("Rtk/Parity", 0).toInt(), 2);
+    rtkSerialReopenMs = qBound(200, s.value("Rtk/ReopenMs", 2000).toInt(), 60000);
+    rtkNmeaHeadingNorth = s.value("Rtk/NmeaHeadingNorth", true).toBool();
+    rtkNmeaHeadingOffsetDeg = qBound(-180.0, s.value("Rtk/NmeaHeadingOffsetDeg", 0.0).toDouble(), 180.0);
     // 5 帧(1s)内无新帧即判为断流；下限 200ms，避免误配置成"每帧都判断"
     rtkStaleMs      = qBound(200, s.value("Rtk/StaleMs", 600).toInt(), 5000);
     rtkMaxJumpM     = qBound(0.2, s.value("Rtk/MaxJumpM", 3.5).toDouble(), 20.0);
@@ -598,6 +630,22 @@ bool TerminalConfig::validate(QString *errMsg) const
     {
         if (errMsg) *errMsg = QStringLiteral("Dog/TimeoutMs 必须大于 Dog/HeartbeatMs");
         return false;
+    }
+    if (rtkEnabled && rtkSource == QStringLiteral("serial"))
+    {
+        if (rtkSerialPort.trimmed().isEmpty())
+        {
+            if (errMsg) *errMsg = QStringLiteral("Rtk/Source=serial 时 Rtk/Port 不能为空");
+            return false;
+        }
+        // 中心点没填会算出"几内亚湾"附近的坐标：起点差 10000km 量级，
+        // 导航直接满杆往一个方向跑。这种情况宁可不启动。
+        if (rtkCenterLat == 0.0 && rtkCenterLon == 0.0)
+        {
+            if (errMsg) *errMsg = QStringLiteral(
+                "Rtk/Source=serial 时必须填 Rtk/CenterLat 与 Rtk/CenterLon（地图中心点经纬度）");
+            return false;
+        }
     }
     if (detEnabled)
     {

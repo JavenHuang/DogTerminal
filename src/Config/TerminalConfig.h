@@ -150,7 +150,31 @@ struct TerminalConfig
     bool   rtkEnabled;           // 是否接收差分位姿并做观测（默认 false）
     QString rtkRoutingKey;       // 差分定位 MQ 路由键（默认 la）
     qint32 rtkDiffId;            // 只接受该差分 ID 的帧，0=不校验（多狗共用 la 时必填）
+
+    // ---- 差分数据来源（2026-12-07 新增）----
+    // mq     ：老路子。MQ(la) 上直接收已换算好的 x/y/z/yaw（本地平面、x东 y南）
+    // serial ：串口读 NMEA($GNGNSH + $KSXT)，用本节的中心点经纬高自己换算成同一口径。
+    // 两条路最终都进 RtkPoseTracker，后面融合/导航/上报完全一致。
+    QString rtkSource;           // [Rtk] Source=mq|serial（默认 mq）
+    double rtkCenterLat;         // [Rtk] CenterLat 地图中心点纬度 度
+    double rtkCenterLon;         // [Rtk] CenterLon 地图中心点经度 度
+    // 中心点高程。只参与 z=h-h0 的相对高差，绝对值准不准不影响平面与高度差，
+    // 但必须与报文用的是同一基准（椭球高/大地高别混）。
+    double rtkCenterAlt;         // [Rtk] CenterAlt 中心点高程 m
+    QString rtkSerialPort;       // [Rtk] Port 串口设备（建议 udev 固定名，如 /dev/rtk_nmea）
+    int    rtkSerialBaud;        // [Rtk] Baud 波特率（默认 115200）
+    int    rtkSerialDataBits;    // [Rtk] DataBits 5~8（默认 8）
+    int    rtkSerialStopBits;    // [Rtk] StopBits 1|2（默认 1）
+    int    rtkSerialParity;      // [Rtk] Parity 0=无 1=奇 2=偶（默认 0）
+    int    rtkSerialReopenMs;    // [Rtk] ReopenMs 打不开/断线后的重试周期 ms（默认 2000）
+    // KSXT 航向零点口径：接收机惯例是"0=正北、顺时针"，而终端地图系是"0=正东、
+    // 顺时针"，两者差 90°。true=按北零点自动转 (90-heading)；false=报文已经是东零点。
+    bool   rtkNmeaHeadingNorth;  // [Rtk] NmeaHeadingNorth（默认 true）
+    // 串口通道专用的附加安装角（度，顺时针为正）。与 [Rtk] YawOffsetDeg 是两码事：
+    // YawOffsetDeg 在 RtkPoseTracker 里对所有来源统一生效，串口通道一般应置 0。
+    double rtkNmeaHeadingOffsetDeg; // [Rtk] NmeaHeadingOffsetDeg（默认 0）
     int    rtkStaleMs;           // 超过该值无新帧即判为断流 ms（默认 600）
+
     double rtkMaxJumpM;          // 相邻帧位置跳变上限 m（默认 1.5）
     double rtkMaxJumpDeg;        // 相邻帧航向跳变上限 度（默认 30）
     // 【2026-11-30】链路延迟直接给定（秒），>0 时不再靠里程计拟合 τ。

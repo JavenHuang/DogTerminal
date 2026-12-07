@@ -1,0 +1,545 @@
+// ============================================================
+// 串口 NMEA 差分源 —— 实现
+//
+// 一句 KSXT 进来的一条路径：
+//   串口字节 → 按 '\n' 切行（_carry 缓存半行）→ 验校验和 → 拆逗号
+//   → 取 经度/纬度/高程/航向 → ENU(相对 CenterLat/Lon/Alt) → AbsPoseCmd
+//   → onPose 回调 → RtkPoseTracker::onAbsPose（下游与 MQ 通道完全一致）
+//
+// 位置取 KSXT 而不是 GNSH：
+//   KSXT 带姿态、带时间戳，是主解；GNSH 只用来做"两句是否同一根天线"的交叉检查
+//   （实测两句平面差 3~3.8m 且随航向旋转，是双天线的典型特征）。
+//
+// 串口不是流式的：一次 read 可能是半行，也可能是两行粘在一起，
+// 所以必须先缓存再按行切，任何"一次 read 当一帧"的写法都会偶发解析失败。
+// ============================================================
+#include "Convert/NmeaRtkSource.h"
+
+#include <QDateTime>
+#include <QDebug>
+#include <QList>
+#include <QSocketNotifier>
+#include <QTimer>
+#include <QtGlobal>
+#include <cmath>
+
+#include "Config/TerminalConfig.h"
+
+#if defined(Q_OS_UNIX)
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <termios.h>
+#include <unistd.h>
+#endif
+
+namespace
+{
+
+const double kRadToDeg = 57.29577951308232;
+const double kWgs84A   = 6378137.0;                 // 长半轴
+const double kWgs84F   = 1.0 / 298.257223563;       // 扁率
+const double kE2       = kWgs84F * (2.0 - kWgs84F); // 第一偏心率平方
+
+// ddmm.mmmm / dddmm.mmmm → 十进制度（度=整数部分，分=小数部分）
+bool dmToDeg(const QByteArray &v, double *out)
+{
+    bool ok = false;
+    const double raw = v.trimmed().toDouble(&ok);
+    if (!ok || raw < 0.0)
+        return false;
+    const double degPart = std::floor(raw / 100.0);
+    const double minutes = raw - degPart * 100.0;
+    if (minutes >= 60.0)          // 分不能到 60，到了就是字段错位
+        return false;
+    *out = degPart + minutes / 60.0;
+    return true;
+}
+
+void geodeticToEcef(double latDeg, double lonDeg, double h,
+                    double *x, double *y, double *z)
+{
+    const double lat = latDeg / kRadToDeg;
+    const double lon = lonDeg / kRadToDeg;
+    const double s = std::sin(lat);
+    const double c = std::cos(lat);
+    const double n = kWgs84A / std::sqrt(1.0 - kE2 * s * s);
+    *x = (n + h) * c * std::cos(lon);
+    *y = (n + h) * c * std::sin(lon);
+    *z = (n * (1.0 - kE2) + h) * s;
+}
+
+// 经纬高 → 以 (lat0,lon0,h0) 为原点的东北天（e 东 / n 北 / u 天），米
+void geodeticToEnu(double latDeg, double lonDeg, double h,
+                   double lat0, double lon0, double h0,
+                   double *e, double *n, double *u)
+{
+    double x = 0.0, y = 0.0, z = 0.0;
+    double x0 = 0.0, y0 = 0.0, z0 = 0.0;
+    geodeticToEcef(latDeg, lonDeg, h, &x, &y, &z);
+    geodeticToEcef(lat0, lon0, h0, &x0, &y0, &z0);
+    const double dx = x - x0;
+    const double dy = y - y0;
+    const double dz = z - z0;
+    const double p0 = lat0 / kRadToDeg;
+    const double l0 = lon0 / kRadToDeg;
+    const double sp = std::sin(p0), cp = std::cos(p0);
+    const double sl = std::sin(l0), cl = std::cos(l0);
+    *e = -sl * dx + cl * dy;
+    *n = -sp * cl * dx - sp * sl * dy + cp * dz;
+    *u =  cp * cl * dx + cp * sl * dy + sp * dz;
+}
+
+double norm360(double d)
+{
+    d = std::fmod(d, 360.0);
+    if (d < 0.0)
+        d += 360.0;
+    return d;
+}
+
+// NMEA 校验：'$' 与 '*' 之间所有字符异或，取 '*' 后两位十六进制
+bool checksumOk(const QByteArray &line, QByteArray *payload)
+{
+    const int star = line.lastIndexOf('*');
+    if (star < 1 || star + 3 > line.size())
+        return false;
+    quint8 cs = 0;
+    for (int i = 1; i < star; ++i)
+        cs ^= static_cast<quint8>(line.at(i));
+    bool ok = false;
+    const int want = line.mid(star + 1, 2).toInt(&ok, 16);
+    if (!ok)
+        return false;
+    if (payload)
+        *payload = line.mid(1, star - 1);
+    return cs == static_cast<quint8>(want);
+}
+
+#if defined(Q_OS_UNIX)
+bool baudToSpeed(int baud, speed_t *sp)
+{
+    switch (baud)
+    {
+    case 4800:    *sp = B4800;    return true;
+    case 9600:    *sp = B9600;    return true;
+    case 19200:   *sp = B19200;   return true;
+    case 38400:   *sp = B38400;   return true;
+    case 57600:   *sp = B57600;   return true;
+    case 115200:  *sp = B115200;  return true;
+    case 230400:  *sp = B230400;  return true;
+#ifdef B460800
+    case 460800:  *sp = B460800;  return true;
+#endif
+#ifdef B921600
+    case 921600:  *sp = B921600;  return true;
+#endif
+    default:      return false;
+    }
+}
+#endif
+
+}   // namespace
+
+NmeaRtkSource::NmeaRtkSource(const TerminalConfig &cfg, QObject *parent)
+    : QObject(parent), _cfg(cfg)
+{
+}
+
+NmeaRtkSource::~NmeaRtkSource()
+{
+    stop();
+}
+
+QString NmeaRtkSource::describe() const
+{
+    return QStringLiteral("%1@%2 中心点(%3, %4, %5m) 航向零点=%6")
+        .arg(_cfg.rtkSerialPort)
+        .arg(_cfg.rtkSerialBaud)
+        .arg(_cfg.rtkCenterLat, 0, 'f', 7)
+        .arg(_cfg.rtkCenterLon, 0, 'f', 7)
+        .arg(_cfg.rtkCenterAlt, 0, 'f', 2)
+        .arg(_cfg.rtkNmeaHeadingNorth ? QStringLiteral("北0") : QStringLiteral("东0"));
+}
+
+bool NmeaRtkSource::start()
+{
+    if (_fd >= 0)
+        return true;
+    if (openPort())
+        return true;
+    scheduleReopen();
+    return false;
+}
+
+void NmeaRtkSource::stop()
+{
+    if (_reopenTimer)
+        _reopenTimer->stop();
+    closePort();
+}
+
+void NmeaRtkSource::scheduleReopen()
+{
+    if (!_reopenTimer)
+    {
+        _reopenTimer = new QTimer(this);
+        _reopenTimer->setSingleShot(true);
+        connect(_reopenTimer, &QTimer::timeout, this, [this]() { start(); });
+    }
+    if (!_reopenTimer->isActive())
+        _reopenTimer->start(_cfg.rtkSerialReopenMs);
+}
+
+void NmeaRtkSource::closePort()
+{
+    if (_notifier)
+    {
+        _notifier->setEnabled(false);
+        delete _notifier;
+        _notifier = nullptr;
+    }
+#if defined(Q_OS_UNIX)
+    if (_fd >= 0)
+    {
+        ::close(_fd);
+        _fd = -1;
+    }
+#endif
+    _carry.clear();
+}
+
+bool NmeaRtkSource::openPort()
+{
+#if !defined(Q_OS_UNIX)
+    if (onError)
+        onError(QStringLiteral("本平台没有串口实现（仅 Linux）：[Rtk] Source=serial 无法使用"));
+    return false;
+#else
+    speed_t sp = B115200;
+    if (!baudToSpeed(_cfg.rtkSerialBaud, &sp))
+    {
+        if (onError)
+            onError(QStringLiteral("不支持的波特率 %1（可选 9600/19200/38400/57600/115200/230400/460800/921600）")
+                        .arg(_cfg.rtkSerialBaud));
+        return false;
+    }
+
+    const QByteArray path = _cfg.rtkSerialPort.toLocal8Bit();
+    _fd = ::open(path.constData(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (_fd < 0)
+    {
+        if (onError)
+            onError(QStringLiteral("打开串口 %1 失败：%2（%3ms 后重试）")
+                        .arg(_cfg.rtkSerialPort)
+                        .arg(QString::fromLocal8Bit(::strerror(errno)))
+                        .arg(_cfg.rtkSerialReopenMs));
+        return false;
+    }
+
+    struct termios tio;
+    if (::tcgetattr(_fd, &tio) != 0)
+    {
+        if (onError)
+            onError(QStringLiteral("串口 %1 不是终端设备（tcgetattr 失败）：%2")
+                        .arg(_cfg.rtkSerialPort)
+                        .arg(QString::fromLocal8Bit(::strerror(errno))));
+        closePort();
+        return false;
+    }
+
+    ::cfmakeraw(&tio);                     // 关回显/关行缓冲/关字符转换，NMEA 必须原样收
+    tio.c_cflag |= (CLOCAL | CREAD);
+    tio.c_cflag &= ~CSIZE;
+    switch (_cfg.rtkSerialDataBits)
+    {
+    case 5:  tio.c_cflag |= CS5; break;
+    case 6:  tio.c_cflag |= CS6; break;
+    case 7:  tio.c_cflag |= CS7; break;
+    default: tio.c_cflag |= CS8; break;
+    }
+    if (_cfg.rtkSerialStopBits == 2)
+        tio.c_cflag |= CSTOPB;
+    else
+        tio.c_cflag &= ~CSTOPB;
+    if (_cfg.rtkSerialParity == 1)
+    {
+        tio.c_cflag |= (PARENB | PARODD);
+        tio.c_iflag |= INPCK;
+    }
+    else if (_cfg.rtkSerialParity == 2)
+    {
+        tio.c_cflag |= PARENB;
+        tio.c_cflag &= ~PARODD;
+        tio.c_iflag |= INPCK;
+    }
+    else
+    {
+        tio.c_cflag &= ~(PARENB | PARODD);
+    }
+    tio.c_cc[VMIN] = 0;                    // 非阻塞：有就返回，没有就 EAGAIN
+    tio.c_cc[VTIME] = 0;
+    ::cfsetispeed(&tio, sp);
+    ::cfsetospeed(&tio, sp);
+    if (::tcsetattr(_fd, TCSANOW, &tio) != 0)
+    {
+        if (onError)
+            onError(QStringLiteral("配置串口 %1 失败：%2")
+                        .arg(_cfg.rtkSerialPort)
+                        .arg(QString::fromLocal8Bit(::strerror(errno))));
+        closePort();
+        return false;
+    }
+    ::tcflush(_fd, TCIOFLUSH);
+
+    _notifier = new QSocketNotifier(_fd, QSocketNotifier::Read, this);
+    connect(_notifier, &QSocketNotifier::activated, this, [this](int) { onActivated(); });
+
+    qInfo().noquote() << QStringLiteral("[Nmea] 串口已打开：%1").arg(describe());
+    return true;
+#endif
+}
+
+void NmeaRtkSource::onActivated()
+{
+    readAvailable();
+}
+
+void NmeaRtkSource::readAvailable()
+{
+#if defined(Q_OS_UNIX)
+    if (_fd < 0)
+        return;
+    bool fatal = false;
+    char buf[512];
+    for (int i = 0; i < 16; ++i)          // 最多 8KB/次，别一直占着事件循环
+    {
+        const ssize_t n = ::read(_fd, buf, sizeof(buf));
+        if (n > 0)
+        {
+            _carry.append(buf, static_cast<int>(n));
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        if (n == 0)
+            break;
+        // 真错误（拔线/设备消失）：关掉等重开，程序不退出
+        if (onError)
+            onError(QStringLiteral("串口 %1 读失败：%2，%3ms 后重连")
+                        .arg(_cfg.rtkSerialPort)
+                        .arg(QString::fromLocal8Bit(::strerror(errno)))
+                        .arg(_cfg.rtkSerialReopenMs));
+        fatal = true;
+        break;
+    }
+    if (fatal)
+    {
+        closePort();
+        scheduleReopen();
+        return;
+    }
+#endif
+
+    // 按行切：串口会粘包/拆包，半行留在 _carry 里等下一批字节
+    int start = 0;
+    while (true)
+    {
+        const int nl = _carry.indexOf('\n', start);
+        if (nl < 0)
+            break;
+        QByteArray line = _carry.mid(start, nl - start);
+        start = nl + 1;
+        if (line.endsWith('\r'))
+            line.chop(1);
+        if (!line.isEmpty())
+            handleLine(line);
+    }
+    if (start > 0)
+        _carry.remove(0, start);
+    // 一直攒不出换行 = 不是 NMEA（波特率错/线序错），丢掉重来，别把内存吃满
+    if (_carry.size() > 8192)
+        _carry.clear();
+}
+
+void NmeaRtkSource::handleLine(const QByteArray &line)
+{
+    ++_lines;
+    if (!line.startsWith('$'))
+        return;                            // 半行/噪声，直接丢
+
+    QByteArray payload;
+    if (!checksumOk(line, &payload))
+    {
+        ++_badChecksum;
+        return;
+    }
+    if (_firstLines < 3)
+    {
+        ++_firstLines;
+        qInfo().noquote() << QStringLiteral("[Nmea] 首帧原样: %1").arg(QString::fromLocal8Bit(line));
+    }
+
+    const QList<QByteArray> f = payload.split(',');
+    if (f.isEmpty())
+        return;
+    if (f.at(0).endsWith("KSXT"))
+        parseKsxt(f);
+    else if (f.at(0).endsWith("GNSH") || f.at(0).endsWith("GNS"))
+        parseGnsh(f);
+}
+
+void NmeaRtkSource::parseGnsh(const QList<QByteArray> &f)
+{
+    // $--GNSH,时间,纬度ddmm.mmmm,N,经度dddmm.mmmm,E,解状态,卫星数,HDOP,高程,高程异常,...
+    if (f.size() < 10)
+    {
+        ++_badFields;
+        return;
+    }
+    double lat = 0.0, lon = 0.0, alt = 0.0;
+    if (!dmToDeg(f.at(2), &lat) || !dmToDeg(f.at(4), &lon))
+    {
+        ++_badFields;
+        return;
+    }
+    if (f.at(3).startsWith('S'))
+        lat = -lat;
+    if (f.at(5).startsWith('W'))
+        lon = -lon;
+    bool ok = false;
+    alt = f.at(9).toDouble(&ok);
+    if (!ok)
+    {
+        ++_badFields;
+        return;
+    }
+    _gLat = lat;
+    _gLon = lon;
+    _gAlt = alt;
+    _gMs = QDateTime::currentMSecsSinceEpoch();
+    _hasGnsh = true;
+    ++_gnshOnly;
+}
+
+void NmeaRtkSource::parseKsxt(const QList<QByteArray> &f)
+{
+    // $KSXT,时间,经度(度),纬度(度),高程,航向,俯仰,横滚,...
+    // 位置/航向只认 KSXT；第 6/7 位在不同固件里含义不一致，不拿来当姿态用。
+    if (f.size() < 6)
+    {
+        ++_badFields;
+        return;
+    }
+    bool okLon = false, okLat = false, okAlt = false, okYaw = false;
+    const double lon = f.at(2).toDouble(&okLon);
+    const double lat = f.at(3).toDouble(&okLat);
+    const double alt = f.at(4).toDouble(&okAlt);
+    const double yaw = f.at(5).toDouble(&okYaw);
+    if (!okLon || !okLat || !okAlt || !okYaw
+        || std::fabs(lat) > 90.0 || std::fabs(lon) > 180.0)
+    {
+        ++_badFields;
+        return;
+    }
+
+    _kLat = lat;
+    _kLon = lon;
+    _kAlt = alt;
+    _kYawDeg = yaw;
+    _kMs = QDateTime::currentMSecsSinceEpoch();
+    _hasKsxt = true;
+    _lastPoseMs = _kMs;
+
+    emitPose();
+}
+
+void NmeaRtkSource::emitPose()
+{
+    double e = 0.0, n = 0.0, u = 0.0;
+    geodeticToEnu(_kLat, _kLon, _kAlt,
+                  _cfg.rtkCenterLat, _cfg.rtkCenterLon, _cfg.rtkCenterAlt,
+                  &e, &n, &u);
+
+    // 航向：接收机惯例 0=正北顺时针，地图系 0=正东顺时针 → (90-heading)
+    double yawDeg = _kYawDeg;
+    if (_cfg.rtkNmeaHeadingNorth)
+        yawDeg = 90.0 - yawDeg;
+    yawDeg = norm360(yawDeg + _cfg.rtkNmeaHeadingOffsetDeg);
+
+    DogProtocol::AbsPoseCmd cmd;
+    cmd.diffId = _cfg.rtkDiffId;
+    cmd.x = e;
+    cmd.y = -n;        // 地图系 y 轴指向正南
+    cmd.z = u;         // 相对中心点的高差
+    cmd.yawDeg = yawDeg;
+
+    ++_poses;
+    if (onPose)
+        onPose(cmd);
+
+    logStats(_kMs);
+}
+
+void NmeaRtkSource::logStats(qint64 now)
+{
+    if (_lastStatMs != 0 && (now - _lastStatMs) < 5000)
+        return;
+    _lastStatMs = now;
+
+    // 两句差多少：正常情况下天线基线是个固定值且随航向转；如果两个值都在变、
+    // 长度也不稳，说明有一句不是同一台设备的解，位置不能混用。
+    double sep = -1.0;
+    if (_hasKsxt && _hasGnsh && qAbs(now - _gMs) < 500)
+    {
+        double e1 = 0.0, n1 = 0.0, u1 = 0.0, e2 = 0.0, n2 = 0.0, u2 = 0.0;
+        geodeticToEnu(_kLat, _kLon, _kAlt,
+                      _cfg.rtkCenterLat, _cfg.rtkCenterLon, _cfg.rtkCenterAlt, &e1, &n1, &u1);
+        geodeticToEnu(_gLat, _gLon, _gAlt,
+                      _cfg.rtkCenterLat, _cfg.rtkCenterLon, _cfg.rtkCenterAlt, &e2, &n2, &u2);
+        sep = std::sqrt((e1 - e2) * (e1 - e2) + (n1 - n2) * (n1 - n2));
+        _lastSepM = sep;
+    }
+
+    if (!_hasKsxt)
+    {
+        qWarning().noquote()
+            << QStringLiteral("[Nmea] 收到 %1 行但还没有 KSXT 姿态句：位置没有航向可用，"
+                              "%2 句只作校验。请确认接收机已开启 KSXT 输出")
+                   .arg(_lines).arg(_gnshOnly);
+        return;
+    }
+
+    qInfo().noquote()
+        << QStringLiteral("[Nmea] %1 行/%2 校验错/%3 字段错/%4 帧  sep=%5m")
+               .arg(_lines)
+               .arg(_badChecksum)
+               .arg(_badFields)
+               .arg(_poses)
+               .arg(sep >= 0.0 ? QString::number(sep, 'f', 2) : QStringLiteral("--"));
+}
+
+bool NmeaRtkSource::writeBytes(const QByteArray &data)
+{
+#if !defined(Q_OS_UNIX)
+    Q_UNUSED(data);
+    return false;
+#else
+    if (_fd < 0 || data.isEmpty())
+        return false;
+    int off = 0;
+    while (off < data.size())
+    {
+        const ssize_t n = ::write(_fd, data.constData() + off, static_cast<size_t>(data.size() - off));
+        if (n > 0)
+        {
+            off += static_cast<int>(n);
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return false;      // 发送缓冲满：交给调用方重排，绝不在这里阻塞读线程
+        return false;
+    }
+    return true;
+#endif
+}

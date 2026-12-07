@@ -9,6 +9,7 @@
 #include "Convert/RtkAnchor.h"
 #include "Convert/RtkFrameReader.h"
 #include "Convert/RtkFusion.h"   // RtkFusion::SrcNone/SrcRtk/SrcHold（对外返回值）
+#include "Protocol/DogProtocol.h"   // AbsPoseCmd（串口通道直接送入）
 
 struct MotionState;
 class TerminalConfig;
@@ -50,6 +51,10 @@ public:
 
     // 收一帧差分位姿（MQ 通道载荷不带本终端协议头，故无时间戳参数）
     void onFrame(const QByteArray &body);
+
+    // 串口 NMEA 通道（[Rtk] Source=serial）已经换算好的位姿：跳过载荷解析，
+    // 其余流程（跳变门控/融合/标定/面板）与 onFrame 完全一致。
+    void onAbsPose(const DogProtocol::AbsPoseCmd &cmd);
 
     // 融合位姿：局部坐标（导航用）/ 地图坐标（上报用）
     bool fusedLocalPose(double *lx, double *ly, double *lyaw, int *src) const;

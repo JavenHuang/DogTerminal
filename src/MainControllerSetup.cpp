@@ -23,12 +23,45 @@
 #endif
 #include "ServerLink/DetectionLink.h"
 #include "ServerLink/CalibPanel.h"
+#include "Convert/NmeaRtkSource.h"
 
 // ① 链路：差分跟踪器 + 北向 MQ + 南向驱动 + 导航/姿态/稳定器/上报 + 目标检测
 void MainController::initLinks()
 {
     // 差分位姿跟踪器：依赖 cfg/地图变换/融合器/姿态快照，均在本对象生命周期内有效
     _rtk = new RtkPoseTracker(_cfg, _map, _fusion, _st);
+
+    // 串口 NMEA 差分源（[Rtk] Source=serial）：串口读 $KSXT/$GNGNSH → 经纬高按
+    // CenterLat/Lon/Alt 换算成 x/y/z/yaw → 直接进同一个 RtkPoseTracker。
+    // 下游（跳变门控/融合/地图/导航/上报）与 MQ 通道完全共用，不复制任何逻辑。
+    if (_cfg.rtkEnabled && _cfg.rtkSource == QStringLiteral("serial"))
+    {
+        _nmea = new NmeaRtkSource(_cfg, this);
+        _nmea->onPose  = [this](const DogProtocol::AbsPoseCmd &c) { _rtk->onAbsPose(c); };
+        _nmea->onError = [](const QString &msg) { qWarning().noquote() << "[Nmea]" << msg; };
+        qInfo().noquote() << QStringLiteral("[Nmea] 差分来源=串口：%1").arg(_nmea->describe());
+        // 两个"看起来没关系、实际会让航向整体偏一个常量"的配置，串口通道下必须盯一眼：
+        // YawOffsetDeg 在 RtkPoseTracker 里对所有来源统一生效，AutoYawOffset 会拿
+        // "开机狗朝东"去反算偏置 —— 串口通道已经给出东零点航向，两者都不该再动。
+        if (qAbs(_cfg.rtkYawOffsetDeg) > 0.01)
+            qWarning().noquote()
+                << QStringLiteral("[Nmea] [Rtk] YawOffsetDeg=%1° 仍会在串口通道上叠加，"
+                                  "串口方案应为 0（安装角请用 Rtk/NmeaHeadingOffsetDeg）")
+                       .arg(_cfg.rtkYawOffsetDeg, 0, 'f', 1);
+        if (_cfg.rtkAutoYawOffset)
+            qWarning().noquote()
+                << QStringLiteral("[Nmea] [Rtk] AutoYawOffset=true：会按\"开机朝东\"重标偏置，"
+                                  "串口通道建议设 false");
+        if (!_nmea->start())
+            qWarning().noquote()
+                << QStringLiteral("[Nmea] 串口暂不可用，每 %1ms 自动重试一次（不影响其余启动流程）")
+                       .arg(_cfg.rtkSerialReopenMs);
+    }
+    else if (_cfg.rtkEnabled)
+    {
+        qInfo().noquote() << QStringLiteral("[Rtk] 差分来源=MQ（路由键 %1）")
+                                 .arg(_cfg.rtkRoutingKey);
+    }
 
     // ---- 模块创建与配置 ----
     _mq = new MqLink(this);
@@ -98,7 +131,9 @@ void MainController::initLinks()
                    _cfg.mqUser, _cfg.mqPassword, _cfg.mqExchange,
                    QStringLiteral("cmd.%1").arg(_cfg.terminalId), _cfg.mqRetryMs);
     // 差分定位走独立路由键（默认 la），与指令同队列、按路由键分流
-    if (_cfg.rtkEnabled && !_cfg.rtkRoutingKey.isEmpty())
+    // Source=serial 时不绑 la：串口通道已经提供位姿，再绑会有两路互相打架。
+    if (_cfg.rtkEnabled && _cfg.rtkSource != QStringLiteral("serial")
+        && !_cfg.rtkRoutingKey.isEmpty())
     {
         _mq->addBindingKey(_cfg.rtkRoutingKey);
         // 多狗共用同一个 la 主题时，靠 Rtk/DiffId 过滤掉别狗的帧；
