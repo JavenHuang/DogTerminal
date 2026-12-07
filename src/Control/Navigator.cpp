@@ -2713,7 +2713,13 @@ void Navigator::update(double localX, double localY, double localYaw,
         gain = _joyGain;
 
     // 输出永远是归一化摇杆量，上下限 ±1.0（m/s 模式已在上一步除过 gain）
-    const double kFwdCmdMax = 1.0;
+    // 【原始单位直通 2026-12-07】JoyCmdIsMps=false 且 JoyMaxOut>1 时，允许把内部
+    // m/s 原样写到轴上（不做 /FullStickMps、不做 ±1.0 限幅），专门用来验证狗端
+    // SetRemote/JSON 摇杆轴的线速度轴到底是"归一化[-1,1]"还是"物理 m/s"：
+    //   发 2.0 → 实测≈2.0 = m/s 口径；实测仍≈1.4 = 归一化口径（被狗端夹住）。
+    // 默认 JoyMaxOut=1.0，走不到这个分支，行为不变。
+    const double kFwdCmdMax = (!_params.joyCmdIsMps && _params.joyMaxOut > 1.0)
+                                  ? _params.joyMaxOut : 1.0;
     double fwdJoy = clamp(fwdCmd / gain, -kFwdCmdMax, kFwdCmdMax);
 
     // ============================================================
