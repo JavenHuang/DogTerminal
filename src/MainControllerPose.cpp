@@ -243,8 +243,11 @@ void MainController::onDogStateData()
     // 差分启用时改成"停稳窗口"判据：开机头几帧 yaw 还在漂，用首帧记零位会把
     // 整张地图转一个常量（现场 refYaw -120.6° → -171.2°）。窗口不满足就等，
     // 绝不建 origin=(0,0)/零位=0 的假参考。
+    // 【2026-12-03】航向偏置自动标定未锁定时也要等：否则会先用"狗朝东时差分
+    // 报的那个安装角"建参考，标定一锁定航向就整体跳一个常量，路径全线偏航。
     if (_map.params().enabled && _map.params().autoReference
-        && !_map.hasReference() && odom.valid && imu.valid)
+        && !_map.hasReference() && odom.valid && imu.valid
+        && (!_rtk || !_cfg.rtkEnabled || !_rtk->seen() || _rtk->yawOffsetLatched()))
     {
         if (tryAutoMapReset(poseX, poseY))
             qInfo().noquote() << "[Map] 参考已建立（终端启动时狗位姿=O点/0°正东）:" << _map.describe();
@@ -300,9 +303,11 @@ void MainController::onDogStateData()
             _st.y   = ny;            _st.vx  = odom.vBody[0];
         }
         _st.yaw     = _yaw->yaw();
-        // 上报用的航向角速度：与 YawStabilizer 同源，gyro 缺失时退回里程计机体角速度
-        _st.yawRate = static_cast<double>(imu.gyroField ? imu.gyro[2]
-                                                        : (odom.valid ? odom.omegaBody[2] : 0.0f));
+        // 航向角速度必须与航向同口径：yaw = -imu.rpy[2]（顺时针为正），
+        // 所以 d(yaw)/dt = -gyro[2]。原来直接取 gyro[2]，符号与 yaw 相反，
+        // 所有 D 项/自转阻尼（turnRate += -K·yawRate）都被反向使用 —— 正反馈。
+        _st.yawRate = -static_cast<double>(imu.gyroField ? imu.gyro[2]
+                                                         : (odom.valid ? odom.omegaBody[2] : 0.0f));
         _st.ms      = nowMs();
         _st.valid   = true;
         _st.staleStopped = false;   // 状态恢复，解除盲发暂停
@@ -416,11 +421,11 @@ bool MainController::rtkFixFresh(qint64 *ageMs) const
 //
 // 判据（全部满足才建，任一不满足就清窗重来）：
 //   · 差分帧新鲜（最近一帧 < 1000ms，断流即作废）
-//   · 窗口样本 ≥ 18 帧（差分约 3.7Hz → 约 5s）
-//   · 窗口内航向极差 ≤ 2.0°（±180 跨越用相对首帧的 remainder 处理）
+//   · 窗口样本 ≥ 18 帧（10Hz 硬件 ≈ 1.8s）
+//   · 窗口内航向极差 ≤ 3.5°（±180 跨越用相对首帧的 remainder 处理）
 //   · 窗口内差分位置极差 ≤ 0.15m（狗没被遥控拖着走）
-// 90s 仍不满足只告警，**绝不建 origin=(0,0)/零位=0 的假参考**；
-// 此路不通仍可手工 mapreset，两条路互不影响。
+// 90s 仍不满足只告警，绝不建假参考；此路不通仍可手工 mapreset。
+// 标定成功后 _autoCalibDone 上锁，本次启动不再接受任何重标定。
 // ============================================================
 bool MainController::tryAutoMapReset(double localX, double localY)
 {
@@ -529,7 +534,7 @@ bool MainController::tryAutoMapReset(double localX, double localY)
         _autoCalibDone = true;
         qWarning().noquote() << QStringLiteral(
             "[Map] 差分稳定自动标定：%1 帧 · 航向极差 %2° · 位置极差 %3/%4m · 用时 %5s"
-            " —— 已建参考（原点=差分绝对坐标，零位=当前差分 yaw），无需再下发 mapreset")
+            " —— 已建参考（原点=配置原点，航向零位=0，位置/航向均取差分绝对坐标）")
             .arg(_autoCalibN)
             .arg(yawRange, 0, 'f', 2)
             .arg(posRangeX, 0, 'f', 3).arg(posRangeY, 0, 'f', 3)
@@ -605,49 +610,93 @@ bool MainController::resetMapReference(double localX, double localY, double loca
         return false;
     }
 
-    // 传 -localYaw：位姿航向已统一到"地图顺时针为正"口径（YawStabilizer 里 imu.rpy[2] 取负），
-    // 而参考朝向要求"建参考这一瞬地图航向=0、正东"。refYaw 的物理含义不变（局部→地图的旋转量，
-    // 位置换算仍用 +refYaw），只是取值改成 +raw（= -localYaw），这样
-    //   mapYaw = localYaw + refYaw = -raw + raw0
-    // 在参考瞬间自然为 0，不再需要把 _extBias 拖到 -2·refYaw 去凑（旧写法就是靠这个拖动把航向镜像了）。
-    _map.resetReference(localX, localY, -localYaw);
-    // 尺度固定 1.0：差分每帧直接钉位置，不再用旧直线标定系数
-    _map.setScale(1.0);
-
-    // mapreset 标定：把当前差分 yaw 读数记为零位——之后差分报的角度都减这个零位，
-    // 等于"mapreset 那一刻的差分朝向 = 地图 0°"。开机标定一次，运行期不再改。
+    // 【参考点按差分绝对坐标反算】
+    // refX/refY 不取当前局部位姿，而是反算成"当前局部位姿 ↔ 当前差分坐标"的
+    // 对应点：这样 toMap(_st) 正好等于差分绝对坐标，之后差分跟随的基准
+    // （_rkBaseMap = 当前地图位姿）天然落在绝对坐标上，上报/航点不再整体平移。
     double rx = 0.0, ry = 0.0, ryaw = 0.0;
     qint64 rms = 0;
-    if (_rtk && _rtk->lastFix(&rx, &ry, &rms, &ryaw))
+    const bool haveFix = (_rtk && _rtk->lastFix(&rx, &ry, &rms, &ryaw));
+
+    // 【refYaw 用差分航向计算，确保航向与位置轴对齐】
+    // 旧写法 refYaw=-localYaw 等价于"把当前狗体朝向硬设为地图东"，
+    // 但位置轴是差分的真东真南，如果狗没摆正或 IMU 有初始转角，
+    // 航向轴与位置轴就差了一个固定角 → 直线走成圆弧、PP 反向满舵。
+    // 正确做法：地图航向 ≡ 差分航向（0=正东），所以 refYaw = 差分航向 - 局部航向。
+    double refYaw;
+    if (haveFix)
+        refYaw = DogProtocol::radStd(ryaw - localYaw);
+    else
+        refYaw = DogProtocol::radStd(-localYaw);  // 没差分数据时退化到旧行为
+
+    MapTransform::Params p = _map.params();
+    p.originX = _cfg.mapParams.originX;
+    p.originY = _cfg.mapParams.originY;
+    _map.setParams(p);
+    if (haveFix)
     {
-        _rtkYawZero = ryaw;
-        // 面板/上报只认这个真正生效的零位（融合那套 b/α 在 UseForPose=false 时不参与位姿）
-        if (_rtk)
-            _rtk->setMapYawZero(ryaw, true);
-        // 地图原点 = 当前差分绝对坐标：之后 toMap/toLocal 换算都以差分为绝对基准
-        MapTransform::Params p = _map.params();
-        p.originX = rx;
-        p.originY = ry;
-        _map.setParams(p);
-        qWarning().noquote() << QStringLiteral(
-            "[Map] 差分标定完成：原点=(%1, %2) · 航向零位=%3°"
-            "（地图坐标=差分绝对坐标，之后差分报多少地图就是多少）")
-               .arg(rx, 0, 'f', 2).arg(ry, 0, 'f', 2)
-               .arg(ryaw * 180.0 / M_PI, 0, 'f', 1);
+        const double cr = std::cos(refYaw);
+        const double sr = std::sin(refYaw);
+        const double ddx = rx - p.originX;
+        const double ddy = ry - p.originY;
+        // R(-refYaw) · d：差分绝对坐标 → 局部坐标方向
+        const double bx =  ddx * cr + ddy * sr;
+        const double by = -ddx * sr + ddy * cr;
+        _map.resetReference(localX - bx, localY - by, refYaw);
+
+        // 建参考后立刻用差分航向初始化 YawStabilizer：
+        // 建参考前 YawStabilizer 没接差分（hasReference=false 时不校偏置），
+        // 偏置还是初始值；如果不 forceReference，之后偏置会慢慢被拉过去，
+        // 表现为"航向漂移"——建参考后十几秒内航向逐渐变化，这期间发任务就不准。
+        // 一步到位钉进去，建完参考航向立刻稳定。
+        const double rtkLocalYaw = _map.mapYawToLocalYaw(ryaw);
+        _yaw->forceReference(rtkLocalYaw);
     }
     else
     {
-        // 差分未启用（rtkFixFresh 已放行）→ 纯里程计模式，显式把原点一起归零，
-        // 保证 origin 与参考同批、自洽
-        _rtkYawZero = 0.0;
-        if (_rtk)
-            _rtk->setMapYawZero(0.0, false);
-        MapTransform::Params p = _map.params();
-        p.originX = 0.0;
-        p.originY = 0.0;
-        _map.setParams(p);
-        qWarning().noquote() << QStringLiteral(
-            "[Map] 建参考：差分未启用，原点=(0, 0)、航向零位=0°（纯里程计模式）");
+        _map.resetReference(localX, localY, refYaw);
+    }
+    // 尺度固定 1.0：差分每帧直接钉位置，不再用旧直线标定系数
+    _map.setScale(1.0);
+
+    // 【航向零位必须是 0：差分给的就是绝对航向】
+    // 差分口径已确认：0=正东、顺时针 0~360（90=南、270=北），与地图系同轴。
+    // 位置链（toMap/toLocal / 差分跟随）用的就是差分的绝对坐标轴，从来没有
+    // 按"标定姿态"旋转过；如果这里再把航向减去标定瞬间的读数，航向与位置轴
+    // 就差了那个角度 —— 控制里表现为"整段航向偏一个固定角、直线走成圆弧"。
+    // 所以地图 ≡ 差分绝对坐标系：位置=差分坐标，航向=差分航向，零位恒 0。
+    _rtkYawZero = 0.0;
+    if (_rtk)
+        _rtk->setMapYawZero(0.0, true);
+    qWarning().noquote() << QStringLiteral(
+        "[Map] 参考建立：原点=(%1, %2) · 参考点局部(%3, %4) · refYaw=%5°"
+        " · 差分航向=%6° · 当前航向(地图)=%7° · 航向零位=0°（位置/航向均取差分绝对坐标）")
+           .arg(p.originX, 0, 'f', 2).arg(p.originY, 0, 'f', 2)
+           .arg(localX, 0, 'f', 2).arg(localY, 0, 'f', 2)
+           .arg(refYaw * 180.0 / M_PI, 0, 'f', 1)
+           .arg(haveFix ? ryaw * 180.0 / M_PI : -999.0, 0, 'f', 1)
+           .arg((localYaw + refYaw) * 180.0 / M_PI, 0, 'f', 1);
+    // 现场自检：参考建立这一刻狗是朝东摆的，航向应当≈0
+    if (haveFix)
+    {
+        const double headDeg = ryaw * 180.0 / M_PI;
+        double checkDeg = headDeg - 360.0 * std::floor((headDeg + 180.0) / 360.0);
+        if (_cfg.rtkAutoYawOffset)
+        {
+            // 自动标定：偏置是把"启动那几秒的原始航向"反过来算出来的，
+            // 所以建参考时航向必然是 0 附近，这里只报"标定出的安装角"。
+            if (_rtk)
+                qInfo().noquote() << QStringLiteral(
+                    "[Map] 航向偏置自动标定生效：YawOffsetDeg=%1° · 当前航向=%2°（应≈0）")
+                       .arg(_rtk->yawOffsetDeg(), 0, 'f', 1).arg(checkDeg, 0, 'f', 1);
+        }
+        else if (_cfg.rtkCheckEastAtBoot && std::fabs(checkDeg) > 10.0)
+        {
+            qWarning().noquote() << QStringLiteral(
+                "[Map] 自检：建参考时航向=%1°（狗朝东应≈0°）。要么把狗摆正朝东，"
+                "要么把 Rtk/AutoYawOffset 设为 true 让它自己算")
+                   .arg(checkDeg, 0, 'f', 1);
+        }
     }
 
     // 融合偏移与重启判据基准都绑在旧参考点上，交给跟踪器统一作废（尺度/转角继续沿用）
@@ -660,17 +709,10 @@ bool MainController::resetMapReference(double localX, double localY, double loca
     _rkFollowX = 0.0;
     _rkFollowY = 0.0;
     _rkFollowLogMs = 0;
-    // 地图 0° 就是"此刻狗的朝向"，所以差分零位必须锚在同一姿态上：
-    // 融合模块自己等静止窗口取 b，取到之前不建立偏移，避免随机零位污染航向基准。
+    // 融合模块内部的零位只用于它自己的诊断日志（位姿直钉差分，零位恒 0）
     if (_cfg.rtkEnabled)
     {
         _fusion.requestYawZero(QStringLiteral("地图参考建立"));
-        if (_st.valid && _st.speed > _cfg.rtkOffStaticSpeed)
-        {
-            qWarning().noquote() << QStringLiteral(
-                "[Rtk] 建参考时狗未停稳（速度 %1m/s）：零位将在停稳后补取，方向可能有偏差，"
-                "建议先停稳再下发 mapreset").arg(_st.speed, 0, 'f', 2);
-        }
     }
     // 标定成功即上锁：本次启动之后任何重标定请求都被函数开头的守卫挡掉。
     // （tryAutoMapReset 里自己也置一次，冗余无害；这里覆盖服务器手发 mapreset 的路径。）
@@ -827,21 +869,6 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
         _rkBaseValid = true;
         _rkBaseRtkX = ax;
         _rkBaseRtkY = ay;
-        // mapreset 时差分帧未就绪的情况：先补设地图原点，地图坐标才等于差分绝对值
-        MapTransform::Params p = _map.params();
-        if (std::fabs(p.originX) < 1e-6 && std::fabs(p.originY) < 1e-6)
-        {
-            p.originX = ax;
-            p.originY = ay;
-            _map.setParams(p);
-            // 原点刚改过，旧的 mx/my 作废，按新原点重算
-            _map.toMap(_st.x, _st.y, _st.yaw, &mx, &my, nullptr);
-        }
-        // 基准的"地图值"必须取**当前真实地图位置**，不能拍成差分值：
-        // origin 未补标定 / 建参考时差分未就绪时，两者并不相等，一旦拍成差分
-        // 值，之后每帧算出的目标就整体偏一个常量（实测固化 5.3m），
-        // 地图位移也就对不上差分位移，导航按偏移后的位置算剩余距离 → 总跑过头。
-        // 取当前地图 = 建基准这一刻零跳变，之后严格按差分增量走。
         _rkBaseMapX = mx;
         _rkBaseMapY = my;
         _rkFollowValid = true;
@@ -953,6 +980,13 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
     // ============================================================
     const bool navActive = (_navigator && _navigator->isActive());
     const bool aligning  = (navActive && _navigator->isAligning());
+    // 【分段直线模式的对准段不冻结位置】
+    // 冻结的原因只有一个：位置一挪，Pure Pursuit / AlignThenGo 的"目标方位角"
+    // 就跟着变，对准永远收不进去。分段直线模式的对准目标是锁定的段方向
+    // （与位置无关），而狗在对准时要低速前进来维持 walk 步态 —— 不修正的话
+    // 每段起步前会白走 1~2m 的未修正位移，直接吃掉 1m 的路径误差指标。
+    const bool legAlign = (_navigator && _navigator->isPathMode()
+                           && _navigator->params().pathLegMode);
     // 【判据不能看 _st.speed】2026-11-27 17:56 现场：状态包只有 1Hz，打滑时
     // 推算速度常在 0.12~0.25m/s 之间，用 >0.15 判"在走"会让一半帧误判成
     // 静止，于是走 1.5m/s 分支：一次任务里结算 52 次、单次 0.75~1.67m，
@@ -960,7 +994,7 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
     // 口径：导航在跑、且不在对准段，就是运动段，与速度读数无关。
     const bool moving    = (navActive && !aligning);
 
-    if (aligning)
+    if (aligning && !legAlign)
         return false;   // 对准段冻结：位姿连续，方位角才稳定
 
     if (moving)
@@ -1070,10 +1104,15 @@ void MainController::syncRtkFollow()
     if (!_rtk->lastFix(&ax, &ay, &fixMs, &ayaw))
         return;
 
-    // 差分航向：延迟 1~2s 的绝对真值，只能用来"校准陀螺链的偏置"，
+    // 差分航向：带链路延迟（新硬件 1s 左右）的绝对真值，只用来"校准陀螺链的偏置"，
     // 不能每帧赋给当前朝向。赋值等于把 t-τ 的角度搬到 t：狗以 55°/s 转向时，
     // 误差就是 55×1.3≈71°；而陀螺链自漂只有约 2.6°/s，1.3s 才 3.4°。
     // 帧间由 YawStabilizer 的陀螺积分桥接，这里只推进偏置。
+    //
+    // 【对准/旋转阶段完全冻结差分航向校准】
+    // 对准阶段狗在原地转，差分航向有 1s+ 延迟，此时校准偏置会把"真实转角"
+    // 当成"陀螺漂移"吃进去，偏置被拽偏几十度 → 航向错 → 满舵来回摆 → 对准失败。
+    // 陀螺链本身 0.2°/s 级精度，15s 对准只漂 3°，完全够用，不差这几秒的校准。
     if (_cfg.rtkYawFollow && _map.hasReference())
     {
         const double mapYaw = DogProtocol::radStd(ayaw - _rtkYawZero);
@@ -1095,37 +1134,13 @@ void MainController::syncRtkFollow()
 
         const qint64 yawFixMs = nowY - static_cast<qint64>(_rtkDelaySec * 1000.0);
 
-        // 【2026-12-01 PathLegMode：extBias 只在停稳阶段校准】
-        // 根因日志（18:37:33~18:37:38）：对准阶段狗慢速启动转时 fastTurn 还没变成 true，
-        // applyExternalCorrection 把"差分延迟 τ 秒内的真实转角"整块吃进 extBias（5秒涨 36°！），
-        // 之后 extBias=-45° 被永久冻结，MotionState.yaw 整体偏 45°。
-        // 直行阶段同理：狗自旋 → 差分也跟着转 → 残差里混着狗自旋贡献 → extBias 被污染。
-        //
-        // 唯一干净的校准时机：Phase_Settle（停稳校核阶段）——狗完全静止，
-        // 陀螺 gz≈0，差分是真值，delay τ 也没影响。
-        // PathLegMode 下：
-        //   Phase_Settle → applyExternalCorrection(10°/帧) 快速校准
-        //   Phase_Move / Phase_Align / Phase_Rotate → 跳过，extBias 保持不变
-        // Pure Pursuit 下 → 保持原有行为不动
-        // 【2026-12-02 必须带 pathLegMode 判断】
-        // Pure Pursuit 也用 Phase_Move，若只判 isMovePhase() 会把 PP 直行段
-        // 的 extBias 校准一起关掉 → 陀螺零偏 3°/s 无人吸收 → 整段航向漂几十度。
-        // 只在 PathLegMode 打开时才启用这套"仅停稳校准"的策略。
-        const bool pathLegOn = (_navigator && _navigator->params().pathLegMode);
-        const bool pathLegSettle = (pathLegOn && _navigator->isSettlePhase());
-        const bool pathLegAny = (pathLegOn && (_navigator->isMovePhase()
-                                               || _navigator->isAligning()));
-        if (pathLegAny && !pathLegSettle)
-        {
-            // 直行/对准阶段：extBias 完全不动，保持上一次停稳校准的值
-            // MotionState.yaw = _yawGyro + extBias（extBias 锁定）
-        }
-        else
-        {
-            // Phase_Settle / 非 PathLegMode：正常校准
-            _yaw->applyExternalCorrection(localYaw, yawFixMs, fastTurn);
-        }
-        _st.yaw = _yaw->yaw();  // 统一走 _yawGyro + _extBias
+        // 对准/旋转期的偏置保护由 YawStabilizer 内部两层机制负责：
+        //   1. fastTurn：差分航向变化 >5°/s → 冻结偏置
+        //   2. 陀螺在转：gyro z >5°/s → 冻结偏置
+        // 不需要在这里再加一层对准冻结——多加一层反而导致对准结束后航向
+        // 与差分不一致，狗以为朝对了实际歪着，越走越偏触发重新对准。
+        _yaw->applyExternalCorrection(localYaw, yawFixMs, fastTurn);
+        _st.yaw = _yaw->yaw();
 
         // 诊断：报告"差分帧龄 + τ + 偏置 + 当前航向"。编排正常时偏置应在 ±3° 内
         // 缓慢变化（只吸收陀螺漂移）；若偏置持续被 3°/帧 顶着走，说明 τ 估小了。
@@ -1238,29 +1253,45 @@ void MainController::syncRtkFollow()
                    .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2);
     }
 
-    // 把"t-τ 的真值"接回此刻：pose(t) = RTK(t-τ) + [odom(t) - odom(t-τ)]
-    // τ≈0 时两项为 0，退化成旧行为，所以这一改动在 τ 未估出来前是安全的。
+    // 把"t-τ 的真值"接回此刻：pose(t) = RTK(t-τ) + τ 位移
+    // τ≈0 时第二项为 0，退化成旧行为，所以这一改动在 τ 未估出来前是安全的。
     //
-    // ============================================================
-    // 【2026-11-30 19:20 口径：位移优先取里程计实测，差分速度只兜底】
-    //
-    // 现场 18:42 日志（task2 绕着首个航点转 40 秒）的判决性证据：
-    //   · 差分速度是"相邻差分帧位移 / 时间"再做向量指数平滑。狗绕圈时
-    //     位移方向不断反转，向量互相抵消 —— 日志报 0.54m/s，而同期机体系
-    //     vx=1.18~1.24、差分相邻帧位移也是 1.18m/s，量值只剩一半；
-    //   · 外推不足的差额，每帧再被"一步对齐"一次性吃掉：[Anchor] 差分跟随
-    //     2.05/2.12m、[Rtk] 里程计坐标系重锚 2.05m/0ms，位姿 4Hz 跳 1~2m；
-    //   · 位姿一跳，目标方位角跟着跳 57°（targetYaw 7.3°→63.8°），
-    //     turnJoy 连续 30 秒贴着 1，狗绕着 1.5m 外的航点打转到不了。
-    //
-    // 里程计在这份日志里尺度是对的（vx 1.18~1.24 ↔ 差分位移 1.18m/s），
-    // 而 odom 环记录的是真实走过的折线，转弯时不会像速度向量那样抵消，
-    // 所以默认用它；只有在环里样本不足 / 原地转冻结时才退回差分速度外推。
+    // 口径沿革：11-30 曾改成"τ 位移优先取里程计环实测"（当时的现象是绕圈时
+    // 差分速度向量互相抵消、外推量只剩一半）。12-03 现场反过来暴露了它的问题：
+    // 里程计是 1Hz 成块刷新的，3m/s 时 odomAt(t-τ)/odomAt(t) 时同时不同块，
+    // 位移在 0 和一整块之间阶跃，遥控前进时图标先冲到真值前面又被拽回来。
+    // 现在改回"差分速度×τ"，与位姿每拍的 _vInt 外推用同一个速度源，两条链
+    // 同一时间轴；里程计只在前者失效（断流 >1.5s）时兜底。
     // ============================================================
     double odomDx = 0.0;
     double odomDy = 0.0;
     bool   dispOk = false;
-    if (_rtkDelaySec > 0.02 && _nav && _map.hasReference())
+
+    // ============================================================
+    // 【外推与补偿必须同源 2026-12-03 现场：遥控前进时图标先冲到前面又回来】
+    //
+    // 位姿每拍的前进量来自 _vInt（差分速度积分），τ 位移却取自里程计环——
+    // 两条链在 3m/s 时差出 1m 级：odom 是 1Hz 成块刷新，odomAt(t-τ)/odomAt(t)
+    // 经常落在同一块（差 0）或跨一整块（差 0.5~1m），于是补偿量在 0 和满值之间
+    // 阶跃，目标位置时前时后，图标就"跑前面 → 被拽回"。
+    // 口径改成：τ 位移也用 _rkVel（与 _vInt 同一个速度），两条链同一时间轴；
+    // 里程计只在差分速度失效（断流 >1.5s）时兜底。
+    // ============================================================
+    if (_rtkDelaySec > 0.02 && _rkVelValid)
+    {
+        // extra（格点保持时长）截到 0.35s：一格之内补一点，不让外推量自己长起来
+        double extra = 0.0;
+        if (_rkHoldSinceMs > 0 && nowFix > _rkHoldSinceMs)
+        {
+            extra = static_cast<double>(nowFix - _rkHoldSinceMs) / 1000.0;
+            if (extra > 0.35) extra = 0.35;
+        }
+        odomDx = _rkVelX * (_rtkDelaySec + extra);
+        odomDy = _rkVelY * (_rtkDelaySec + extra);
+        dispOk = true;
+    }
+
+    if (!dispOk && _rtkDelaySec > 0.02 && _nav && _map.hasReference())
     {
         const qint64 tDelay = nowFix - static_cast<qint64>(_rtkDelaySec * 1000.0);
         double ox0 = 0.0, oy0 = 0.0, ox1 = 0.0, oy1 = 0.0;
@@ -1299,19 +1330,8 @@ void MainController::syncRtkFollow()
             }
         }
     }
-    // 兜底：odom 环还没攒够 τ 的样本（刚启动 / 断流恢复）时，用差分速度外推。
-    // extra（格点保持时长）截到 0.35s：一格之内补一点，不让外推量自己长起来。
-    if (!dispOk && _rtkDelaySec > 0.02 && _rkVelValid)
-    {
-        double extra = 0.0;
-        if (_rkHoldSinceMs > 0 && nowFix > _rkHoldSinceMs)
-        {
-            extra = static_cast<double>(nowFix - _rkHoldSinceMs) / 1000.0;
-            if (extra > 0.35) extra = 0.35;
-        }
-        odomDx = _rkVelX * (_rtkDelaySec + extra);
-        odomDy = _rkVelY * (_rtkDelaySec + extra);
-    }
+    // 兜底：差分速度失效（断流 >1.5s）且里程计环也没样本时，τ 位移按 0 处理，
+    // 位姿原地等下一帧差分，绝不用 "速度×固定 τ" 硬推（那会把位姿推到真值前面）。
     applyRtkFollowTo(ax, ay, odomDx, odomDy);
 }
 
@@ -1453,14 +1473,12 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                 // 采信条件（三条都要满足）：
                 // 1) 相对改善：最优残差必须明显优于 τ=0（<60%）；
                 // 2) 绝对残差：最优残差必须 <0.15m，才算"真的对齐上了"；
-                // 3) 【τ 合理区间 0.5~2.2s】现场实测这条链路的延迟是 1.0~1.3s。
-                //    bestTau 落在 0 附近不是"没有延迟"，而是"不可辨识"：
-                //    打滑时里程计位移是差分位移的一个比例缩放，任何 τ 都拟合得上，
-                //    最优点就随机落在 0~0.3。采信它等于把补偿关掉，位姿立刻落后 1m+。
-                //    落在 3.0 也不对：那是断流补帧被当成了"延迟很长"。
+                // 3) 【τ 合理区间】12-04 差分升到 10Hz 之后，链路延迟就是
+                //    一帧的传输量级（0.1~0.3s），窗口改成 0.10~0.80s。
+                //    原来按 1Hz 链路写的 0.5~2.2s 在这条链路上永远不会采信。
                 const bool accept = (bestRes < res0 * 0.6)
                                     && (std::sqrt(bestRes) < 0.15)
-                                    && (bestTau >= 0.5) && (bestTau <= 2.2);
+                                    && (bestTau >= 0.10) && (bestTau <= 0.80);
                 if (accept)
                 {
                     // 指数平滑（0.85/0.15）：单帧估计算受格点锯齿影响很大，
@@ -1469,8 +1487,8 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
                     _rtkDelayLastAcceptMs = nowMs();
                 }
                 // 无论采信与否，都不允许跌破链路常数下限（见函数尾部说明）
-                if (_rtkDelaySec < 0.80)
-                    _rtkDelaySec = 0.80;
+                if (_rtkDelaySec < 0.15)
+                    _rtkDelaySec = 0.15;
 
                 const qint64 now = nowMs();
                 if (bestRes < 1e17 && (_rtkDelayLogMs == 0 || (now - _rtkDelayLogMs) >= 10000))
@@ -1493,13 +1511,12 @@ void MainController::updateRtkDelay(double ax, double ay, qint64 fixMs)
     _rkPrevFixX = ax;
     _rkPrevFixY = ay;
 
-    // 【τ 不许归零】现场已实测这条链路的延迟就是 1.0~1.3s（狗走了 1 秒多之后
-    // 差分才报出刚才的坐标）。原来"20s 没采信就 ×0.98 衰减到 0"的做法会让补偿
-    // 整段失效：位姿永久落后 v·τ≈1~1.3m，导航据此判"还没到"就一路冲过头。
-    // 现在宁可留一个保守下限，也不退回"不补偿"：
-    //   · 采信到过 → 只在超过下限时缓慢回落
-    //   · 从未采信 → 直接给下限（这一秒多的滞后是链路常数，不是待估量）
-    const double kDelayFloorSec = 0.80;
+    // 【τ 不许归零】12-04 差分升到 10Hz（约 100ms 一帧、内容真的在变）之后，
+    // 这条链路只剩"一帧传输"的固定滞后，所以下限从 0.80s 收到 0.15s。
+    // 0.80s 是 1Hz 时代的链路常数：那时它会按 v·τ 把位姿往前推 1.1m（1.4m/s），
+    // 于是"差分剩 0.39m、真值还有 1.20m"——18:51 冲出终点 2m 的一半在这儿。
+    // 但也不能给 0：断流/补帧时外推量归零，位姿会瞬间落后。
+    const double kDelayFloorSec = 0.15;
     const qint64 nowTail = nowMs();
     if (_rtkDelayLastAcceptMs == 0 || (nowTail - _rtkDelayLastAcceptMs) > 20000)
     {

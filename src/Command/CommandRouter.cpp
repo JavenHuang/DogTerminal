@@ -150,13 +150,9 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
         }
     }
     // ---- 差分角度口径（不做"朝东校验"）----
-    // 差分开机时角度是随机的、之后才稳定。mapreset 的语义就是：无论那一刻差分
-    // 报多少，都把它记成 0°（_rtkYawZero），之后每帧角度一律按
-    //   地图角 = 差分角 − 零位
-    // 换算（见 syncRtkFollow），YawFollow=true 时每帧直接钉入位姿。
-    // 所以绝对差分角本身没有"应该是多少"的含义，不能拿它判断狗有没有摆正朝东——
-    // 那样只会把正常任务误拒。地图 0° 是否等于世界正东，只取决于 mapreset 那一刻
-    // 狗的摆放，属于现场摆位；运行期不纠正、不重标定。
+    // 差分给的是绝对航向：0=正东、顺时针 0~360（90=南、270=北），与地图系同轴，
+    // 因此地图角 = 差分角（零位恒 0，见 MainController::resetMapReference）。
+    // 标定只在启动时做一次（差分稳定后自动建参考），运行期不重标定。
 
     // 速度与到达半径：服务端下发值优先，下发 0（或负值）视为"用终端默认"。
     //
@@ -180,16 +176,18 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
     // 服务端常下发 1.00m，会把终端 0.4 的默认盖掉，导致每次停在离末点 1m。
     // 按 Nav/ArriveRadiusMax 钳位（默认 0.5），服务端要更细可给 0.4~0.5。
     const double arriveMax = _cfg.navParams.arriveRadiusMax;
-    // 【2026-11-29 不再钳位服务端下发值】用户口径：服务端下发是啥就是啥。
-    // 原来超过 ArriveRadiusMax(0.5) 会被砍到 0.5 —— 这是终端单方面篡改下发值。
-    // 现在原样使用，只在超出精度预算时告警，由 UIEDC 侧决定要不要把
-    // arriveRadius 调到 0.3~0.4（路径误差预算 ≤1m）。
+    // 【2026-12-04 改回钳位】服务端固定下发 1.00m，而位姿还要按链路延迟做
+    // v·τ 外推 —— 12-04 17:42 现场：真值离终点还有 2.41m，终端已经报
+    // "剩余 0.949m 已到达" 停车，等于每段都差 2m 没走到。
+    // 精度预算 ≤1m，半径本身不能吃掉整个预算：按 ArriveRadiusMax(0.5) 钳位，
+    // 不改 UIEDC，最多在日志里提示。
     if (arriveMax > 0.0 && arriveRadius > arriveMax)
     {
         qWarning().noquote()
-            << QStringLiteral("[Nav] 服务端下发到达半径 %1m 超过 %2m：按原值执行"
-                              "（路径误差预算 ≤1m，建议把 UIEDC 的 arriveRadius 改到 0.3~0.4）")
+            << QStringLiteral("[Nav] 服务端到达半径 %1m > 终端上限 %2m：按 %2m 执行"
+                              "（否则会提前 1m 停车，路径误差直接吃掉整个预算）")
                    .arg(arriveRadius, 0, 'f', 2).arg(arriveMax, 0, 'f', 2);
+        arriveRadius = arriveMax;
     }
 
     // 地图坐标启用时服务器下发的是地图坐标，需反变换为狗局部坐标
@@ -375,20 +373,22 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
     // 服务端常下发 1.00m，会把终端 0.4 的默认盖掉，导致每次停在离末点 1m。
     // 按 Nav/ArriveRadiusMax 钳位（默认 0.5），服务端要更细可给 0.4~0.5。
     const double arriveMax = _cfg.navParams.arriveRadiusMax;
-    // 【2026-11-29 不再钳位服务端下发值】用户口径：服务端下发是啥就是啥。
-    // 原来超过 ArriveRadiusMax(0.5) 会被砍到 0.5 —— 这是终端单方面篡改下发值。
-    // 现在原样使用，只在超出精度预算时告警，由 UIEDC 侧决定要不要把
-    // arriveRadius 调到 0.3~0.4（路径误差预算 ≤1m）。
+    // 【2026-12-04 改回钳位】服务端固定下发 1.00m，而位姿还要按链路延迟做
+    // v·τ 外推 —— 12-04 17:42 现场：真值离终点还有 2.41m，终端已经报
+    // "剩余 0.949m 已到达" 停车，等于每段都差 2m 没走到。
+    // 精度预算 ≤1m，半径本身不能吃掉整个预算：按 ArriveRadiusMax(0.5) 钳位，
+    // 不改 UIEDC，最多在日志里提示。
     if (arriveMax > 0.0 && arriveRadius > arriveMax)
     {
         qWarning().noquote()
-            << QStringLiteral("[Nav] 服务端下发到达半径 %1m 超过 %2m：按原值执行"
-                              "（路径误差预算 ≤1m，建议把 UIEDC 的 arriveRadius 改到 0.3~0.4）")
+            << QStringLiteral("[Nav] 服务端到达半径 %1m > 终端上限 %2m：按 %2m 执行"
+                              "（否则会提前 1m 停车，路径误差直接吃掉整个预算）")
                    .arg(arriveRadius, 0, 'f', 2).arg(arriveMax, 0, 'f', 2);
+        arriveRadius = arriveMax;
     }
 
     // 地图坐标 → 狗局部坐标
-    // 例外同上：Map/ServerCoord=local（默认）时服务端下发的已经是局部坐标，
+    // 例外同上：Map/ServerCoord=local 时服务端下发的已经是局部坐标，
     // 逐个点反变换会把整条路径搬到别的位置上去。
     const bool needMapToLocal = _map.isActive() && !_map.params().serverLocalCoord;
     QVector<QPointF> localPts;
@@ -424,48 +424,11 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
     const quint32 prevTaskId = _navigator.taskId();
     const bool prevSoftArrived = _navigator.isSoftArrived();
 
-    // 近目标去重：新路径首点与在途目标相距 <1.00m → 不接受，继续执行旧任务
-    // if (wasActive && prevTaskId != 0 && !prevSoftArrived)
-    // {
-    //     const double dxSame = localPts.first().x() - _navigator.targetLocalX();
-    //     const double dySame = localPts.first().y() - _navigator.targetLocalY();
-    //     const double sameDist = std::sqrt(dxSame * dxSame + dySame * dySame);
-    //     if (sameDist < 1.00)
-    //     {
-    //         qInfo().noquote()
-    //             << "[Main] 忽略路径 task" << cmd.taskId << "：首点与在途 task"
-    //             << prevTaskId << "目标只差" << QString::number(sameDist, 'f', 2)
-    //             << "m（<1.00m）→ 继续执行旧任务";
-    //         return;
-    //     }
-    // }
-
-    // 【同终点去重】新路径末点与在途路径末点相距 <1.00m → 视为“同一条任务被
-    // 上游重新截了一段”，不接受。服务端每拍会挤掉已走的前导点，路径“看着变了”，
-    // 若每次接受，狗就每拍被重新指派一次 → 现场走走停停、还会掉头去追旧点。
-    // if (wasActive && prevTaskId != 0 && !prevSoftArrived && _navigator.pathMode())
-    // {
-    //     const double fdx = localPts.last().x() - _navigator.pathFinalLocalX();
-    //     const double fdy = localPts.last().y() - _navigator.pathFinalLocalY();
-    //     const double fDist = std::sqrt(fdx * fdx + fdy * fdy);
-    //     if (fDist < 1.00)
-    //     {
-    //         qInfo().noquote()
-    //             << "[Main] 忽略路径 task" << cmd.taskId << "：末点与在途 task"
-    //             << prevTaskId << "末点只差" << QString::number(fDist, 'f', 2)
-    //             << "m（<1.00m）→ 继续执行旧任务";
-    //         return;
-    //     }
-    // }
-
-    // 【2026-11-29 同路径截短去重】取代此前被注释掉的两段"1m 容差"判据。
-    // 服务端每拍会把已走过的前导点从路径里挤掉，末点不变 —— 路径"看着变了"。
-    // 若每拍都接受，狗就每拍被重新指派一次：现场表现为走走停停、甚至掉头去追
-    // 已经走过的最前面那个点。
+    // 【同路径截短去重】服务端每拍会把已走过的前导点从路径里挤掉，末点不变 ——
+    // 路径"看着变了"。若每拍都接受，狗就每拍被重新指派一次：现场表现为走走停停、
+    // 甚至掉头去追已经走过的最前面那个点。
     // 判据：新路径的每一个点都落在旧路径折线上（点到线段距离 ≤ 0.30m），
     // 且新路径点数不多于旧路径 → 它只是同一条路径被截短，忽略。
-    // 不用"首点/末点相距 <1m"那两个判据，是因为它们会把"相邻的新任务"误杀
-    // （现场存在两条任务首末点相距不到 1m 的情况）。
     if (wasActive && prevTaskId != 0)
     {
         const QVector<QPointF> &oldPts = _navigator.getPath();
@@ -723,7 +686,7 @@ void CommandRouter::handleMapCalibCmd(const QByteArray &body)
                             QStringLiteral("差分未就绪，地图参考未建立（等差分上报几帧再试）"));
             return;
         }
-        qInfo().noquote() << "[Map] 参考已重建（当前点=O点 朝向=0°正东）:" << _map.describe();
+        qInfo().noquote() << "[Map] 参考已重建（位置/航向均取差分绝对坐标）:" << _map.describe();
         // 从这里开始进入"走一段、标一次"的行程监控，直到 mapline/MAPCHECK 收尾
         _host.beginLineTrace();
         // 参考一建好就有一份可用标定：k=尺度、α=refYaw。之后靠近距离 mapline 定方向即可。
@@ -817,6 +780,16 @@ void CommandRouter::handleMapCalibCmd(const QByteArray &body)
         break;
     }
     case DogProtocol::MC_DISABLE:
+        // 地图系是任务坐标的唯一基准：运行期把它关掉等于作废已标定的原点，
+        // 而"只标定一次"又不允许重建 —— 一次误触本次启动就废了。因此标定后拒收。
+        if (_host.mapReferenceLocked())
+        {
+            qWarning().noquote()
+                << QStringLiteral("[Map] 关闭地图坐标被拒绝: 本次启动已标定（需重启终端）");
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                            QStringLiteral("本次启动已标定，地图坐标不能关闭（需重启终端）"));
+            return;
+        }
         _map.clearReference();
         qInfo() << "[Map] 地图坐标变换已关闭，回到原始局部坐标";
         _report.publishFeedback(cmd.taskId, DogProtocol::MR_ACCEPTED,

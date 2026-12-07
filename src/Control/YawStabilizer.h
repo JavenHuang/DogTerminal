@@ -102,6 +102,8 @@ private:
     bool _yawInit = false;
     double _yawCorrected = 0.0;   // 稳定后的局部 yaw（逆时针为正）
     double _lastRawYaw = 0.0;
+    int    _rawJumpSign = 0;       // raw yaw 超物理上限帧的符号（+1/-1）
+    int    _rawJumpSameN = 0;      // 连续同号超限帧数（≥3 认作真实转向）
     double _gyroAccum = 0.0;      // 自上次 raw yaw 变化以来的陀螺积分 rad
     // 【2026-11-30 18:07】最近一次 z 轴角速度（rad/s，已按 kMaxTurnRateDeg 钳位前）。
     // 用途：applyExternalCorrection 判"狗是否真在转"。转动期一格差分角都不采信，

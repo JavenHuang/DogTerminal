@@ -4,7 +4,6 @@
 #include <QByteArray>
 #include <QString>
 #include <QtGlobal>
-#include <deque>
 
 #include "Control/RtkJumpGate.h"
 #include "Convert/RtkAnchor.h"
@@ -89,18 +88,14 @@ public:
     // yawRad：可选出参，地图系航向（0=正东，顺时针为正，rad）；不需要传 nullptr。
     bool lastFix(double *x, double *y, qint64 *recvMs, double *yawRad = nullptr) const;
 
-    // ---- 差分帧派生量（替代狗状态数据做导航主链路）----
-    // 不用 IMU gyro/里程计 yawRate——直接从连续差分帧的位移差推航向和角速度。
-    // 狗自旋 50°/s 会直接反映在差分航向变化率里，不经过狗状态的黑盒。
-    // localYaw：连续帧位移 atan2，3 帧滑窗平均，map→local 坐标变换后
-    bool diffLocalYaw(double *localYawRad) const;
-    // localYawRate：差分航向变化率 rad/s，限幅 ±60°/s
-    bool diffLocalYawRate(double *localYawRateRad) const;
-    // localSpeed：差分位移 / 帧间隔 m/s
-    bool diffLocalSpeed(double *localSpeedMps) const;
-
     // 诊断：是否已收到过差分帧 / 最近一帧时刻（上报与打印用）
     bool seen() const { return _rtkSeen; }
+
+    // 航向偏置是否已可用：AutoYawOffset=false 时恒为 true（直接用 ini 值）；
+    // =true 时只有"启动静止窗口"跑完、自动标定锁定后才为 true。
+    // 参考建立/导航都必须等它，否则整张地图的航向会偏一个安装角。
+    bool yawOffsetLatched() const;
+    double yawOffsetDeg() const;   // 当前实际生效的偏置（自动标定值 或 ini 值）
     qint64 lastRecvMs() const { return _rtkRecvMs; }
     quint32 frames() const { return _rtkFrames; }
     quint32 badJumps() const { return _jump.badJumps(); }
@@ -146,14 +141,16 @@ private:
     qint64 _rtkPrevCheckMs = 0;
     qint64 _rtkDpsiWarnMs = 0;
 
-    // ---- 差分帧历史 buffer（最近 5 帧原始位姿，供 diffLocalYaw/YawRate/Speed 用）----
-    // 存地图坐标（差分原始值），需要 local 坐标时由调用方做 map→local 变换。
-    struct RtkFrameSample
-    {
-        double mx, my, myawRad;
-        qint64 recvMs;
-    };
-    std::deque<RtkFrameSample> _frameHistory;   // 最近 5 帧
+    // ---- 航向偏置自动标定（启动一次：靠"狗朝东摆放"这一物理前提）----
+    bool   _yawOffAutoLatched = false;
+    bool   _yawOffFixedLogged = false;   // 固定偏置模式只打一次口径日志
+    double _yawOffAutoRad = 0.0;      // 锁定的偏置（rad，加在差分原值上）
+    double _yawOffSinSum = 0.0;
+    double _yawOffCosSum = 0.0;
+    double _yawOffSpreadDeg = 0.0;    // 窗口内相对圆周均值的最大偏离
+    int    _yawOffCount = 0;
+    qint64 _yawOffStartMs = 0;
+    qint64 _yawOffLastLogMs = 0;
 };
 
 #endif  // RTK_POSE_TRACKER_H

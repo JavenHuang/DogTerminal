@@ -106,6 +106,12 @@ struct TerminalConfig
     // 与实际差几十度、headingErr 算出来≈0，狗满速自转也没人管（16:35 段）。
     // 0 = 关闭（回到"超门限一律丢弃"的旧行为）。
     int    poseExtRejectPersistN = 6;   // [Pose] ExtRejectPersistN（默认 6 帧 ≈ 1.6s）
+    // 【raw yaw 单帧物理上限 · 2026-12-04】差分升到 10Hz 后，raw 航向仍会偶发
+    // 单帧跳 50~170°（当晚 8 分钟 10 次，且陀螺同期只转 1~8°、"同号=否"）。
+    // 这种帧原来只告警、照旧推进，等于把整条航向链平移 170°，导航立刻满舵乱走
+    // （18:07 那跑"跑飞"就是它）。true = 超过物理上限的这一帧丢掉、沿用陀螺推进，
+    // 连续 3 帧同号超限则认作真实转向放行。
+    bool   poseRawYawHold = true;       // [Pose] RawYawHoldOnJump（默认 true）
     double poseDispMinDist;     // 直线位移窗口长度（m）
     double poseDispMinSpeed;    // 进入窗口的最小速度（m/s）
     double poseDispCorrectDeg;  // 轻度修正门限（度）
@@ -137,11 +143,6 @@ struct TerminalConfig
     // 而这段时间差分（MQ 通道）一直正常、导航位姿完全可信，停一次就报废整个任务。
     // 所以只要差分还在，就继续走；只有"差分也断流"或"连续这么久没有任何狗包"才停输出。
     int navDogSilenceLostMs;     // 状态包停推的硬失联容差 ms（默认 8000，0=只按差分断流判）
-    // 降级窗口里的前进量缩放（默认 0.4）：停推期间位姿只剩"差分跨格"的阶梯
-    // （格点 0.61×0.42m，格内冻结），全速前进时一个格点只对应 0.3s 位移，
-    // 闭环还没看到动就已经冲过一格，表现是"冲一下顿一下"。压低前进量让
-    // 一个格点约对应 1s 行走，阶梯滞后相对位移就小了。1.0=不降速。
-    double navDegradedSpeedScale;
 
     // ---- 差分(RTK)绝对位姿（服务器约 200ms 下发一次）----
     // 第一阶段只做"接收 → 换算 → 比对 → 打印"，不参与导航与上报，
@@ -163,6 +164,11 @@ struct TerminalConfig
     double rtkAntennaX;          // 天线相位中心相对狗体中心的前向偏置 m（前为正）
     double rtkAntennaY;          // 天线相位中心相对狗体中心的左向偏置 m（左为正）
     double rtkYawOffsetDeg;      // 天线基线方向与狗体纵轴的固定夹角 度（装反/装偏用）
+    bool   rtkAutoYawOffset;     // 启动静止窗口自动解该夹角（默认 true；此时忽略上面的手填值）
+    // 建参考时是否要求"狗朝东、航向≈0"（只影响那条自检告警）。
+    // 【2026-12-04】取消启动标定后默认 false：差分航向本身就是狗体真值，
+    // 开机朝哪都不影响，不该再拿"应≈0"去判它。
+    bool   rtkCheckEastAtBoot = false;   // [Rtk] CheckEastAtBoot
     // ---- 融合与在线标定（第二阶段） ----
     bool   rtkUseForPose;        // 融合位姿是否用于导航与上报（默认 true）
     bool   rtkAutoCalib;         // 是否在线自动解尺度与转角（默认 true）

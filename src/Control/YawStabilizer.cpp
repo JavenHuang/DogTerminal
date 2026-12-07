@@ -302,9 +302,9 @@ void YawStabilizer::applyExternalCorrection(double localYawRad, qint64 fixMs,
     // 真转弯由陀螺链自己跟、不经过这里。
     //
     // maxStepRad：外部指定的单帧偏置吸收上限（rad）。
-    //   - 默认值 -1.0 → 用硬编码 10°/帧（对准/快转阶段，快速收敛）
-    //   - 直行阶段传 2°/帧（只吸收漂移，不被自旋/差分跳变带飞）
-    const double kDefaultMaxStep = 10.0 / kRadToDeg;
+    //   - 默认值 -1.0 → 用硬编码 2°/帧（≈32°/s @16Hz，只吸收漂移，不被自旋/差分跳变带飞）
+    //   - 需要快速收敛的场景可传更大值（如初始建参考时）
+    const double kDefaultMaxStep = 2.0 / kRadToDeg;
     const double maxStep = (maxStepRad > 0.0) ? maxStepRad : kDefaultMaxStep;
     double step = err;
     if (step > maxStep) step = maxStep;
@@ -530,12 +530,22 @@ void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
         // 60°，PP 满舵反向，狗边走边画弧。
         const double dtRaw = qMin(dt, 1.2);   // 断流后首帧不放大允许量
         const double rawAllowDeg = qMin(kMaxTurnRateDeg * dtRaw + 10.0, 60.0);
+        bool useRaw = true;
         if (std::fabs(dRaw) * kRadToDeg > rawAllowDeg)
         {
-            // 【信任基线版 2026-11-30】只告警，本帧仍按 raw 推进。
-            // 原来这里丢帧、改用陀螺推进：实测 18:26 段 raw 0.2s 从 154° 跳到
-            // -135.7°，被判野值丢掉后稳定航向凭空少转 60°，PP 满舵反向、边走边
-            // 画弧。现在先证明"不拦"能不能走直，判断链后续再逐条加回来。
+            // 【2026-12-04 10Hz 差分下的新证据】原来这里"只告警、照旧推进"，
+            // 前提是 1Hz 时 1 秒内转 60° 是真的。差分升到 10Hz 后这前提不成立：
+            // 单帧 70ms 里 raw 跳 50~170°、同期陀螺只转 1~8°，8 分钟出现 10 次，
+            // 且每次推进都把整条航向链平移几十到一百多度，导航随即使满舵乱走
+            // ——18:07 那跑"跑飞"就是这一条链。改为：超限帧丢弃、沿用陀螺推进，
+            // 但连续 3 帧同号超限就认作真实转向（防"真转了却一直不放行"）。
+            const int sgn = (dRaw >= 0.0) ? 1 : -1;
+            if (sgn == _rawJumpSign) ++_rawJumpSameN;
+            else { _rawJumpSign = sgn; _rawJumpSameN = 1; }
+
+            if (_cfg.poseRawYawHold && _rawJumpSameN < 3)
+                useRaw = false;
+
             static qint64 s_lastRawJumpLogMs = 0;
             const qint64 nowJ = nowMs();
             if ((nowJ - s_lastRawJumpLogMs) > 2000)
@@ -543,20 +553,32 @@ void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
                 s_lastRawJumpLogMs = nowJ;
                 qWarning().noquote()
                     << QStringLiteral("[Pose] raw yaw 帧间差 %1° 超过物理上限 %2°"
-                                      "（63°/s × %3s + 10°）：仅告警，本帧仍按 raw 推进")
+                                      "（63°/s × %3s + 10°）：%4（连续同号 %5 帧）")
                            .arg(dRaw * kRadToDeg, 0, 'f', 1)
                            .arg(rawAllowDeg, 0, 'f', 1)
-                           .arg(dtRaw, 0, 'f', 2);
+                           .arg(dtRaw, 0, 'f', 2)
+                           .arg(useRaw ? QStringLiteral("认作真实转向，放行")
+                                       : QStringLiteral("判野值，丢弃本帧、沿用陀螺"))
+                           .arg(_rawJumpSameN);
             }
+        }
+        else
+        {
+            _rawJumpSameN = 0;
         }
         // 【信任基线版 2026-11-30】改为"残差校正"而不是"整段相加"。
         // 重复帧期间已经用陀螺按 20Hz 推进了一段（累计在 _gyroAccum 里），
         // 而 dRaw 是同一 1 秒窗口的真实总转角。若直接再 +dRaw 就重复累加了
         // （转 45° 会变成 90°）。这里只补 (dRaw - _gyroAccum) 的差。
-        _yawGyro = DogProtocol::radStd(_yawGyro + (dRaw - _gyroAccum));
+        if (useRaw)
+        {
+            _yawGyro = DogProtocol::radStd(_yawGyro + (dRaw - _gyroAccum));
+            _lastRawYaw = raw;               // 只有放行的帧才做下一帧的基准
+        }
+        // 丢弃时：_yawGyro 保留陀螺已推进的 _gyroAccum，_lastRawYaw 不动，
+        // 下一帧仍与"最后一个好值"比较，链路不会因为一帧野值整体平移。
         _gyroAccum = 0.0;
         _yawSuspect = false;
-        _lastRawYaw = raw;
         // 陀螺链航向入库：差分帧到达时要用"t-τ 时刻"的值做比较（见 gyroYawAt）
         pushGyroHist(now, _yawGyro);
         _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
@@ -767,7 +789,12 @@ void YawStabilizer::updateMotionHeading(const DogOdom &odom, const DogImu &imu)
         return;
     }
 
-    const double dispYaw = std::atan2(dy, dx);
+    // 【走反修正 2026-12-03】_yawCorrected 是"0=东、顺时针为正"口径
+    // （MainControllerPose：yaw = -imu.rpy[2]），而 atan2(dy,dx) 是逆时针口径。
+    // 两者差一次镜像：原地直行时 res 恒为 ~2θ，一旦超过 reanchor 门限就会
+    // "依据直行位移重建航向"，把顺时针航向硬写成逆时针值 → 航向被反复拉歪，
+    // 下游 PP 的 headingErr 随之反号（走反）。这里把位移方向换到同一口径。
+    const double dispYaw = std::atan2(-dy, dx);
     const double res = DogProtocol::radStd(dispYaw - _yawCorrected);
     _dispYaw = dispYaw;
     _dispYawValid = true;

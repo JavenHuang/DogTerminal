@@ -34,7 +34,6 @@ TerminalConfig::TerminalConfig()
     , navCtrlTickMs(50)
     , navCtrlStaleStopMs(3000)
     , navDogSilenceLostMs(8000)
-    , navDegradedSpeedScale(0.4)
     , rtkEnabled(false)
     , rtkRoutingKey(QStringLiteral("la"))
     , rtkDiffId(0)
@@ -46,6 +45,7 @@ TerminalConfig::TerminalConfig()
     , rtkAntennaX(0.0)
     , rtkAntennaY(0.0)
     , rtkYawOffsetDeg(0.0)
+    , rtkAutoYawOffset(true)
     , rtkUseForPose(true)
     , rtkAutoCalib(true)
     , rtkCalibMinSamples(4)
@@ -206,6 +206,7 @@ bool TerminalConfig::load(const QString &iniPath)
     poseDispAssist = s.value("Pose/DispHdgAssist", true).toBool();
     poseExternalYawRef = s.value("Pose/ExternalYawRef", true).toBool();
     poseExtRejectPersistN = qBound(0, s.value("Pose/ExtRejectPersistN", 6).toInt(), 100);
+    poseRawYawHold  = s.value("Pose/RawYawHoldOnJump", true).toBool();
     poseDispMinDist = s.value("Pose/DispHdgMinDist", 0.8).toDouble();
     poseDispMinSpeed = s.value("Pose/DispHdgMinSpeed", 0.12).toDouble();
     poseDispCorrectDeg = s.value("Pose/DispHdgCorrectDeg", 15.0).toDouble();
@@ -257,7 +258,10 @@ bool TerminalConfig::load(const QString &iniPath)
                                         * 3.14159265358979323846 / 180.0;
     navParams.alignSlowMaxTurnRate = s.value("Nav/AlignSlowMaxTurnRate", 0.4).toDouble();
     navParams.kpHoldYaw            = s.value("Nav/KpHoldYaw", 1.0).toDouble();
-    navParams.kpDist               = s.value("Nav/KpDist", 0.6).toDouble();
+    // 简单版(SteeringMode=2)的航向延迟补偿：控制用 yaw + yawRate×本值。
+    // 差分/状态反馈比狗体晚约 1s，对准时 40°/s 会冲过目标 37°（12-04 实测
+    // 89.7° 的段方向冲到 127.4°），补偿后控制器能提前收油。
+    navParams.ctrlLeadSec          = qBound(0.0, s.value("Nav/CtrlLeadSec", 0.70).toDouble(), 1.5);
     navParams.kpVel                = s.value("Nav/KpVel", 0.2).toDouble();
     navParams.maxTurnRate          = s.value("Nav/MaxTurnRate", 1.2).toDouble();
     // PP 专用转向角速度上限：与 MaxTurnRate 分开。MaxTurnRate 供原地对准/旋转
@@ -324,7 +328,6 @@ bool TerminalConfig::load(const QString &iniPath)
     if (navParams.startupIgnoreMs < 0)
         navParams.startupIgnoreMs = 0;
     // 收油段 + 抗振荡（两种速度模式都强制启用收油衰减，防快速巡航过冲）
-    navParams.stopArriveRadiusMul  = s.value("Nav/StopArriveRadiusMul", 1.5).toDouble();
     navParams.minCreepSpeed        = s.value("Nav/MinCreepSpeed", 0.25).toDouble();
     navParams.stopBodyVxDeadzone   = s.value("Nav/StopBodyVxDeadzone", 0.05).toDouble();
     navParams.arriveRadiusDefault  = s.value("Nav/ArriveRadiusDefault", 0.40).toDouble();
@@ -332,7 +335,6 @@ bool TerminalConfig::load(const QString &iniPath)
     if (navParams.arriveRadiusMax > 0.0
         && navParams.arriveRadiusMax < navParams.arriveRadiusDefault)
         navParams.arriveRadiusMax = navParams.arriveRadiusDefault;
-    navParams.softArriveRadiusMul  = s.value("Nav/SoftArriveRadiusMul", 0.25).toDouble();
     navParams.arriveLeadSec        = s.value("Nav/ArriveLeadSec", 1.0).toDouble();
     if (navParams.arriveLeadSec < 0.0)
         navParams.arriveLeadSec = 0.0;
@@ -342,10 +344,13 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.maxAccel             = s.value("Nav/MaxAccel", 1.0).toDouble();
     navParams.maxDecel             = s.value("Nav/MaxDecel", 2.0).toDouble();
 
-    // ---- 转向律：1=PurePursuit（默认，边走边转，避免腿足原地打滑）0=AlignThenGo ----
-    navParams.steeringMode = (s.value("Nav/SteeringMode", 1).toInt() == 1)
-                                 ? Navigator::Steering_PurePursuit
-                                 : Navigator::Steering_AlignThenGo;
+    // ---- 转向律：2=SimpleLeg（段首转正→直走，简单版）1=PurePursuit 0=AlignThenGo ----
+    {
+        const int sm = s.value("Nav/SteeringMode", 2).toInt();
+        navParams.steeringMode = (sm == 2) ? Navigator::Steering_SimpleLeg
+                               : (sm == 1) ? Navigator::Steering_PurePursuit
+                                           : Navigator::Steering_AlignThenGo;
+    }
     navParams.ppLookaheadMin = s.value("Nav/PpLookaheadMin", 1.5).toDouble();
     navParams.ppLookaheadMax = s.value("Nav/PpLookaheadMax", 2.4).toDouble();
     navParams.ppLookaheadK   = s.value("Nav/PpLookaheadK", 0.70).toDouble();
@@ -369,33 +374,34 @@ bool TerminalConfig::load(const QString &iniPath)
     // 每段：段首原地用陀螺对准 → 开环速度直行 → 差分位置只做横距慢修正
     navParams.pathLegMode    = s.value("Nav/PathLegMode", 1).toInt() != 0;
     navParams.legAlignTolRad = qBound(0.5, s.value("Nav/LegAlignTolDeg", 3.0).toDouble(),
-                                      20.0) * 3.14159265358979323846 / 180.0;
+                                      179.0) * 3.14159265358979323846 / 180.0;
+    // ---- 边走边转（2026-12-04）----
+    // 两道"停车转正"的闸：LegAlignTolDeg（段首）与 MoveTurnStopDeg（直行中）。
+    // 都放到 >90° 就是"过弯不站住、走弧线转过去"；180°掉头建议仍留一道闸。
+    navParams.moveTurnStopRad = qBound(10.0, s.value("Nav/MoveTurnStopDeg", 35.0).toDouble(),
+                                       179.0) * 3.14159265358979323846 / 180.0;
+    navParams.moveTurnCapRad  = qBound(0.05, s.value("Nav/MoveTurnCapRad", 0.35).toDouble(), 1.20);
+    // 拐角限速：离当前航点 CornerSlowDist 内、且下一步要拐 > CornerSlowDeg，
+    // 速度压到 CornerSlowSpeed。不压速就会以大半径切角（v/ω：1.4m/s÷0.7rad/s=2m）。
+    navParams.cornerSlowRad   = qBound(0.0, s.value("Nav/CornerSlowDeg", 180.0).toDouble(),
+                                       180.0) * 3.14159265358979323846 / 180.0;
+    navParams.cornerSlowMps   = qBound(0.0, s.value("Nav/CornerSlowSpeed", 0.45).toDouble(), 2.0);
+    navParams.cornerSlowDistM = qBound(0.2, s.value("Nav/CornerSlowDist", 1.2).toDouble(), 6.0);
     navParams.legCteGain     = qBound(0.0, s.value("Nav/LegCteGain", 0.5).toDouble(), 3.0);
-    navParams.legCteMaxRad   = qBound(0.0, s.value("Nav/LegCteMaxDeg", 15.0).toDouble(),
+    navParams.legCteMaxRad   = qBound(0.0, s.value("Nav/LegCteMaxDeg", 5.0).toDouble(),
                                       45.0) * 3.14159265358979323846 / 180.0;
+    navParams.legCteKi       = qBound(0.0, s.value("Nav/LegCteKi", 0.08).toDouble(), 1.0);
+    navParams.legCteIntMaxRad = qBound(0.0, s.value("Nav/LegCteIntMaxDeg", 2.0).toDouble(),
+                                       20.0) * 3.14159265358979323846 / 180.0;
+    // 偏航角补偿：β = 实测航迹角 − 体轴航向。不补偿时"体轴对准了但只发前进
+    // 会斜着走/绕圈"；补偿后体轴故意偏 −β，让实际前进方向对准路径。
+    navParams.legCrabComp    = s.value("Nav/LegCrabComp", true).toBool();
+    navParams.legCrabMaxRad  = qBound(0.0, s.value("Nav/LegCrabMaxDeg", 20.0).toDouble(),
+                                      40.0) * 3.14159265358979323846 / 180.0;
     navParams.legNearSlowM   = qBound(0.0, s.value("Nav/LegNearSlowM", 2.0).toDouble(), 20.0);
     navParams.legNearSpeedMps = qBound(0.0, s.value("Nav/LegNearSpeedMps", 0.5).toDouble(),
                                        5.0);
 
-    // 走—停—校：每走 LegChunkM 停一次，用差分停稳锚点（1.2s）校核位姿。
-    // 0 = 关闭，恢复连续行走。
-    navParams.legChunkM   = qBound(0.0, s.value("Nav/LegChunkM", 3.0).toDouble(), 50.0);
-    navParams.legSettleMs = qBound(qint64(500),
-                                   s.value("Nav/LegSettleMs", 2800).toLongLong(),
-                                   qint64(10000));
-
-    // 轨迹方向闭环 + 安装偏差角自学习（2026-12-02）
-    // 差分 yaw ≠ 狗体实际前进方向，用差分轨迹方向做闭环 + 停稳自学习固定偏差角。
-    navParams.legTrackKp = qBound(0.0, s.value("Nav/LegTrackKp", 0.3).toDouble(), 3.0);
-    navParams.legTrackMaxTurnRate = qBound(0.02, s.value("Nav/LegTrackMaxTurnRate", 0.17).toDouble(), 1.0);
-    navParams.legTrackDeadzoneRad = qBound(0.0, s.value("Nav/LegTrackDeadzoneDeg", 8.0).toDouble(), 45.0) * 3.14159265358979323846 / 180.0;
-    navParams.legTrackMinStepM = qBound(0.05, s.value("Nav/LegTrackMinStepM", 0.3).toDouble(), 2.0);
-    navParams.legTrackBiasAlpha = qBound(0.05, s.value("Nav/LegTrackBiasAlpha", 0.4).toDouble(), 1.0);
-    navParams.legTrackBiasMaxRad = qBound(10.0, s.value("Nav/LegTrackBiasMaxDeg", 60.0).toDouble(), 180.0) * 3.14159265358979323846 / 180.0;
-    // 偏差角初值：跑一次后把 "[Leg] 偏差角学习" 的收敛值抄到 ini，下次启动直接补偿。
-    navParams.headingBiasInitRad = qBound(-navParams.legTrackBiasMaxRad,
-                                          s.value("Nav/HeadingBiasDeg", 0.0).toDouble() * 3.14159265358979323846 / 180.0,
-                                          navParams.legTrackBiasMaxRad);
     // 原地空转脱困（Pure Pursuit 专用）：检测到"在转但在走"却没有实际位移时，
     // 前进量归零、先原地把朝向拧过来，避免原地画圈
     navParams.ppStuckSec     = s.value("Nav/PpStuckSec", 4.0).toDouble();
@@ -433,8 +439,6 @@ bool TerminalConfig::load(const QString &iniPath)
     navCtrlStaleStopMs = qBound(0, s.value("Nav/CtrlStaleStopMs", 3000).toInt(), 30000);
     // 降级后还允许盲走多久才算硬失联（0=只要差分还在就一直走）
     navDogSilenceLostMs = qBound(0, s.value("Nav/DogSilenceLostMs", 8000).toInt(), 60000);
-    // 降级窗口里的前进量缩放：0.1~1.0，1.0=不降速（差分格点 0.6m 已足够细）
-    navDegradedSpeedScale = qBound(0.1, s.value("Nav/DegradedSpeedScale", 0.4).toDouble(), 1.0);
 
     // ---- 差分(RTK)绝对位姿：第一阶段只观测，不接管控制 ----
     // 服务器约 200ms 下发一帧本地 ENU 位置与真航向，终端只做换算与比对。
@@ -452,6 +456,10 @@ bool TerminalConfig::load(const QString &iniPath)
     rtkAntennaX     = qBound(-2.0, s.value("Rtk/AntennaOffsetX", 0.0).toDouble(), 2.0);
     rtkAntennaY     = qBound(-2.0, s.value("Rtk/AntennaOffsetY", 0.0).toDouble(), 2.0);
     rtkYawOffsetDeg = qBound(-180.0, s.value("Rtk/YawOffsetDeg", 0.0).toDouble(), 180.0);
+    // 默认开：启动静止窗口自动解"狗朝东时差分报多少"，把 YawOffsetDeg 算出来，
+    // 现场只需把狗摆朝东，不用再手改 ini（安装角变了也能自己跟上）。
+    rtkAutoYawOffset = s.value("Rtk/AutoYawOffset", true).toBool();
+    rtkCheckEastAtBoot = s.value("Rtk/CheckEastAtBoot", rtkAutoYawOffset).toBool();
 
     // ---- 融合位姿源与在线标定（第二阶段）----
     rtkUseForPose    = s.value("Rtk/UseForPose", true).toBool();
@@ -706,21 +714,21 @@ QStringList TerminalConfig::dumpParams() const
            .arg(posePosSourceDr ? QStringLiteral("dr") : QStringLiteral("odom"))
            .arg(poseDrJumpK, 0, 'f', 1)
            .arg(poseDrJumpMinM, 0, 'f', 2);
-    out << QStringLiteral("[Nav] speedmode=%1 steering=%2 maxturnrate=%3 maxlinearspeed=%4 arriveradiusdefault=%5 softarrivemul=%6 maxaccel=%7 maxdecel=%8 postol=%9 debuglog=%10 ctrltickms=%11 staleStopms=%12 dogsilencelostms=%13 degradedscale=%14 turnstopdeg=%15 joymax=%16 yawdamp=%17 ldmin=%18 ldmax=%19 ldk=%20")
+    out << QStringLiteral("[Nav] speedmode=%1 steering=%2 maxturnrate=%3 maxlinearspeed=%4 arriveradiusdefault=%5 maxaccel=%6 maxdecel=%7 postol=%8 debuglog=%9 ctrltickms=%10 staleStopms=%11 dogsilencelostms=%12 turnstopdeg=%13 joymax=%14 yawdamp=%15 ldmin=%16 ldmax=%17 ldk=%18")
            .arg(navParams.speedMode == Navigator::SpeedMode_Profile
                     ? QStringLiteral("profile") : QStringLiteral("cruise"))
            .arg(navParams.steeringMode == Navigator::Steering_PurePursuit
-                    ? QStringLiteral("purepursuit") : QStringLiteral("alignthengo"))
+                    ? QStringLiteral("purepursuit")
+                    : (navParams.steeringMode == Navigator::Steering_SimpleLeg
+                           ? QStringLiteral("simpleleg") : QStringLiteral("alignthengo")))
            .arg(navParams.maxTurnRate, 0, 'f', 2)
            .arg(navParams.maxLinearSpeed, 0, 'f', 2)
            .arg(navParams.arriveRadiusDefault, 0, 'f', 2)
-           .arg(navParams.softArriveRadiusMul, 0, 'f', 2)
            .arg(navParams.maxAccel, 0, 'f', 2)
            .arg(navParams.maxDecel, 0, 'f', 2)
            .arg(navParams.headingToleranceRad * 57.29577951308232, 0, 'f', 1)
            .arg(navParams.debugLog ? QStringLiteral("true") : QStringLiteral("false"))
            .arg(navCtrlTickMs).arg(navCtrlStaleStopMs).arg(navDogSilenceLostMs)
-           .arg(navDegradedSpeedScale, 0, 'f', 2)
            .arg(navParams.pathTurnStopRad * 57.29577951308232, 0, 'f', 1)
            .arg(navParams.joyMaxOut, 0, 'f', 2)
            .arg(navParams.ppYawDamp, 0, 'f', 2)

@@ -177,7 +177,7 @@ void NavBridge::flushNavRemote()
     // 原地对准/旋转阶段（Phase_Align / Phase_Rotate）强制切慢速档：
     //   快档满杆 3.2m/s 时 turnJoy=0.5 就已经是大角速度，现场转身太快 →
     //   打滑 / 过冲 / 来回摆头。慢速档下同样 turnJoy 对应的物理角速度慢 2~3 倍，
-    //   对准更稳。对准完成进入 Phase_Move / Phase_Settle 后立刻切回配置档位
+    //   对准更稳。对准完成进入 Phase_Move 后立刻切回配置档位（直行速度不受影响）。
     //   （直行速度不受影响）。
     // 档位自愈也认这个动态档位（不再硬拉 _cfg.dogSpeedLevel），每 5s 确认一次
     // 狗端确实在期望档位，避免"慢速档被配置自愈拉回去"的冲突。
@@ -188,8 +188,24 @@ void NavBridge::flushNavRemote()
         const auto &fb = _dog->feedback();
         const bool navActive = _navigator.isActive();
         const bool aligning = navActive && _navigator.isAligning();
+        // 【档位去抖 2026-12-04】只在对准持续 >1.5s 时才切慢速档。
+        // 现场 18:22 那跑 13 分钟切了 54 次档，18:33:08~19 的 11 秒里
+        // 慢/快/慢/快/慢/快 切了 6 次：每次切档狗都要重新进一次步态，
+        // 用户看到的"起步太慢、走起来总停"有一半是切档切出来的。
+        // 短对准（<1.5s，占多数）就不切，继续用配置档位。
+        if (aligning)
+        {
+            if (_alignGearSinceMs == 0)
+                _alignGearSinceMs = gnow;
+        }
+        else
+        {
+            _alignGearSinceMs = 0;
+        }
+        const bool gearSlow = aligning && (_alignGearSinceMs > 0)
+                              && ((gnow - _alignGearSinceMs) > 1500);
         // 对准/旋转阶段 → 强制慢速档 (0)；其他阶段 → 配置档位
-        const int desiredLv = aligning ? 0 : _cfg.dogSpeedLevel;
+        const int desiredLv = gearSlow ? 0 : _cfg.dogSpeedLevel;
 
         // 边沿检测：期望档位变化时立刻切档（不等 5s 自愈周期）
         if (_desiredGearLv != desiredLv)
@@ -200,7 +216,7 @@ void NavBridge::flushNavRemote()
                                                      : Zsibot::CMD_FAST_SPEED;
             _dog->sendCmd(lvCode);
             const char *lvNames[] = {"慢速", "中速", "快速"};
-            const char *reason = aligning ? "原地对准/旋转中（强制慢速）"
+            const char *reason = gearSlow ? "原地对准/旋转中（强制慢速）"
                                 : navActive ? "直行/校核阶段"
                                             : "导航空闲（回到配置档位）";
             qInfo().noquote()
@@ -290,105 +306,34 @@ void NavBridge::stepFromCache()
     if (!_st.valid)
         return;
     // ============================================================
-    // 2026-12-01 彻底切差分驱动：导航主链路不再用狗状态的航向/角速度/速度
+    // 位姿/航向的唯一来源：MotionState
     //
-    // 现场日志反复证明：狗状态（_st.yaw / _st.yawRate / _st.vx）不可信——
-    //   陀螺零偏 3°/s、狗自旋时 IMU gyro 被带飞、extBias 校准被差分延迟污染、
-    //   SDK 档位没生效导致速度反馈全错。
+    // 位置 = 差分真值 + 差分速度积分（MainControllerPose 每帧钉入，见 syncRtkFollow）
+    // 航向 = 陀螺链 + 差分偏置（syncRtkFollow 用"差分帧时刻的陀螺航向"对齐后钉入）
+    // 角速度/速度 = 狗状态包（与上面同口径，见 MainControllerPose 的 yawRate 取负）
     //
-    // 差分（3.8Hz，1.2s 延迟）是唯一真值：
-    //   - 位置：本来就用 fusedLocalPose（directPose 时是差分直通）
-    //   - 航向：连续 2 帧差分位移 atan2 → map→local 变换
-    //   - 角速度：连续 3 帧差分航向差 / dt（限幅 ±60°/s）
-    //   - 速度：差分位移 / dt
-    //
-    // 狗自旋/漂移/任何狗状态异常 → 直接反映在差分航向变化率里 →
-    // spinDampK 自然正确抵消（不再依赖 IMU gyro 的黑盒符号约定）
-    // 差分派生失败时 fallback 到狗状态（但 PathLegMode 直行阶段不依赖）
+    // 这里不再自己做"差分派生航向/角速度/速度"：那种做法拿位移方向当航向，
+    // 0.6m 格点量化 + τ 延迟下只有跨格时才更新，原地转和低速时直接失效，
+    // 与"差分标定后角度就是真值"的前提相矛盾，会让航向在两种来源之间来回跳。
     // ============================================================
-    double nx = _st.x;
-    double ny = _st.y;
-    double nyaw = _st.yaw;       // fallback
-    int src = RtkFusion::SrcNone;
+    const double nx = _st.x;
+    const double ny = _st.y;
+    double nyaw = _st.yaw;
+    double yawRate = _st.yawRate;
+    double vx = _st.vx;
     const bool directPose = (_cfg.rtkEnabled && (_cfg.rtkPosFollow || _cfg.rtkYawFollow));
-    if (!directPose && _rtk.fusedLocalPose(&nx, &ny, &nyaw, &src))
-        _rtk.setPoseSrc(src);
-    else
-        _rtk.setPoseSrc(directPose ? RtkFusion::SrcRtk : RtkFusion::SrcNone);
-
-    // ---- 差分派生航向：覆盖 fusedLocalPose / directPose 的输出 ----
-    double diffYaw = 0.0;
-    if (_rtk.diffLocalYaw(&diffYaw))
-    {
-        nyaw = diffYaw;   // 差分真值！
-    }
-
-    // ---- 差分派生角速度：替代 _st.yawRate（IMU gyro）----
-    double diffYawRate = 0.0;
-    double yawRate = _st.yawRate;    // fallback
-    if (_rtk.diffLocalYawRate(&diffYawRate))
-    {
-        yawRate = diffYawRate;        // 差分真值！
-    }
-
-    // ---- 差分派生速度：替代 _st.vx ----
-    double diffSpeed = 0.0;
-    double vx = _st.vx;              // fallback
-    if (_rtk.diffLocalSpeed(&diffSpeed))
-    {
-        vx = diffSpeed;               // 差分真值！
-    }
-
-    // 5Hz 日志：差分派生值 vs 狗状态值（对比用）
-    static qint64 _lastDiffLog = 0;
-    const qint64 nowLog = nowMs();
-    if ((nowLog - _lastDiffLog) > 200)
-    {
-        _lastDiffLog = nowLog;
-        qInfo().noquote() << QStringLiteral(
-            "[RtkDiff] yaw=%1°(diff) vs %2°(dog) | yawRate=%3°/s(diff) vs %4°/s(dog) | "
-            "speed=%5m/s(diff) vs %6m/s(dog)")
-            .arg(nyaw * 180.0 / M_PI, 0, 'f', 1)
-            .arg(_st.yaw * 180.0 / M_PI, 0, 'f', 1)
-            .arg(yawRate * 180.0 / M_PI, 0, 'f', 1)
-            .arg(_st.yawRate * 180.0 / M_PI, 0, 'f', 1)
-            .arg(vx, 0, 'f', 2)
-            .arg(_st.vx, 0, 'f', 2);
-    }
+    _rtk.setPoseSrc(directPose ? RtkFusion::SrcRtk : RtkFusion::SrcNone);
 
     const qint64 now = nowMs();
     pushOdomSample(now);
-    const bool dogStale = (_st.ms > 0)
-        && (_cfg.navCtrlStaleStopMs > 0)
-        && ((now - _st.ms) > static_cast<qint64>(_cfg.navCtrlStaleStopMs));
-    if (dogStale)
-    {
-        // 狗状态包停推，但差分还在——差分值已经在上面用了，这里只补 dogStale 标志
-        // （fallbackVelocity 已经被差分派生替代，不再需要）
-    }
-    else
-    {
-        // ============================================================
-        // 【yawRate 时效判定】
-        // 状态包 1Hz、控制节拍 20Hz（Nav/CtrlTickMs=50ms），缓存里的同一个
-        // yawRate 会被连续复用 20 拍。现场日志实证：-113.33°/s 连 4 条、
-        // -9.50°/s 连 6 条，值一模一样 —— 那不是狗在匀速转，是一条旧数据被重复读。
-        // 后果：所有拿它做判断的地方都在用过期量——
-        //   · updateRotation 的 creep 分档(|yawRate|>20°/s 收油) 会误判；
-        //   · RotateKick 起转判据(|yawRate|<25°/s) 会误判；
-        //   · PpYawDamp 阻尼项会把一个陈旧角速度乘 0.8 打进 turnRate；
-        //   · 航向跳变抑制拿它做预测会把航向拖走。
-        // 超过 300ms 就当"没有有效角速度"：按 0 处理，比用旧值更安全
-        // （0 的语义是"不确定"，不会主动把舵量往某个方向推）。
-        // ============================================================
-        if (_st.ms > 0 && (now - _st.ms) > 300)
-            yawRate = 0.0;
-        // 状态正常时同步采样基准，保证降级瞬间就有一份 400ms 前的历史
-        _fbPrevMs = now;
-        _fbPrevX = nx;
-        _fbPrevY = ny;
-        _fbPrevYaw = nyaw;
-    }
+    // ============================================================
+    // 【yawRate 时效判定】
+    // 状态包与 IMU 的实际刷新率远低于包到达率，缓存里的同一个 yawRate 会被连续
+    // 复用多拍。超过 300ms 就当"没有有效角速度"（按 0 处理），比用旧值安全：
+    // 0 的语义是"不确定"，不会主动把舵量往某个方向推。
+    // ============================================================
+    if (_st.ms > 0 && (now - _st.ms) > 300)
+        yawRate = 0.0;
 
     // 航向一阶低通。现场稳定航向一秒内还在 -31°→-68° 摆 37°，纯追踪按这个
     // 朝向算 α，转向量在正负之间翻（157 个样本里 84 次为负），轨迹就是锯齿。
@@ -456,77 +401,155 @@ void NavBridge::stepFromCache()
     _rtk.setNavActive(_navigator.isActive());
 
     // ============================================================
-    // 【任务起步补"可走姿态"】2026-11-30 18:22 现场（task22）：
-    // UIEDC 在下发路径前一拍先发 action=1（AA_STAND_UP=站立），狗于是停在 stand；
-    // 终端接着发 remote 摇杆，狗体 180s 内 yawRate 恒 0.2~0.4°/s、vx 0.00，
-    // 满舵一点不吃，直到导航超时剩 6.41m。日志自己给的就是"满舵无响应：查狗端
-    // stand/walk 状态"。stand/park 姿态下 MC 不执行 walk 分量，只发 MOVE_MODE
-    // 也不够（那份日志里每 10s 重发过 MOVE_MODE，狗始终不动）。
-    // 处置：在"导航从闲到忙"的那一拍补一条 STAND_UP + MOVE_MODE，先把姿态链路
-    // 打通；它不碰地图参考、不碰标定、不碰速度上限。
+    // 【起步/卡住时的"可走姿态"处置 · 2026-12-04 现场实测改口径】
+    // 12-04 17:29 两次运行狗全程不动，日志给全了因果链：
+    //   17:29:10.581 action=3(AA_BALANCE_STAND)→0x9A：狗 control_mode 变 6(stay)，
+    //                但姿态仍是站立（pitch 0.4~1.0°、odom z=0.32），能站不能走
+    //                （motion_mode=3 forbid）。
+    //   17:29:18.570 action=1(AA_STAND_UP)→0x7A：0.5s 后狗开始前倾下沉，
+    //                pitch 0.13°→-12.85°、odom z 0.32→0.29，之后 3 分钟钉死在
+    //                (-17.62,-1.57)、vBody=0.00、yawRate≈0.2°/s。
+    // 结论：0x7A 在这台固件上不是"站起来"，而是把狗放倒（趴下保持），
+    //       发它等于主动把狗按在地上 —— 旧代码在起步时补的 STAND_UP 正是元凶。
+    // 新口径：站着的狗绝不发 0x7A；唤醒只用 0x8A(MOVE_MODE)，压不住再用
+    //       实测无害的 0x9A 重置姿态；只有 pitch<-5°（确实被放倒）才允许
+    //       按原义试一次 0x7A，因为它已经在地上，试错成本为零。
     // ============================================================
     const bool navActiveNow = _navigator.isActive();
     if (navActiveNow && !_navKnownActive)
     {
-        _dog->sendCmd(Zsibot::CMD_STAND_UP);
         _dog->sendCmd(Zsibot::CMD_MOVE_MODE);
+        _wakeStage = 1;
+        _wakeStandMs = nowMs();
+        _stallWakes = 0;
         _navActiveSinceMs = nowMs();
         qInfo().noquote()
-            << QStringLiteral("[Nav] 任务起步：补发站立+移动模式"
-                              "（UIEDC 的 action=1 站立会把狗钉在 stand，摇杆不执行）");
+            << QStringLiteral("[Nav] 任务起步：发移动模式（不再补 STAND_UP：实测 0x7A 会把狗放倒）"
+                              " pitch=%1° z=%2")
+                   .arg(_dog->imu().rpy[1] * 57.2957795, 0, 'f', 1)
+                   .arg(_dog->odom().position[2], 0, 'f', 2);
     }
     _navKnownActive = navActiveNow;
 
     // ============================================================
-    // 【满舵无响应 · 只唤醒不重标定】
-    // 现场 18:39 段：turnJoy 饱和 1 连发 12s，狗体 gyro_z 恒 -0.2°/s、raw yaw 12 秒
-    // 只漂 2.6°、位置 0.00m —— 遥控帧在发（上行 remote=20pps）、狗端没执行，
-    // 怀疑 stand/jointlock 状态把 walk 分量吞掉（MATRiX 需 forward≠0 才走）。
-    // 处置：只重发一次 CMD_MOVE_MODE（MatrixDogClient 内部会切回 walk action），
-    // 不碰地图参考、不碰标定、不碰速度上限；10s 内最多一次，避免和步态打架。
+    // 【走不动检测 · 分级唤醒 2026-12-04】
+    // 判定：正在发指令(|turn|≥0.30 或 |fwd|≥0.10)、狗体却完全不动
+    //      (|vBody|<0.05 且 |yawRate|<3°/s) 连续 1.5s → 唤醒一次，5s 内最多一次。
+    // 旧实现要求 |turn|≥0.95 且只在起步 3s 内，而原地对准舵量只有 0.71，
+    // 条件永不成立 → 180s 一次都没唤醒。
+    // 每一步都打印 pitch（>0 站立 / ≈-13° 已被放倒）与 mode，现场一眼能判。
     // ============================================================
-    if (_navigator.isActive())
+    if (navActiveNow)
     {
-        const bool turnSaturated = (std::fabs(_pendTurn) >= 0.95);
-        const bool bodyFrozen = (std::fabs(_st.yawRate) < (2.0 * 3.14159265358979 / 180.0))
+        const qint64 wnow = nowMs();
+        const auto &fbm = _dog->feedback();
+        const double pitchDeg = _dog->imu().rpy[1] * 57.2957795;
+        const bool cmdMove = (std::fabs(_pendTurn) >= 0.30) || (std::fabs(_pendFwd) >= 0.10);
+        const bool bodyFrozen = (std::fabs(_st.yawRate) < (3.0 * 3.14159265358979 / 180.0))
                                 && (std::fabs(_st.vx) < 0.05);
-        // 【信任基线版 2026-11-30】只在任务起步 3s 内允许唤醒。
-        // 原来任何时候都触发：原地对准时 turnJoy 本来就接近满舵，而 bodyVx 只有
-        // 1Hz 状态包、打滑时读数常在 0.05 以下，于是持续 3s 就发一次 STAND_UP
-        // —— 狗先站一下，正在走的任务被打断。18:22 那次"满舵无响应"已确认是
-        // 遥控器锁狗，不是终端能自救的，这个自愈留在起步窗口内就够。
-        const bool inStartWindow =
-            (_navActiveSinceMs != 0) && ((nowMs() - _navActiveSinceMs) <= 3000);
-        if (inStartWindow && turnSaturated && bodyFrozen)
+        if (_pendValid && cmdMove && bodyFrozen)
         {
             if (_stallMs == 0)
-                _stallMs = nowMs();
+                _stallMs = wnow;
         }
         else
         {
             _stallMs = 0;
+            // 狗确实动起来了 → 唤醒链收尾，下一段若再卡住可重新唤醒
+            if (!bodyFrozen && _wakeStage != 0)
+                _wakeStage = 0;
         }
-        if (_stallMs != 0 && (nowMs() - _stallMs) >= 3000
-            && (nowMs() - _stallWakeMs) >= 5000)
+
+        if (_wakeStage == 1 && bodyFrozen && (wnow - _wakeStandMs) >= 2500)
         {
-            _stallWakeMs = nowMs();
-            _stallMs = 0;
-            // 只发 MOVE_MODE 不够：stand/park 姿态下 MC 不执行 walk 分量，
-            // 2026-11-30 18:22 那份日志每 10s 重发 MOVE_MODE 全程没唤醒。
-            // 先补 STAND_UP 把姿态拉起来，再进移动模式，两包同拍、MC 顺序执行。
-            _dog->sendCmd(Zsibot::CMD_STAND_UP);
+            if (pitchDeg < -5.0)
+            {
+                // 已被放倒（趴下保持）：这时只能按 0x7A=站立的原义再试一次；
+                // 站着的狗绝不给 0x7A（17:29 那次就是它把狗放倒的）
+                _dog->sendCmd(Zsibot::CMD_STAND_UP);
+                qWarning().noquote()
+                    << QStringLiteral("[Nav] 移动模式未生效且狗已放倒（pitch=%1°，"
+                                      "mode=%2/%3/%4/%5）→ 补一次站立")
+                           .arg(pitchDeg, 0, 'f', 1)
+                           .arg(fbm.functionMode).arg(fbm.controlMode)
+                           .arg(fbm.motionMode).arg(fbm.motionType);
+            }
+            else
+            {
+                // 站着却走不了（stay+forbid）：用实测无害的 0x9A 把姿态链路重置
+                _dog->sendCmd(Zsibot::CMD_BALANCE_STAND_MODE);
+                qWarning().noquote()
+                    << QStringLiteral("[Nav] 移动模式未生效（pitch=%1°，mode=%2/%3/%4/%5）"
+                                      "→ 先回平衡站立")
+                           .arg(pitchDeg, 0, 'f', 1)
+                           .arg(fbm.functionMode).arg(fbm.controlMode)
+                           .arg(fbm.motionMode).arg(fbm.motionType);
+            }
+            _wakeStage = 2;
+            _wakeStandMs = wnow;
+        }
+        else if (_wakeStage == 2 && (wnow - _wakeStandMs) >= 2500)
+        {
             _dog->sendCmd(Zsibot::CMD_MOVE_MODE);
+            _wakeStage = 3;
+            _wakeStandMs = wnow;
+            qInfo().noquote()
+                << QStringLiteral("[Nav] 平衡站立后补发移动模式（pitch=%1° z=%2）")
+                       .arg(pitchDeg, 0, 'f', 1)
+                       .arg(_dog->odom().position[2], 0, 'f', 2);
+        }
+        // 三步走完 3s 还不动：本轮作废，退回待唤醒态等 5s 节流再重试
+        else if (_wakeStage == 3 && bodyFrozen && (wnow - _wakeStandMs) >= 3000)
+        {
+            _wakeStage = 0;
+            _stallMs = wnow;
             qWarning().noquote()
-                << QStringLiteral("[Nav] 满舵 3s 无响应 → 重发移动模式唤醒一次"
-                                  "（turn=%1 yawRate=%2°/s vx=%3m/s）")
-                       .arg(_pendTurn, 0, 'f', 2)
+                << QStringLiteral("[Nav] 站立+移动模式均未生效（mode=%1/%2/%3/%4 pitch=%5°）→ 下轮重试")
+                       .arg(fbm.functionMode).arg(fbm.controlMode)
+                       .arg(fbm.motionMode).arg(fbm.motionType)
+                       .arg(pitchDeg, 0, 'f', 1);
+        }
+        else if (_wakeStage == 0 && _stallMs != 0
+                 && (wnow - _stallMs) >= 1500 && (wnow - _stallWakeMs) >= 5000)
+        {
+            _stallMs = 0;
+            _stallWakeMs = wnow;
+            ++_stallWakes;
+            _dog->sendCmd(Zsibot::CMD_MOVE_MODE);
+            _wakeStage = 1;
+            _wakeStandMs = wnow;
+            qWarning().noquote()
+                << QStringLiteral("[Nav] 指令在发但狗体不动（vBody=%1 yawRate=%2°/s pitch=%3° · "
+                                  "mode=%4/%5/%6/%7）→ 第%8次唤醒：移动模式")
+                       .arg(_st.vx, 0, 'f', 2)
                        .arg(_st.yawRate * 57.2957795, 0, 'f', 2)
-                       .arg(_st.vx, 0, 'f', 2);
+                       .arg(pitchDeg, 0, 'f', 1)
+                       .arg(fbm.functionMode).arg(fbm.controlMode)
+                       .arg(fbm.motionMode).arg(fbm.motionType)
+                       .arg(_stallWakes);
+        }
+        // 长期 stay/forbid：把结论直接写进日志，现场不用再猜
+        if (_stallWakes >= 2 && fbm.valid && fbm.controlMode == 6 && fbm.motionMode == 3
+            && (wnow - _stallWakeMs) >= 4000)
+        {
+            static qint64 s_lastForbidLogMs = 0;
+            if ((wnow - s_lastForbidLogMs) >= 10000)
+            {
+                s_lastForbidLogMs = wnow;
+                qWarning().noquote()
+                    << QStringLiteral("[Nav] 狗端持续 control=stay(6)/motion=forbid(3)、pitch=%1°："
+                                      "终端已重发移动模式%2次仍不执行。"
+                                      "pitch≈-13° 说明狗被放倒（趴下保持），需人工让它站起后再下发任务；"
+                                      "pitch≈0 说明站立但 MC 拒绝 SDK 运动指令（查遥控器锁/双控抢权）")
+                           .arg(pitchDeg, 0, 'f', 1)
+                           .arg(_stallWakes);
+            }
         }
     }
     else
     {
         _stallMs = 0;
+        _wakeStage = 0;
     }
 }
 
@@ -645,58 +668,6 @@ bool NavBridge::dogReallyLost(qint64 now) const
     return silence > static_cast<qint64>(_cfg.navDogSilenceLostMs);
 }
 
-void NavBridge::fallbackVelocity(double x, double y, double yaw, double *vx, double *yawRate)
-{
-    static const double kPi = 3.14159265358979323846;
-    static const qint64 kMinSpanMs = 400;   // 差分格点周期约 0.6/0.4m，采样太密全是量化锯齿
-    static const qint64 kMaxSpanMs = 3000;  // 间隔过大（断流/停机）不作数，重新建基准
-
-    const qint64 now = nowMs();
-    if (_fbPrevMs <= 0)
-    {
-        _fbPrevMs = now; _fbPrevX = x; _fbPrevY = y; _fbPrevYaw = yaw;
-        *vx = 0.0; *yawRate = 0.0;
-        return;
-    }
-
-    const qint64 span = now - _fbPrevMs;
-    if (span < kMinSpanMs)
-    {
-        // 采样窗口还不够：沿用上一次结果（一阶保持），避免每拍都算出一个锯齿速度
-        *vx = _fbVx; *yawRate = _fbYawRate;
-        return;
-    }
-    if (span > kMaxSpanMs)
-    {
-        _fbPrevMs = now; _fbPrevX = x; _fbPrevY = y; _fbPrevYaw = yaw;
-        _fbVx = 0.0; _fbYawRate = 0.0;
-        *vx = 0.0; *yawRate = 0.0;
-        return;
-    }
-
-    const double dt = static_cast<double>(span) / 1000.0;
-    const double dx = x - _fbPrevX;
-    const double dy = y - _fbPrevY;
-    // 前向速度取"位移在机头方向上的投影"：航向口径与导航完全一致，
-    // 横移/侧滑不会被当成前进量（增益自适应会据此算出离谱的 m/s per joy）
-    const double rawVx = (dx * std::cos(yaw) + dy * std::sin(yaw)) / dt;
-
-    double dyaw = yaw - _fbPrevYaw;
-    while (dyaw > kPi) dyaw -= 2.0 * kPi;
-    while (dyaw < -kPi) dyaw += 2.0 * kPi;
-    const double rawRate = dyaw / dt;
-
-    // 一阶低通：差分是 0.61×0.42m 的格点值，单段位移天然带 ±半格抖动
-    const double kLpf = 0.5;
-    _fbVx += kLpf * (rawVx - _fbVx);
-    _fbYawRate += kLpf * (rawRate - _fbYawRate);
-    _fbPrevMs = now; _fbPrevX = x; _fbPrevY = y; _fbPrevYaw = yaw;
-
-    // 限幅：差分跳格会算出 3~5m/s 的假速度，导航只拿它做前馈/阻尼，不需要极端值
-    *vx = qBound(-0.5, _fbVx, 2.0);
-    *yawRate = qBound(-1.5, _fbYawRate, 1.5);
-}
-
 void NavBridge::tick()
 {
     // 差分断流观测（判断与打印都在跟踪器内部，这里只触发）
@@ -777,9 +748,8 @@ void NavBridge::tick()
         _st.staleStopped = false;
         qWarning().noquote()
             << QStringLiteral("[Main] 状态包停推 %1ms，差分仍在：任务继续执行"
-                              "（速度量改用差分位移推算，前进量×%2，硬失联容差 %3ms）")
+                              "（位姿由差分跟随维持，硬失联容差 %2ms）")
                    .arg(silence)
-                   .arg(_cfg.navDegradedSpeedScale, 0, 'f', 2)
                    .arg(_cfg.navDogSilenceLostMs);
     }
     else if (!degradedNow && _degraded)

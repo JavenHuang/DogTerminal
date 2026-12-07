@@ -62,6 +62,7 @@ private slots:
     void onMessageReceived();
 
 private:
+    void createClient();   // 新建客户端（重连一律重建，绝不复用旧客户端）
     void setupChannels();  // 连接成功后建立交换机/队列
     void teardownChannels();
 
