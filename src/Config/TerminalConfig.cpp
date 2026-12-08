@@ -49,6 +49,8 @@ TerminalConfig::TerminalConfig()
     , rtkSerialReopenMs(2000)
     , rtkNmeaHeadingNorth(true)
     , rtkNmeaHeadingOffsetDeg(0.0)
+    , rtkNmeaYSign(1)
+    , rtkRtcmKey(QStringLiteral("rtcm"))
     , rtkStaleMs(600)
     , rtkMaxJumpM(3.5)
     , rtkMaxJumpDeg(70.0)
@@ -479,6 +481,12 @@ bool TerminalConfig::load(const QString &iniPath)
     rtkSerialReopenMs = qBound(200, s.value("Rtk/ReopenMs", 2000).toInt(), 60000);
     rtkNmeaHeadingNorth = s.value("Rtk/NmeaHeadingNorth", true).toBool();
     rtkNmeaHeadingOffsetDeg = qBound(-180.0, s.value("Rtk/NmeaHeadingOffsetDeg", 0.0).toDouble(), 180.0);
+    // Y 轴极性：只认 ±1，其它值一律按北正处理（现场默认口径）
+    rtkNmeaYSign = (s.value("Rtk/NmeaYSign", 1).toInt() < 0) ? -1 : 1;
+    rtkRtcmKey = s.value("Rtk/RtcmKey", QStringLiteral("rtcm")).toString().trimmed();
+    // 空串表示明确不要；“None” 也当不要，避免 ini 里写 None 被当成路由键去绑定
+    if (rtkRtcmKey.compare(QStringLiteral("none"), Qt::CaseInsensitive) == 0)
+        rtkRtcmKey.clear();
     // 5 帧(1s)内无新帧即判为断流；下限 200ms，避免误配置成"每帧都判断"
     rtkStaleMs      = qBound(200, s.value("Rtk/StaleMs", 600).toInt(), 5000);
     rtkMaxJumpM     = qBound(0.2, s.value("Rtk/MaxJumpM", 3.5).toDouble(), 20.0);

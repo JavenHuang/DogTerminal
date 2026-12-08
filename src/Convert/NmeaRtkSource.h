@@ -6,7 +6,7 @@
 //
 // 职责：从串口读 NMEA 行 → 校验 → 取 $KSXT 的经纬高/航向 → 用 [Rtk] CenterLat/
 //      CenterLon/CenterAlt 做 ENU 换算 → 输出与 MQ 通道完全同口径的 AbsPoseCmd
-//      （x 东、y 南、z 相对高差，yaw 度、0=正东、顺时针）。
+//      （x 东、y 北、z 相对高差，yaw 度、0=正东、顺时针；y 轴极性见 [Rtk] NmeaYSign）。
 //
 // 为什么单独一层：RtkPoseTracker 及其下游（融合/地图/导航/上报）只认 AbsPoseCmd，
 // 只要在它前面把"经纬度"变成"平面坐标"，下游一行都不用改，也不用重新验证导航。
@@ -43,8 +43,8 @@ public:
     // 当前串口/中心点的可读描述，启动日志用
     QString describe() const;
 
-    // 预留：同一串口下发 RTCM（定位模块的 RTCM 输入口）。不做限速，
-    // 调用方自己按波特率喂；写不进返回 false，不会阻塞。
+    // RTCM 下发（定位模块的 RTCM 输入口）：由 MainController 把 MQ(rtcm) 收到的
+    // 字节流原样喂进来。不解码、不限速，调用方自己按波特率控制；写不进返回 false。
     bool writeBytes(const QByteArray &data);
 
     // 解析出一帧位姿（10Hz 量级），由 MainController 直接转给 RtkPoseTracker::onAbsPose

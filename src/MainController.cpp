@@ -34,6 +34,7 @@
 #endif
 #include "ServerLink/DetectionLink.h"
 #include "ServerLink/CalibPanel.h"
+#include "Convert/NmeaRtkSource.h"
 
 MainController::MainController(QObject *parent)
     : QObject(parent)
@@ -41,6 +42,9 @@ MainController::MainController(QObject *parent)
     , _det(nullptr)
     , _detForwarded(0)
     , _detMqDropped(0)
+    , _rtcmMsgs(0)
+    , _rtcmBytes(0)
+    , _rtcmFail(0)
     , _panel(nullptr)
     , _dog(nullptr)
     , _navigator(nullptr)
@@ -205,6 +209,32 @@ void MainController::onDetectionFrame(const QByteArray &payload, int detectionCo
 
 void MainController::onMqMessage(const QString &routingKey, const QByteArray &payload)
 {
+    // RTCM 播发通道（Source=serial 时的反方向）：服务器把 TCP 上收到的 RTCM 字节流
+    // 原样发来，本终端不解码、不缓存，直接写进接收机所在的同一个串口。
+    // 放在前面是为了不进入下面的协议头解包 —— RTCM 没有终端协议头。
+    if (_cfg.rtkEnabled && _cfg.rtkSource == QStringLiteral("serial")
+        && !_cfg.rtkRtcmKey.isEmpty() && routingKey == _cfg.rtkRtcmKey)
+    {
+        ++_rtcmMsgs;
+        _rtcmBytes += static_cast<quint64>(payload.size());
+        const bool ok = _nmea && _nmea->writeBytes(payload);
+        if (!ok)
+            ++_rtcmFail;
+        if (_rtcmMsgs == 1 || (_rtcmMsgs % 200) == 0)
+        {
+            if (ok)
+                qInfo().noquote()
+                    << QStringLiteral("[Rtk] RTCM %1 条/%2 字节 已写串口 %3（写入失败 %4）")
+                           .arg(_rtcmMsgs).arg(_rtcmBytes).arg(_cfg.rtkSerialPort).arg(_rtcmFail);
+            else
+                qWarning().noquote()
+                    << QStringLiteral("[Rtk] RTCM 写串口 %1 失败（%2 字节）：串口未打开或发送缓冲满，"
+                                      "累计失败 %3 / 收 %4")
+                           .arg(_cfg.rtkSerialPort).arg(payload.size()).arg(_rtcmFail).arg(_rtcmMsgs);
+        }
+        return;
+    }
+
     // 差分定位通道：独立路由键，载荷是定位服务的原始报文（JSON/自有字段），
     // 不带本终端协议头，也不能计入服务器指令看门狗
     if (_cfg.rtkEnabled && !_cfg.rtkRoutingKey.isEmpty()

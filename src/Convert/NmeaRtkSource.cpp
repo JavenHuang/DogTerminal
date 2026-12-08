@@ -10,6 +10,10 @@
 //   KSXT 带姿态、带时间戳，是主解；GNSH 只用来做"两句是否同一根天线"的交叉检查
 //   （实测两句平面差 3~3.8m 且随航向旋转，是双天线的典型特征）。
 //
+// RTCM 入向：接收机是"一条串口双向"的 —— NMEA 从这条口出来，RTCM 也从这条口进。
+// 服务器侧 UIEDC 从 TCP 取 RTCM 后发到 MQ(rtcm)，终端收到原样 writeBytes 写回同一串口；
+// 本类不关心 RTCM 帧结构，只当字节流搬运。
+//
 // 串口不是流式的：一次 read 可能是半行，也可能是两行粘在一起，
 // 所以必须先缓存再按行切，任何"一次 read 当一帧"的写法都会偶发解析失败。
 // ============================================================
@@ -153,13 +157,14 @@ NmeaRtkSource::~NmeaRtkSource()
 
 QString NmeaRtkSource::describe() const
 {
-    return QStringLiteral("%1@%2 中心点(%3, %4, %5m) 航向零点=%6")
+    return QStringLiteral("%1@%2 中心点(%3, %4, %5m) 航向零点=%6 Y轴=%7")
         .arg(_cfg.rtkSerialPort)
         .arg(_cfg.rtkSerialBaud)
         .arg(_cfg.rtkCenterLat, 0, 'f', 7)
         .arg(_cfg.rtkCenterLon, 0, 'f', 7)
         .arg(_cfg.rtkCenterAlt, 0, 'f', 2)
-        .arg(_cfg.rtkNmeaHeadingNorth ? QStringLiteral("北0") : QStringLiteral("东0"));
+        .arg(_cfg.rtkNmeaHeadingNorth ? QStringLiteral("北0") : QStringLiteral("东0"))
+        .arg(_cfg.rtkNmeaYSign < 0 ? QStringLiteral("南正(-n)") : QStringLiteral("北正(+n)"));
 }
 
 bool NmeaRtkSource::start()
@@ -470,7 +475,9 @@ void NmeaRtkSource::emitPose()
     DogProtocol::AbsPoseCmd cmd;
     cmd.diffId = _cfg.rtkDiffId;
     cmd.x = e;
-    cmd.y = -n;        // 地图系 y 轴指向正南
+    // 地图系 y 轴极性：默认北正（y=+n）。之前按"y 朝南"写 -n，现场看到的是
+    // 整条轨迹沿 Y 轴镜像（狗往北走、地图上往南走）—— 用 [Rtk] NmeaYSign 可切换。
+    cmd.y = (_cfg.rtkNmeaYSign < 0) ? -n : n;
     cmd.z = u;         // 相对中心点的高差
     cmd.yawDeg = yawDeg;
 

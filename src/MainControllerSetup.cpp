@@ -145,6 +145,18 @@ void MainController::initLinks()
                                   "必须各自填写定位单元 ID");
     }
 
+    // 串口模式下的反方向通道：位置从串口出来，RTCM 从 MQ 进去。
+    // 服务器（UIEDC）把 TCP 上收到的 RTCM 原样发到 RtcmKey，本终端再写回同一个串口。
+    // 与 la 不冲突：la 是"已换算好的坐标"，rtcm 是"给接收机的原始字节"。
+    if (_cfg.rtkEnabled && _cfg.rtkSource == QStringLiteral("serial")
+        && !_cfg.rtkRtcmKey.isEmpty())
+    {
+        _mq->addBindingKey(_cfg.rtkRtcmKey);
+        qInfo().noquote()
+            << QStringLiteral("[Rtk] RTCM 输入 = MQ(%1) → 串口 %2（原样转发，不解码）")
+                   .arg(_cfg.rtkRtcmKey).arg(_cfg.rtkSerialPort);
+    }
+
     // ---- 目标检测（YOLO26）：UDP 收包重组 → MQ 转发 ----
     // 只读通道：不参与位姿、导航与任务，服务端按同一份 UDP 协议解析。
     if (_cfg.detEnabled)

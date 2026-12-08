@@ -107,6 +107,9 @@ private:
     QString _detRoutingKey;
     quint64 _detForwarded;
     quint64 _detMqDropped;
+    quint64 _rtcmMsgs;     // MQ(rtcm) 收到的 RTCM 条数
+    quint64 _rtcmBytes;    // 累计写进串口的字节数
+    quint64 _rtcmFail;     // 写串口失败次数（串口没开/缓冲满）
     CalibPanel *_panel;    // 差分/标定状态面板（[Rtk] Enabled=true 时创建）
     QString _panelKey;
     DogClientBase *_dog;   // 具体实现由 [Dog] Driver 决定（udp / sdk）
