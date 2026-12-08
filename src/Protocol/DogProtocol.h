@@ -147,6 +147,14 @@ struct DogState
     // +x 机头前方 +y 机体左侧，localYaw 逆时针为正
     double localX, localY, localYaw;
 
+    // 原始大地坐标（2026-12-08 新增，追加在结构尾部以保住既有布局）
+    // lat/lon/alt：RTK 接收机（串口 KSXT）直出的经纬高，未做任何换算；
+    // centerLat/centerLon/centerAlt：终端换算 x/y/z 用的地图中心点，随包带出，
+    // 服务端据此复现同一 ENU 原点。三者全 0 表示无大地坐标（MQ 差分源/未定位），
+    // 服务端应退回使用 x/y/z。
+    double lat, lon, alt;
+    double centerLat, centerLon, centerAlt;
+
     DogState()
         : dogConnected(false), controlAcquired(false), status(TS_INIT)
         , x(0), y(0), z(0), yaw(0), pitch(0), roll(0)
@@ -155,7 +163,9 @@ struct DogState
         , batteryPercent(-1), batteryVolt(0), temperature(0)
         , functionMode(0), controlMode(0), speedLevel(0), faultCount(0)
         , calibrated(false)
-        , localX(0), localY(0), localYaw(0) {}
+        , localX(0), localY(0), localYaw(0)
+        , lat(0), lon(0), alt(0)
+        , centerLat(0), centerLon(0), centerAlt(0) {}
 };
 
 struct StateReport

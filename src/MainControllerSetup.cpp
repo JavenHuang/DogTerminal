@@ -37,7 +37,15 @@ void MainController::initLinks()
     if (_cfg.rtkEnabled && _cfg.rtkSource == QStringLiteral("serial"))
     {
         _nmea = new NmeaRtkSource(_cfg, this);
-        _nmea->onPose  = [this](const DogProtocol::AbsPoseCmd &c) { _rtk->onAbsPose(c); };
+        // 顺带把"接收机直出的经纬高"挂到跟踪器上：上报服务会把它们原样带给
+        // 服务端，服务端可用 (lat,lon,alt) 相对中心点自己算 ENU，不必依赖终端的
+        // 换算链（2026-12-08 现场要求）。
+        _nmea->onPose  = [this](const DogProtocol::AbsPoseCmd &c) {
+            double lat = 0.0, lon = 0.0, alt = 0.0;
+            if (_nmea->rawGeodetic(&lat, &lon, &alt))
+                _rtk->setRawGeodetic(lat, lon, alt);
+            _rtk->onAbsPose(c);
+        };
         _nmea->onError = [](const QString &msg) { qWarning().noquote() << "[Nmea]" << msg; };
         qInfo().noquote() << QStringLiteral("[Nmea] 差分来源=串口：%1").arg(_nmea->describe());
         // 两个"看起来没关系、实际会让航向整体偏一个常量"的配置，串口通道下必须盯一眼：

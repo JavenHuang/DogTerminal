@@ -211,6 +211,25 @@ DogProtocol::DogState ReportService::buildDogState() const
         st.faultCount = static_cast<quint8>(qMin(255, _dog->faults().size()));
     }
 
+    // 原始大地坐标 + 中心点（2026-12-08）：服务端可用 (lat,lon,alt) 相对
+    // centerLat/Lon/Alt 自己算 ENU，与 x/y/z 等价；拿不到（MQ 源/未定位）就不填，
+    // 服务端据此退回用 x/y/z。注意必须放在 _lastGoodState 回填之前，
+    // 断连保持时也要跟着一起带出去。
+    {
+        double rlat = 0.0;
+        double rlon = 0.0;
+        double ralt = 0.0;
+        if (_rtk.rawGeodetic(&rlat, &rlon, &ralt))
+        {
+            st.lat = rlat;
+            st.lon = rlon;
+            st.alt = ralt;
+            st.centerLat = _cfg.rtkCenterLat;
+            st.centerLon = _cfg.rtkCenterLon;
+            st.centerAlt = _cfg.rtkCenterAlt;
+        }
+    }
+
     // 本帧有效：记为最后一帧有效位姿（断连时用来回填）
     _lastGoodState = st;
     _hasLastGoodState = true;
