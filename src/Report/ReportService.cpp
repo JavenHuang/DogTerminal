@@ -106,6 +106,27 @@ DogProtocol::DogState ReportService::buildDogState() const
     // 地图坐标启用且已建立参考时上报地图坐标，否则上报原始局部坐标
     st.calibrated = _map.isActive();
 
+    // ---------- 位姿无效时禁止发"全 0 占位" ----------
+    // 两种情况会让下面的位姿填充块跑不到/填不出东西：
+    //   1) 狗链路断了（isConnected() 按 Dog/TimeoutMs=5s 收不到状态包就翻假）；
+    //   2) 首包还没到，odom/姿态快照都还没成立。
+    // 旧实现只在 dogConnected 分支里填位姿，于是这两种情况下整条报文 x/y/z/yaw
+    // 全是 0，服务端直接把狗钉到地图原点。这里改为回填最后一帧有效位姿，
+    // 并把 dogConnected=false 如实带出去，服务端据此"停住不动"。
+    if (!st.dogConnected || !(_st.valid || _dog->odom().valid))
+    {
+        if (_hasLastGoodState)
+        {
+            DogProtocol::DogState cached = _lastGoodState;   // 位置/朝向沿用最后一帧有效值
+            cached.dogConnected = st.dogConnected;           // 在线标志如实反映当前
+            cached.controlAcquired = st.controlAcquired;
+            cached.status = st.status;
+            cached.calibrated = st.calibrated;
+            return cached;
+        }
+        return st;   // 从来没有过有效位姿：返回全 0，但 dogConnected=false 供服务端识别
+    }
+
     if (st.dogConnected)
     {
         const DogOdom &odom = _dog->odom();
@@ -189,6 +210,10 @@ DogProtocol::DogState ReportService::buildDogState() const
         st.speedLevel = static_cast<quint8>(qMax(0, fb.speedLevel));
         st.faultCount = static_cast<quint8>(qMin(255, _dog->faults().size()));
     }
+
+    // 本帧有效：记为最后一帧有效位姿（断连时用来回填）
+    _lastGoodState = st;
+    _hasLastGoodState = true;
     return st;
 }
 

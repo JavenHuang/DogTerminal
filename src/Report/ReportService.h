@@ -68,6 +68,13 @@ private:
     // 姿态快照：位置取它（已含抗跳变死推算与静置锚定修正），
     // 不直接读 odom.position，否则上报的地图位置和导航用的位置会是两套
     MotionState &_st;
+
+    // 断连占位保护：狗链路断了（isConnected() 翻假）或位姿还没成立时，
+    // DogState 的位姿字段无人填充。旧实现会把"全 0"报文照发，服务端就把狗
+    // 钉到地图原点 (0,0,0)。这里缓存最后一帧有效位姿，断连时回填它并保留
+    // dogConnected=false，让服务端表现为"原地停住"而不是"跳到原点"。
+    mutable DogProtocol::DogState _lastGoodState;
+    mutable bool _hasLastGoodState = false;
 };
 
 #endif  // REPORT_SERVICE_H
