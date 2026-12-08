@@ -102,6 +102,22 @@ double norm360(double d)
     return d;
 }
 
+// NMEA 时间 hhmmss.ss → UTC 当日秒；字段为空/非法返回 false（不是错误，RMC/GGA 有缺省）
+bool nmeaTimeToSec(const QByteArray &v, double *out)
+{
+    bool ok = false;
+    const double raw = v.trimmed().toDouble(&ok);
+    if (!ok || raw < 0.0)
+        return false;
+    const int hh = static_cast<int>(raw / 10000.0);
+    const int mm = static_cast<int>((raw - hh * 10000.0) / 100.0);
+    const double ss = raw - hh * 10000.0 - mm * 100.0;
+    if (hh > 23 || mm > 59 || ss >= 61.0)
+        return false;
+    *out = hh * 3600.0 + mm * 60.0 + ss;
+    return true;
+}
+
 // NMEA 校验：'$' 与 '*' 之间所有字符异或，取 '*' 后两位十六进制
 bool checksumOk(const QByteArray &line, QByteArray *payload)
 {
@@ -157,14 +173,17 @@ NmeaRtkSource::~NmeaRtkSource()
 
 QString NmeaRtkSource::describe() const
 {
-    return QStringLiteral("%1@%2 中心点(%3, %4, %5m) 航向零点=%6 Y轴=%7")
+    return QStringLiteral("%1@%2 中心点(%3, %4, %5m) 航向零点=%6 Y轴=%7 帧日志=%8")
         .arg(_cfg.rtkSerialPort)
         .arg(_cfg.rtkSerialBaud)
         .arg(_cfg.rtkCenterLat, 0, 'f', 7)
         .arg(_cfg.rtkCenterLon, 0, 'f', 7)
         .arg(_cfg.rtkCenterAlt, 0, 'f', 2)
         .arg(_cfg.rtkNmeaHeadingNorth ? QStringLiteral("北0") : QStringLiteral("东0"))
-        .arg(_cfg.rtkNmeaYSign < 0 ? QStringLiteral("南正(-n)") : QStringLiteral("北正(+n)"));
+        .arg(_cfg.rtkNmeaYSign < 0 ? QStringLiteral("南正(-n)") : QStringLiteral("北正(+n)"))
+        .arg(_cfg.rtkNmeaLog >= 2 ? QStringLiteral("KSXT+GNSH")
+                                  : (_cfg.rtkNmeaLog >= 1 ? QStringLiteral("KSXT")
+                                                          : QStringLiteral("关")));
 }
 
 bool NmeaRtkSource::start()
@@ -425,6 +444,28 @@ void NmeaRtkSource::parseGnsh(const QList<QByteArray> &f)
     _gMs = QDateTime::currentMSecsSinceEpoch();
     _hasGnsh = true;
     ++_gnshOnly;
+
+    // 解状态/卫星数/HDOP：精度诊断用（字段固定，短句不会越界，f.size()>=10 已判过）
+    _gFix = f.at(6).trimmed();
+    _gSats = f.at(7).trimmed().toInt();
+    _gHdop = f.at(8).trimmed().toDouble();
+
+    double sec = -1.0;
+    nmeaTimeToSec(f.at(1), &sec);
+    _gSecOfDay = sec;
+
+    if (_cfg.rtkNmeaLog >= 2)
+    {
+        const qint64 dtMs = (_lastGFrameMs > 0) ? (_gMs - _lastGFrameMs) : -1;
+        _lastGFrameMs = _gMs;
+        qInfo().noquote()
+            << QStringLiteral("[NmeaF] %1 lat=%2 lon=%3 alt=%4 fix=%5 sats=%6 hdop=%7")
+                   .arg(framePrefix("GNSH", _gMs, sec, dtMs))
+                   .arg(lat, 0, 'f', 7).arg(lon, 0, 'f', 7).arg(alt, 0, 'f', 3)
+                   .arg(QString::fromLatin1(_gFix))
+                   .arg(_gSats)
+                   .arg(_gHdop >= 0.0 ? QString::number(_gHdop, 'f', 2) : QStringLiteral("--"));
+    }
 }
 
 void NmeaRtkSource::parseKsxt(const QList<QByteArray> &f)
@@ -453,10 +494,39 @@ void NmeaRtkSource::parseKsxt(const QList<QByteArray> &f)
     _kAlt = alt;
     _kYawDeg = yaw;
     _kMs = QDateTime::currentMSecsSinceEpoch();
+    double sec = -1.0;
+    nmeaTimeToSec(f.at(1), &sec);
+    _kSecOfDay = sec;
     _hasKsxt = true;
     _lastPoseMs = _kMs;
 
     emitPose();
+}
+
+// 原始帧日志的公共前缀：本机收帧墙钟（UTC）、NMEA 里的 UTC、lag、帧间隔。
+// lag = 本机 UTC 时刻 − NMEA UTC 时间，等于"卫星解算→串口→本进程"这条链的总延迟；
+// 需要系统时钟已对时（NTP），否则 lag 只是一个固定偏置。
+QString NmeaRtkSource::framePrefix(const char *tag, qint64 localMs, double secOfDay, qint64 dtMs) const
+{
+    const QDateTime utc = QDateTime::fromMSecsSinceEpoch(localMs, Qt::UTC);
+    double lagMs = -1.0;
+    const bool hasSec = (secOfDay >= 0.0);
+    if (hasSec)
+    {
+        const QTime t = utc.time();
+        const double nowSec = t.hour() * 3600.0 + t.minute() * 60.0 + t.second()
+                              + t.msec() / 1000.0;
+        double diff = nowSec - secOfDay;
+        if (diff > 1800.0)  diff -= 86400.0;   // 跨零点
+        if (diff < -1800.0) diff += 86400.0;
+        lagMs = diff * 1000.0;
+    }
+    return QStringLiteral("%1 wall=%2 utc=%3 lag=%4 dt=%5")
+        .arg(QString::fromLatin1(tag))
+        .arg(utc.toString(QStringLiteral("HH:mm:ss.zzz")))
+        .arg(hasSec ? QString::number(secOfDay, 'f', 2) : QStringLiteral("--"))
+        .arg(hasSec ? QString::number(lagMs, 'f', 0) : QStringLiteral("--"))
+        .arg(dtMs >= 0 ? QString::number(dtMs) : QStringLiteral("--"));
 }
 
 void NmeaRtkSource::emitPose()
@@ -485,6 +555,24 @@ void NmeaRtkSource::emitPose()
     ++_poses;
     if (onPose)
         onPose(cmd);
+
+    // 原始帧日志（[Rtk] NmeaLog>=1）：一行一帧，可直接导进 Excel 算频率/精度/延迟
+    if (_cfg.rtkNmeaLog >= 1)
+    {
+        const qint64 dtMs = (_lastKFrameMs > 0) ? (_kMs - _lastKFrameMs) : -1;
+        _lastKFrameMs = _kMs;
+        qInfo().noquote()
+            << QStringLiteral("[NmeaF] %1 lat=%2 lon=%3 alt=%4 e=%5 n=%6 u=%7 "
+                              "yawRaw=%8 yawMap=%9 fix=%10 sats=%11 hdop=%12 sep=%13")
+                   .arg(framePrefix("KSXT", _kMs, _kSecOfDay, dtMs))
+                   .arg(_kLat, 0, 'f', 7).arg(_kLon, 0, 'f', 7).arg(_kAlt, 0, 'f', 3)
+                   .arg(e, 0, 'f', 3).arg(n, 0, 'f', 3).arg(u, 0, 'f', 3)
+                   .arg(_kYawDeg, 0, 'f', 2).arg(yawDeg, 0, 'f', 2)
+                   .arg(_gFix.isEmpty() ? QStringLiteral("--") : QString::fromLatin1(_gFix))
+                   .arg(_gSats)
+                   .arg(_gHdop >= 0.0 ? QString::number(_gHdop, 'f', 2) : QStringLiteral("--"))
+                   .arg(_lastSepM >= 0.0 ? QString::number(_lastSepM, 'f', 2) : QStringLiteral("--"));
+    }
 
     logStats(_kMs);
 }

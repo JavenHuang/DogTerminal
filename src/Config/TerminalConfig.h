@@ -177,6 +177,10 @@ struct TerminalConfig
     // 现场口径（2026-12-08 二次确认）：地图是"x 东 / y 北"，NMEA 换算出的 n 要取反，
     // 否则整条轨迹沿 Y 轴镜像，故默认 1。
     int    rtkNmeaYSign;         // [Rtk] NmeaYSign（默认 1）
+    // 串口原始帧日志：0=关，1=只记 $KSXT（10Hz，位置/航向主解），2=$KSXT+$GNSH 都记。
+    // 每帧一行 CSV 化的 [NmeaF] 记录（含 UTC 时间、本机收帧时刻、帧间隔 dt、
+    // 经纬高、ENU、解状态、卫星数、HDOP、lag），用于离线算频率/精度/延迟。
+    int    rtkNmeaLog;           // [Rtk] NmeaLog（默认 1）
     // RTCM 播发通道：UIEDC 从 TCP 拿 RTCM → MQ(本键) → 终端原样写串口 → 接收机差分。
     // 空字符串 = 不订阅（只用 MQ 的 la 直接收坐标，或串口不需要外部 RTCM）。
     QString rtkRtcmKey;          // [Rtk] RtcmKey（默认 rtcm）

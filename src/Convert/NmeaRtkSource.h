@@ -63,6 +63,9 @@ private:
     void parseKsxt(const QList<QByteArray> &f);
     void emitPose();
     void logStats(qint64 now);
+    // 原始帧日志（[Rtk] NmeaLog）：把"本机收帧时刻 / NMEA UTC / 帧间隔 dt / lag"
+    // 拼成公共前缀，后面各自追加经纬高或 ENU、解状态等字段。
+    QString framePrefix(const char *tag, qint64 localMs, double secOfDay, qint64 dtMs) const;
 
     const TerminalConfig &_cfg;
     int _fd = -1;
@@ -74,9 +77,16 @@ private:
     bool   _hasKsxt = false;
     double _kLat = 0.0, _kLon = 0.0, _kAlt = 0.0, _kYawDeg = 0.0;
     qint64 _kMs = 0;
+    double _kSecOfDay = -1.0;        // KSXT 里的 UTC 秒（hhmmss.ss → 秒）
+    qint64 _lastKFrameMs = 0;        // 上一帧 KSXT 的本机时刻，用来算 dt
     bool   _hasGnsh = false;
     double _gLat = 0.0, _gLon = 0.0, _gAlt = 0.0;
     qint64 _gMs = 0;
+    double _gSecOfDay = -1.0;
+    qint64 _lastGFrameMs = 0;
+    QByteArray _gFix;                // GNSH 解状态字段（如 AAAAN）
+    int    _gSats = 0;
+    double _gHdop = -1.0;
 
     qint64 _lastPoseMs = 0;
     qint64 _lastStatMs = 0;
