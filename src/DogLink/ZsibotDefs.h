@@ -73,9 +73,14 @@ inline int controlModeFromString(const QString &s)
     if (s == QLatin1String("stand_down") || s == QLatin1String("sit_down")) return 2;
     if (s == QLatin1String("lock"))      return 3;
     if (s == QLatin1String("emergency")) return 4;
-    if (s == QLatin1String("move"))      return 5;
+    if (s == QLatin1String("move") || s == QLatin1String("move_mode")
+        || s == QLatin1String("walk"))   return 5;
     // 固件可能上报 stay 或 balance_stand，两种写法都按"平衡站立"处理
-    if (s == QLatin1String("stay") || s == QLatin1String("balance_stand")) return 6;
+    // 【2026-12-08 现场】这台狗整跑都报的是未识别字符串（解析成 -1 → 上报 0），
+    // UIEDC 侧就显示成"原地/未知"这类异常状态。常见别名先一并认下。
+    if (s == QLatin1String("stay") || s == QLatin1String("balance_stand")
+        || s == QLatin1String("stand") || s == QLatin1String("balance")
+        || s == QLatin1String("idle"))   return 6;
     if (s == QLatin1String("init"))      return 7;
     return -1;
 }

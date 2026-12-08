@@ -519,6 +519,16 @@ private:
     qint64 _simpleAlignMs = 0;       // 本次对准起始时刻
     bool _simpleAlignLogged = false;
     double _simpleRateF = 0.0;           // rad/s，顺时针为正（优先用差分航向算，退回状态包陀螺）
+    // 前瞻专用的慢滤波转速（0.60s）：快滤波会把 1Hz 步态摆动放大成 ±10° 假前瞻
+    double _legRateLead = 0.0;
+    // 本段到末点的最近距离（过点判定：最近 ≤1m 又远离 → 判到达）
+    double _legMinDist = 1e9;
+    int    _legPassFixN = 0;             // 本段"越过末点后回点"的纠偏次数（只允许 1 次）
+    // 到点停稳确认：进半径先停车，等位姿静下来再上报完成
+    qint64 _arriveHoldMs = 0;
+    qint64 _arriveQuietMs = 0;
+    double _arriveHoldX = 0.0;
+    double _arriveHoldY = 0.0;
     qint64 _simpleSlewMs = 0;            // 控制航向斜率限制的上拍时刻
     // 【差分 10Hz 转速】状态包陀螺仍只有 1Hz，拿它做阻尼/判"停转了"永远是上一秒的
     // 均值。差分航向现在 10Hz，用最近 ~0.25s 的两帧差分算真转速；样本不够时退回陀螺。

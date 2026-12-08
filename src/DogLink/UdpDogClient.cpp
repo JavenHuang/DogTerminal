@@ -294,6 +294,32 @@ bool UdpDogClient::processDatagram(const QByteArray &datagram)
         _feedback.motionType = Zsibot::motionTypeFromString(
             obj.value(QStringLiteral("motion_type")).toString());
         _feedback.valid = true;
+
+        // ============================================================
+        // 【未识别状态字符串 · 2026-12-08 现场】
+        // 这台狗整跑 control_mode 都解析成 -1（映射表里没有），上报给服务端就是 0，
+        // UIEDC 只能显示"原地/未知"这类异常状态 —— 但实际上狗一直在正常站立/移动。
+        // 这里把固件真实字符串打出来（30s 限流），下一份日志就能补齐映射表。
+        // ============================================================
+        const QString fn = obj.value(QStringLiteral("function")).toString();
+        const QString cm = obj.value(QStringLiteral("control_mode")).toString();
+        const QString mm = obj.value(QStringLiteral("motion_mode")).toString();
+        const QString mt = obj.value(QStringLiteral("motion_type")).toString();
+        if (_feedback.controlMode < 0 || _feedback.motionMode < 0)
+        {
+            static qint64 s_lastFbRawMs = 0;
+            const qint64 nowMs2 = QDateTime::currentMSecsSinceEpoch();
+            if ((nowMs2 - s_lastFbRawMs) > 30000)
+            {
+                s_lastFbRawMs = nowMs2;
+                qWarning().noquote()
+                    << QStringLiteral("[Dog] 状态字段未识别：function=\"%1\" control_mode=\"%2\" "
+                                      "motion_mode=\"%3\" motion_type=\"%4\" → 上报 %5/%6/%7/%8")
+                           .arg(fn).arg(cm).arg(mm).arg(mt)
+                           .arg(_feedback.functionMode).arg(_feedback.controlMode)
+                           .arg(_feedback.motionMode).arg(_feedback.motionType);
+            }
+        }
     }
     else if (type == QLatin1String("dev_info"))
     {

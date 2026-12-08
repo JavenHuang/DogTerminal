@@ -402,6 +402,10 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
     _simpleErrBigN = 0;
     _simpleAlignDoneMs = 0;
     _simpleRateF = 0.0;
+    _legRateLead = 0.0;     // 新段：前瞻用的慢速转速清空
+    _legMinDist = 1e9;      // 新段：最近距离（过点判定用）
+    _legPassFixN = 0;
+    _arriveHoldMs = 0;      // 新段：到点停稳计时
     _yawHistCount = 0;      // 新段：差分航向转速的样本窗口从零开始（防止跨段拿旧样本）
     _yawHistLast = 1e9;
     _legAlignSign = 0;
@@ -564,10 +568,23 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     }
 
     // 前瞻只用可信转速（>1.5°/s）：噪声量级的转速外推会把 0.7s 放大成假误差
+    // ============================================================
+    // 【前瞻转速单独慢滤波 · 2026-12-08 现场】
+    // 上面 _simpleRateF 是 0.12s 的快滤波，给阻尼用没问题；但拿它做前瞻会把
+    // 步态摆动原样抬回航向里：现场差分航向按 1Hz 摆 ±20~25°（行进校核 差 -28~+21°），
+    // 快滤波算出的转速就是 ±40°/s，0.25s 前瞻 = ±10°，正好把低通压掉的摆动又补回来，
+    // 于是 [LegS] 航向偏差每秒从 -11.7° 跳到 +23.8°、turn 从 -0.55 打到 +0.35 来回甩，
+    // 速度档 1.20/0.40 每秒一换 —— 这就是"转弯摇杆过大 + 走走停停"。
+    // 前瞻改用 0.60s 慢滤波：真实持续转动照样被补回来，1Hz 摆动在慢滤波里几乎抵消。
+    const double rateSample = haveRateRtk ? clamp(rateRtk, -1.2, 1.2) : gz;
+    {
+        const double aL = dtS / (0.60 + dtS);
+        _legRateLead += (rateSample - _legRateLead) * aL;
+    }
     const double rateForLead =
-        (std::fabs(_simpleRateF) > (1.5 * PI / 180.0)) ? _simpleRateF : 0.0;
+        (std::fabs(_legRateLead) > (1.5 * PI / 180.0)) ? _legRateLead : 0.0;
     const double leadRad = clamp(_params.ctrlLeadSec * rateForLead,
-                                 -45.0 * PI / 180.0, 45.0 * PI / 180.0);
+                                 -20.0 * PI / 180.0, 20.0 * PI / 180.0);
     // 带前瞻的控制航向（用于算偏差）；不带前瞻的 _legCtlYaw 只用于判"真跑歪了"
     const double ctlYaw = radStd(_legCtlYaw + leadRad);
     _legYawPrevMs = now;
@@ -2164,18 +2181,96 @@ void Navigator::update(double localX, double localY, double localYaw,
         }
     }
 
-    if (isFinalPoint && (distJudge <= _arriveRadius || crossedTarget || overshootLeg))
+    // ============================================================
+    // 【掠过点 / 越走越远 · 2026-12-08 现场】
+    // 18:18:07→14 task7：狗从末点旁边 0.71m 掠过（没进 0.40m 半径），
+    // 之后剩余 1.80→1.96→2.66→3.48→4.00→5.10m 一路涨，横向也涨到 -2.86m，
+    // 沿段越过判据（横向 ≤1.2m）同样失效 —— 终端只能一路往前跑，直到服务端 Cancel。
+    // 用户口径：判定已过点、且离点越来越远，就停车转向回点，或直接算完成。
+    // 这里按"本段最近距离"记 _legMinDist：
+    //   最近 ≤1.0m 且现在又比最近远了 0.60m 以上 → 判到达（掠过即算完成，仍在 1m 口径内）；
+    //   最近 >1.0m 且现在又比最近远了 0.80m 以上 → 停车，以"当前位姿→末点"重起一段，
+    //   原地转正后按新方向回到点上（每段只纠一次，避免来回打转）。
+    // ============================================================
+    if (dist < _legMinDist)
+        _legMinDist = dist;
+    if (isFinalPoint && _legInit && _legMinDist < 1e8 && _legMinDist <= 1.00
+        && (dist - _legMinDist) > 0.60)
     {
         finishHard(DogProtocol::MR_ARRIVED,
-                   crossedTarget
-                       ? QStringLiteral("线段穿过到达半径(%1m)，剩余 %2m，已停车")
-                             .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
-                       : (overshootLeg
-                              ? QStringLiteral("沿段已越过末点（横向 ≤1.2m），剩余 %1m，已停车")
-                                    .arg(dist, 0, 'f', 3)
-                              : QStringLiteral("进入到达半径(%1m)，剩余 %2m（前瞻 %3m），已停车")
-                                    .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
-                                    .arg(leadM, 0, 'f', 2)));
+                   QStringLiteral("掠过末点：最近 %1m，现距 %2m 且在远离，按到达结束")
+                       .arg(_legMinDist, 0, 'f', 2).arg(dist, 0, 'f', 2));
+        return;
+    }
+    if (isFinalPoint && _legInit && _legPassFixN == 0
+        && _legMinDist < 1e8 && (dist - _legMinDist) > 0.80)
+    {
+        const double minD = _legMinDist;
+        ++_legPassFixN;
+        _legMinDist = dist;
+        _legStartX = localX;
+        _legStartY = localY;
+        _legHeading = std::atan2(_targetY - localY, _targetX - localX);
+        _legNeedAlign = true;
+        _simpleAlignMs = 0;
+        _simpleAlignBeginMs = 0;
+        _simpleAlignLogged = false;
+        _simpleAlignOkN = 0;
+        _simpleErrBigN = 0;
+        _legCtlYawValid = false;
+        vDes = 0.0;
+        turnRate = 0.0;
+        qWarning().noquote() << QStringLiteral(
+            "[LegS] 段%1 已越过末点（最近 %2m，现距 %3m）：停车，转正后按新方向回点")
+            .arg(_pathIdx + 1).arg(minD, 0, 'f', 2).arg(dist, 0, 'f', 2);
+        return;
+    }
+
+    if (isFinalPoint && (distJudge <= _arriveRadius || crossedTarget || overshootLeg))
+    {
+        const QString msg = crossedTarget
+                                ? QStringLiteral("线段穿过到达半径(%1m)，剩余 %2m，已停车")
+                                      .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
+                                : (overshootLeg
+                                       ? QStringLiteral("沿段已越过末点（横向 ≤1.2m），剩余 %1m，已停车")
+                                             .arg(dist, 0, 'f', 3)
+                                       : QStringLiteral("进入到达半径(%1m)，剩余 %2m（前瞻 %3m），已停车")
+                                             .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
+                                             .arg(leadM, 0, 'f', 2));
+
+        // ============================================================
+        // 【停稳后再上报完成 · 2026-12-08 现场】
+        // 原来一进半径就 finishHard 上报"完成"，狗当时还在 1.2m/s 滑行，
+        // 停下时已经又走了 0.3~0.5m，服务端收到的"完成位置"是滑行前的点。
+        // 改为：进半径先停车，等位姿真的静下来（连续 0.4s 位移 <0.10m）再上报，
+        // 最多等 1.5s（避免位置反馈卡住时永远不报）。
+        // ============================================================
+        vDes = 0.0;
+        turnRate = 0.0;
+        if (_arriveHoldMs == 0)
+        {
+            _arriveHoldMs = now;
+            _arriveHoldX = localX;
+            _arriveHoldY = localY;
+            _arriveQuietMs = 0;
+        }
+        if (std::hypot(localX - _arriveHoldX, localY - _arriveHoldY) > 0.10)
+        {
+            _arriveHoldX = localX;
+            _arriveHoldY = localY;
+            _arriveQuietMs = 0;
+        }
+        else if (_arriveQuietMs == 0)
+        {
+            _arriveQuietMs = now;
+        }
+        const bool settled = (_arriveQuietMs > 0) && ((now - _arriveQuietMs) >= 400);
+        if (!settled && (now - _arriveHoldMs) < 1500)
+            return;                      // 等停稳再报
+
+        finishHard(DogProtocol::MR_ARRIVED,
+                   settled ? msg
+                           : QStringLiteral("%1（停稳确认超时 1.5s，按当前位姿上报）").arg(msg));
         return;
     }
 
