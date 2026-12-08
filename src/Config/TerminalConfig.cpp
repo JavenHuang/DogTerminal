@@ -481,8 +481,8 @@ bool TerminalConfig::load(const QString &iniPath)
     rtkSerialReopenMs = qBound(200, s.value("Rtk/ReopenMs", 2000).toInt(), 60000);
     rtkNmeaHeadingNorth = s.value("Rtk/NmeaHeadingNorth", true).toBool();
     rtkNmeaHeadingOffsetDeg = qBound(-180.0, s.value("Rtk/NmeaHeadingOffsetDeg", 0.0).toDouble(), 180.0);
-    // Y 轴极性：只认 ±1，其它值一律按南正处理（现场默认口径：直接采用读到的值）
-    rtkNmeaYSign = (s.value("Rtk/NmeaYSign", -1).toInt() > 0) ? 1 : -1;
+    // Y 轴极性：只认 ±1，其它值一律按北正处理（现场口径：地图 y 朝北，n 取反）
+    rtkNmeaYSign = (s.value("Rtk/NmeaYSign", 1).toInt() < 0) ? -1 : 1;
     rtkRtcmKey = s.value("Rtk/RtcmKey", QStringLiteral("rtcm")).toString().trimmed();
     // 空串表示明确不要；“None” 也当不要，避免 ini 里写 None 被当成路由键去绑定
     if (rtkRtcmKey.compare(QStringLiteral("none"), Qt::CaseInsensitive) == 0)
