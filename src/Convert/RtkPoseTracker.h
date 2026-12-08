@@ -93,6 +93,15 @@ public:
     // yawRad：可选出参，地图系航向（0=正东，顺时针为正，rad）；不需要传 nullptr。
     bool lastFix(double *x, double *y, qint64 *recvMs, double *yawRad = nullptr) const;
 
+    // 静止期判定"接收机重解"后置位：调用方据此把位姿重锚（基准前移、位姿不动），
+    // 否则差分坐标整体平移的那一下会被当成狗走了 3m 直接写进位姿。
+    bool takeStaticRebase()
+    {
+        const bool f = _staticRebasePending;
+        _staticRebasePending = false;
+        return f;
+    }
+
     // 诊断：是否已收到过差分帧 / 最近一帧时刻（上报与打印用）
     bool seen() const { return _rtkSeen; }
 
@@ -150,6 +159,12 @@ private:
     double _rtkY = 0.0;
     double _rtkYaw = 0.0;
     qint64 _rtkRecvMs = 0;
+    // ---- 静止期差分跳变拦截 ----
+    // 狗没动时出现的帧间大位移＝解状态切换/多路径，收进来会把锚点整体平移。
+    int    _staticRejectRun = 0;      // 静止期连续超限帧数
+    qint64 _staticLogMs = 0;          // 该日志节流
+    bool   _staticRebasePending = false;  // 判"接收机重解"：位姿需保持不动地重锚
+    bool   _lastMoving = true;        // 最近一帧的"狗在动"判据结果（诊断用）
     qint64 _rtkStartMs = 0;
     qint64 _rtkLastInterMs = 0;
     qint64 _rtkMaxGapMs = 0;

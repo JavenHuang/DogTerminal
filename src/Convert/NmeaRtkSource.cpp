@@ -203,7 +203,8 @@ QString NmeaRtkSource::describe() const
         .arg(_cfg.rtkCenterLon, 0, 'f', 7)
         .arg(_cfg.rtkCenterAlt, 0, 'f', 2)
         .arg(_cfg.rtkNmeaHeadingNorth ? QStringLiteral("北0") : QStringLiteral("东0"))
-        .arg(_cfg.rtkNmeaYSign < 0 ? QStringLiteral("南正(-n)") : QStringLiteral("北正(+n)"))
+        // 语义以代码为准：NmeaYSign<0 → y = -ySouth（北正）；>0 → y = ySouth（南正）
+        .arg(_cfg.rtkNmeaYSign < 0 ? QStringLiteral("北正(-n)") : QStringLiteral("南正(+n)"))
         .arg(_cfg.rtkNmeaLog >= 2 ? QStringLiteral("KSXT+GNSH")
                                   : (_cfg.rtkNmeaLog >= 1 ? QStringLiteral("KSXT")
                                                           : QStringLiteral("关")));

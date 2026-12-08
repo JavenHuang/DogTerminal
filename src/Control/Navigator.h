@@ -365,6 +365,11 @@ public:
     // 软到达：已发过一次 MR_ARRIVED，仍在前进等下一个任务。
     // 抢占这种任务时不再补发 MR_CANCELLED，避免同一任务出现两次结束事件。
     bool isSoftArrived() const { return _phase == Phase_SoftArrived; }
+    // 【失败冷却】"偏离目标过远/失败停车"之后短时间内拒绝"同一末点"的重发。
+    // 12-08 现场：task3 因偏离 21m 失败停车，1s 后服务端又把同一末点下发成 task4，
+    // 终端无条件接受 → 狗"停一秒又开走"，现场只能人手 Ctrl-C 才停下。
+    // goal 传局部坐标末点；tolM 内视作同一目标。
+    bool abortCooldown(const QPointF &goal, qint64 nowMs, double tolM = 2.0) const;
     // 是否处在"原地对准/原地旋转"阶段：此时狗基本不前进，位置误差不累积，
     // 差分短暂断流不必停车（否则一次对准会被切碎成"转一下就停"）。
     bool isAligning() const { return _phase == Phase_Align || _phase == Phase_Rotate; }
@@ -582,6 +587,9 @@ private:
     // 防跑飞：起始距离 + 持续计时（方向判反时无此保护会满速跑出几十米）
     double _startDist = 0.0;
     qint64 _escapeSinceMs = 0;
+    // 最近一次"失败硬停车"的时刻与末点（局部坐标），供 abortCooldown 判重发
+    qint64 _abortMs = 0;
+    QPointF _abortGoal;
     bool _softArrivedReported = false;  // 防止软到达后穿出/再穿入重复发 feedback
 
     // Profile 模式专用：加速度/减速度限制状态

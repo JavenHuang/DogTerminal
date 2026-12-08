@@ -482,6 +482,23 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
         return;
     }
 
+    // 【失败冷却】刚因"偏离目标过远"硬停车过的同一末点，8s 内拒绝重发。
+    // 现场链条：17:25:16 task3 偏离 21m 硬停车 → 1s 后服务端发 task4（同末点）
+    // → 直接起步 → 现场只能 Ctrl-C。空跑一次比乱走一次代价小得多。
+    if (!_navigator.isActive() && _navigator.abortCooldown(localPts.last(), nowMs()))
+    {
+        qWarning().noquote()
+            << QStringLiteral("[Main] 拒绝路径 task %1：末点(%2, %3) 与刚失败停车的"
+                              "目标相同，处于 8s 冷却期")
+                   .arg(cmd.taskId)
+                   .arg(localPts.last().x(), 0, 'f', 2)
+                   .arg(localPts.last().y(), 0, 'f', 2);
+        _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                                QStringLiteral("同一目标刚失败停车，冷却 8s 内不重启"));
+        _report.update();
+        return;
+    }
+
     _host.exitVelocityMode(true);
     _navigator.startPath(cmd.taskId, localPts, maxSpeed, arriveRadius,
                          cmd.passRadius, cmd.timeoutMs);

@@ -44,6 +44,13 @@ void MainController::initLinks()
             if (_nmea->rawGeodetic(&lat, &lon, &alt))
                 _rtk->setRawGeodetic(lat, lon, alt);
             _rtk->onAbsPose(c);
+            // 【2026-12-08 现场致命遗漏】位置跟随 / 航向外校 / 延迟补偿全部在
+            // syncRtkFollow() 里，而此前只有 MQ 通道（onMqMessage）调它。
+            // 串口通道只做了 onAbsPose → PosFollow 从未执行，位姿实际是纯死推算：
+            // 12-08 17:20~17:25 日志里停稳锚点把位姿拉回 3.07 / 10.27 / 6.68m，
+            // 一路累积到 37m，导航追不上目标 → "方向歪 + 停不下来"。
+            // 这里补上同一条路径（syncRtkFollow 内部对同一帧去过重）。
+            syncRtkFollow();
         };
         _nmea->onError = [](const QString &msg) { qWarning().noquote() << "[Nmea]" << msg; };
         qInfo().noquote() << QStringLiteral("[Nmea] 差分来源=串口：%1").arg(_nmea->describe());

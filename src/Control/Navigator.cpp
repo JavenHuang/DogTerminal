@@ -1528,6 +1528,24 @@ QVector<QPointF> Navigator::getPath()
     return _path;
 }
 
+// ============================================================
+// 【失败冷却】上次"偏离目标过远/失败停车"之后 kAbortCooldownMs 内，
+// 同一末点（≤tolM）的重发一律拒绝。
+// 现场链条（12-08 17:25:16 → 17:25:19）：task3 偏离 21m 硬停车，
+// 1s 后服务端发 task4（末点相同）→ 起步 → 用户 Ctrl-C。
+// 冷却时长取 8s：够服务端把上一任务判完、也够现场人看清"它停了"。
+// ============================================================
+namespace { const qint64 kAbortCooldownMs = 8000; }
+
+bool Navigator::abortCooldown(const QPointF &goal, qint64 nowMs, double tolM) const
+{
+    if (_abortMs <= 0)
+        return false;
+    if (nowMs - _abortMs > kAbortCooldownMs)
+        return false;
+    return std::hypot(goal.x() - _abortGoal.x(), goal.y() - _abortGoal.y()) <= tolM;
+}
+
 void Navigator::finishHard(DogProtocol::MoveResult result, const QString &message)
 {
     const quint32 taskId = _taskId;
@@ -2189,6 +2207,10 @@ void Navigator::update(double localX, double localY, double localYaw,
             _escapeSinceMs = now;
         else if (now - _escapeSinceMs > 2000)
         {
+            // 【失败冷却】记下这次硬停车的时刻与末点：服务端惯于在失败后 1s 内
+            // 把同一末点重新下发一遍，这里是唯一能挡住"停一秒又开走"的地方。
+            _abortMs = now;
+            _abortGoal = _path.isEmpty() ? QPointF(_targetX, _targetY) : _path.last();
             finishHard(DogProtocol::MR_FAILED,
                        QStringLiteral("偏离目标过远（%1m），已停车").arg(dist, 0, 'f', 1));
             return;

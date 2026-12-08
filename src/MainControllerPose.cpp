@@ -1104,6 +1104,21 @@ void MainController::syncRtkFollow()
     if (!_rtk->lastFix(&ax, &ay, &fixMs, &ayaw))
         return;
 
+    // 静止期判"接收机重解"（差分坐标整体平移）：位姿必须保持不动地重锚，
+    // 否则那一下平移会被 applyRtkFollowTo 当成狗走了 3m 硬拉进位姿。
+    if (_rtk->takeStaticRebase())
+        _rkReanchorPending = true;
+
+    // 同一帧（同一份差分坐标）重复调用直接跳过：
+    // ① 串口 10Hz 与 MQ 通道可能各调一次；② 门控拒绝的帧 lastFix 不变但帧时刻变了。
+    // 不跳过的话，位姿会被反复拽回同一个差分格点：odom 每拍走掉的增量都被
+    // "err→1.5m/s 追平"吃掉，表现为位姿粘住不动、导航以为没到点而一路死走。
+    if (ax == _rkSyncedFixX && ay == _rkSyncedFixY)
+        return;
+    _rkSyncedFixMs = fixMs;
+    _rkSyncedFixX  = ax;
+    _rkSyncedFixY  = ay;
+
     // 差分航向：带链路延迟（新硬件 1s 左右）的绝对真值，只用来"校准陀螺链的偏置"，
     // 不能每帧赋给当前朝向。赋值等于把 t-τ 的角度搬到 t：狗以 55°/s 转向时，
     // 误差就是 55×1.3≈71°；而陀螺链自漂只有约 2.6°/s，1.3s 才 3.4°。

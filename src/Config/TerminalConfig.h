@@ -176,7 +176,7 @@ struct TerminalConfig
     // 串口通道下的 Y 轴极性：1=北正（地图 y 轴指向北，y=+n，默认），-1=南正（y=-n）。
     // 现场口径（2026-12-08 二次确认）：地图是"x 东 / y 北"，NMEA 换算出的 n 要取反，
     // 否则整条轨迹沿 Y 轴镜像，故默认 1。
-    int    rtkNmeaYSign;         // [Rtk] NmeaYSign（默认 1）
+    int    rtkNmeaYSign;         // [Rtk] NmeaYSign（默认 1）：1 = y 取 +n（南正，与 toMap 一致）；-1 = 取 −n（北正）
     // 串口原始帧日志：0=关，1=只记 $KSXT（10Hz，位置/航向主解），2=$KSXT+$GNSH 都记。
     // 每帧一行 CSV 化的 [NmeaF] 记录（含 UTC 时间、本机收帧时刻、帧间隔 dt、
     // 经纬高、ENU、解状态、卫星数、HDOP、lag），用于离线算频率/精度/延迟。

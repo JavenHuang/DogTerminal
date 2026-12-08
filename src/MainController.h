@@ -181,6 +181,14 @@ private:
     qint64 _rtkDelayLogMs = 0;
     void updateRtkDelay(double ax, double ay, qint64 fixMs);
 
+    // ---- 同一差分帧去重（syncRtkFollow 的入口守卫）----
+    // 串口通道 10Hz、MQ 通道按到达节拍都会调 syncRtkFollow；同一帧被调两次
+    // 等于每拍把位姿拽回同一个格点，外推量被反复吞掉 → 位姿"粘住不动"。
+    // 记下最后一次真正处理过的帧（坐标+时刻），完全相同的帧直接跳过。
+    qint64 _rkSyncedFixMs = 0;
+    double _rkSyncedFixX = 1e9;
+    double _rkSyncedFixY = 1e9;
+
     // 【断流重锚】差分断流超过阈值时，下一帧带回的是"整段累积位移"而不是漂移。
     // 实测本机日志：最大间隔 1558ms，随后单帧 1.82m / 2.85m（1.5×1.9m/s）。
     // 若按漂移去拉，位姿瞬移一两米 → 导航剩余距离突然反向 → "跑过终点又转回来"。

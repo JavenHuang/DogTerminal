@@ -199,6 +199,60 @@ void RtkPoseTracker::onAbsPose(const DogProtocol::AbsPoseCmd &cmd)
         _map.toMap(_st.x, _st.y, _st.yaw, &omx, &omy, &omyawNow);
     }
 
+    // ============================================================
+    // 【静止期差分跳变拦截 / 解重解判定】2026-12-08 现场新增
+    //
+    // 现象：遥控只做前进后退，每次停车坐标会跳一次，且跳 3~10m；
+    // 日志里 17:20:46 / 17:21:12 两次 3.35m / 3.58m 的帧间位移，fix 在
+    // RRRRN 与 DDDDN 之间切换 —— 狗根本没动，是接收机解状态切换/多路径。
+    // 这种帧一旦进融合，锚点整体平移，之后每一帧"修正"都按新锚点算，位姿就崩了。
+    //
+    // 判据：狗没在动（|vx|/speed ≤0.10 且 |yawRate| ≤0.15）时，
+    //       任何 >max(0.40, MaxJumpM) 的帧间位移一律不收。
+    // 例外：连续 8 帧（≈0.8s）稳定停在新点 → 判"接收机重解"，把差分基准前移到
+    //       新点、置 reanchor 让位姿保持不动。这样既不把野值当真位移，
+    //       也不会因为永久拒绝而导致差分基准停在旧点、一起步就跳 3m。
+    // ============================================================
+    const bool movingNow = !_st.valid
+                           || qMax(std::fabs(_st.vx), _st.speed) > 0.10
+                           || std::fabs(_st.yawRate) > 0.15;
+    _lastMoving = movingNow;
+    if (_rtkOriginValid && !movingNow)
+    {
+        const double djS = std::hypot(cx - _rtkX, cy - _rtkY);
+        const double limitS = qMax(0.40, _cfg.rtkMaxJumpM);
+        if (djS > limitS)
+        {
+            ++_staticRejectRun;
+            if ((recvMs - _staticLogMs) > 2000)
+            {
+                _staticLogMs = recvMs;
+                qWarning().noquote()
+                    << QStringLiteral("[Rtk] 静止期差分帧间位移 %1m 超门限 %2m"
+                                      "（狗没动，判为解状态切换/多路径野值）：丢本帧，"
+                                      "连续 %3 帧")
+                           .arg(djS, 0, 'f', 2)
+                           .arg(limitS, 0, 'f', 2)
+                           .arg(_staticRejectRun);
+            }
+            if (_staticRejectRun >= 8)
+            {
+                // 0.8s 内每一帧都停在同一个新点：这是接收机重解（坐标整体平移），
+                // 不是狗动了。基准前移 + 位姿保持（reanchor），本帧仍不进融合。
+                qWarning().noquote()
+                    << QStringLiteral("[Rtk] 静止期差分连续 8 帧停在偏移 %1m 的新点："
+                                      "判接收机重解，基准前移、位姿保持不动")
+                           .arg(djS, 0, 'f', 2);
+                _rtkX = cx;
+                _rtkY = cy;
+                _staticRejectRun = 0;
+                _staticRebasePending = true;
+            }
+            return;
+        }
+        _staticRejectRun = 0;
+    }
+
     // 单帧跳变门控：位置野值、航向真转向/模块重启/轴向错三分支全在 RtkJumpGate 里判
     if (_rtkOriginValid)
     {
