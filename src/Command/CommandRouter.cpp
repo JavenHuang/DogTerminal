@@ -100,16 +100,13 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
     {
         const qint64 elapsedMs = QDateTime::currentMSecsSinceEpoch() - _bootMs;
         const qint64 ignoreMs = _cfg.navParams.startupIgnoreMs;
-        // 【2026-11-29 只拒"参考未建立"期间的残留任务】
-        // 原判据是"启动后 StartupIgnoreMs 内一律拒"，会把标定完成后服务端立刻
-        // 下发的第一段也拒掉（白回一个 MR_REJECTED，浪费一轮）。
-        // 改成"静默期内且地图参考还没建立"才拒：参考建成即恢复正常接收。
-        if (ignoreMs > 0 && elapsedMs < ignoreMs && !_map.hasReference())
+        // 【2026-12-08 现场回归】同 handleMovePathCmd：静默期内一律拒。
+        if (ignoreMs > 0 && elapsedMs < ignoreMs)
         {
             if (!_startupIgnoreLogged)
             {
                 _startupIgnoreLogged = true;
-                qInfo().noquote()
+                qWarning().noquote()
                     << QStringLiteral("[Main] 启动静默期 %1ms 内收到单点 task%2（启动后 %3ms）"
                                       "→ 视为上一次会话的残留任务，丢弃不执行")
                            .arg(ignoreMs).arg(cmd.taskId).arg(elapsedMs);
@@ -306,16 +303,16 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
     {
         const qint64 elapsedMs = QDateTime::currentMSecsSinceEpoch() - _bootMs;
         const qint64 ignoreMs = _cfg.navParams.startupIgnoreMs;
-        // 【2026-11-29 只拒"参考未建立"期间的残留任务】
-        // 原判据是"启动后 StartupIgnoreMs 内一律拒"，会把标定完成后服务端立刻
-        // 下发的第一段也拒掉（白回一个 MR_REJECTED，浪费一轮）。
-        // 改成"静默期内且地图参考还没建立"才拒：参考建成即恢复正常接收。
-        if (ignoreMs > 0 && elapsedMs < ignoreMs && !_map.hasReference())
+        // 【2026-12-08 现场回归】11-29 把它改成"静默期内且参考未建立才拒"，
+        // 但自动标定 1.8s 就把参考建好了，于是上一次会话的残留任务在 2s 时
+        // 照样被接受（17:51:11 task8 就是这样让狗在启动 2s 后自己起步的）。
+        // 恢复为静默期内一律拒：参考建得再快也不代表这条任务是新的。
+        if (ignoreMs > 0 && elapsedMs < ignoreMs)
         {
             if (!_startupIgnoreLogged)
             {
                 _startupIgnoreLogged = true;
-                qInfo().noquote()
+                qWarning().noquote()
                     << QStringLiteral("[Main] 启动静默期 %1ms 内收到路径 task%2（启动后 %3ms）"
                                       "→ 视为上一次会话的残留任务，丢弃不执行")
                            .arg(ignoreMs).arg(cmd.taskId).arg(elapsedMs);
@@ -423,6 +420,37 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
     const bool wasActive = _navigator.isActive();
     const quint32 prevTaskId = _navigator.taskId();
     const bool prevSoftArrived = _navigator.isSoftArrived();
+
+    // ============================================================
+    // 【首点一致性闸门 · 2026-12-08 现场】
+    // 服务端下发的整段路径是"从它以为的狗当前位置"开始的。若服务端位置过期
+    // （参考系/上报口径不一致），首点会离狗几米到几十米：
+    //   17:51:11 task8 首点距狗 21.4m（末点正是上一次失败的那个目标），
+    //   分段直线只看"段方向"，于是按 171° 直行 —— 目标在 -12° 方向，
+    //   狗越走离目标越远（15.4 → 17.4m），现场看到的就是"发任务后兜大圈"。
+    // 正常任务的首点一定贴着狗（17:52:17 task1 首点与差分位姿差 0.02m）。
+    // 所以首点离开 3m 就直接拒，让服务端刷新位置后重发，别让狗照着错起点跑。
+    // ============================================================
+    if (needMapToLocal && _st.valid && !localPts.isEmpty())
+    {
+        const double leadD = std::hypot(localPts.first().x() - _st.x,
+                                        localPts.first().y() - _st.y);
+        if (leadD > 3.0)
+        {
+            qWarning().noquote()
+                << QStringLiteral("[Main] 拒绝路径 task%1：首点(%2, %3) 距本机位姿 %4m "
+                                  "（服务端位置/参考已过期），请刷新后重发")
+                       .arg(cmd.taskId)
+                       .arg(localPts.first().x(), 0, 'f', 2)
+                       .arg(localPts.first().y(), 0, 'f', 2)
+                       .arg(leadD, 0, 'f', 1);
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                                    QStringLiteral("路径首点距本机 %1m，服务端位置已过期")
+                                        .arg(leadD, 0, 'f', 1));
+            _report.update();
+            return;
+        }
+    }
 
     // 【同路径截短去重】服务端每拍会把已走过的前导点从路径里挤掉，末点不变 ——
     // 路径"看着变了"。若每拍都接受，狗就每拍被重新指派一次：现场表现为走走停停、

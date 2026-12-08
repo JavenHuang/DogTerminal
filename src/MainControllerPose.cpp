@@ -1157,6 +1157,35 @@ void MainController::syncRtkFollow()
         _yaw->applyExternalCorrection(localYaw, yawFixMs, fastTurn);
         _st.yaw = _yaw->yaw();
 
+        // ============================================================
+        // 【航向硬对齐兜底 · 2026-12-08 现场】
+        // 差分的角度延迟现在只有 τ≈0.15s（10Hz 直出），55°/s 快转也只差 8°。
+        // 所以"陀螺链与差分差 >45°"只可能是航向链已经跑飞：
+        //   17:52:23 现场 里程计地图 yaw=26.8° vs 差分 165.9°（差 139°），
+        //   原因是 raw yaw 70°/帧被判野值丢掉、只剩 1Hz 陀螺积分；
+        //   导航拿着错 139° 的航向反向满舵，狗兜了一圈又回到起点附近。
+        // raw 帧连续同号超限的"3 帧放行"要 0.3s 才生效，这 0.3s 足够跑飞，
+        // 这里用差分做最后一道绝对兜底：连续 3 帧 >45° 直接对齐。
+        // ============================================================
+        {
+            const double dErr = std::fabs(DogProtocol::radStd(localYaw - _st.yaw));
+            if (dErr > (45.0 * M_PI / 180.0))
+                ++_rkYawErrBigN;
+            else
+                _rkYawErrBigN = 0;
+            if (_rkYawErrBigN >= 3)
+            {
+                _rkYawErrBigN = 0;
+                _yaw->forceReference(localYaw);
+                _st.yaw = _yaw->yaw();
+                qWarning().noquote()
+                    << QStringLiteral("[Rtk] 航向链跑飞兜底：陀螺链与差分差 %1°，"
+                                      "连续 3 帧 → 直接对齐到差分航向 %2°")
+                           .arg(dErr * kRadToDeg, 0, 'f', 1)
+                           .arg(_st.yaw * kRadToDeg, 0, 'f', 1);
+            }
+        }
+
         // 诊断：报告"差分帧龄 + τ + 偏置 + 当前航向"。编排正常时偏置应在 ±3° 内
         // 缓慢变化（只吸收陀螺漂移）；若偏置持续被 3°/帧 顶着走，说明 τ 估小了。
         const qint64 nowD = nowMs();
