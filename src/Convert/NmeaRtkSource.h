@@ -5,8 +5,9 @@
 // 串口 NMEA 差分源（[Rtk] Source=serial）
 //
 // 职责：从串口读 NMEA 行 → 校验 → 取 $KSXT 的经纬高/航向 → 用 [Rtk] CenterLat/
-//      CenterLon/CenterAlt 做 ENU 换算 → 输出与 MQ 通道完全同口径的 AbsPoseCmd
-//      （x 东、y 北、z 相对高差，yaw 度、0=正东、顺时针；y 轴极性见 [Rtk] NmeaYSign）。
+//      CenterLon/CenterAlt 做直角坐标换算（WorldCoordinateConverter 同款口径）
+//      → 输出与 MQ 通道完全同口径的 AbsPoseCmd
+//      （x 东、y 南、z 相对高差，yaw 度、0=正东、顺时针；y 轴极性见 [Rtk] NmeaYSign）。
 //
 // 为什么单独一层：RtkPoseTracker 及其下游（融合/地图/导航/上报）只认 AbsPoseCmd，
 // 只要在它前面把"经纬度"变成"平面坐标"，下游一行都不用改，也不用重新验证导航。

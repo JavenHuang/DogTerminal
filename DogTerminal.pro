@@ -168,6 +168,7 @@ HEADERS += \
     src/Convert/RtkPoseTracker.h \
     src/Convert/RtkFrameReader.h \
     src/Convert/NmeaRtkSource.h \
+    src/Convert/WorldCoordinateConverter.h \
     src/Control/RtkJumpGate.h \
     src/Control/MotionState.h \
     src/Control/YawStabilizer.h \

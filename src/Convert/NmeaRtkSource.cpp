@@ -3,7 +3,8 @@
 //
 // 一句 KSXT 进来的一条路径：
 //   串口字节 → 按 '\n' 切行（_carry 缓存半行）→ 验校验和 → 拆逗号
-//   → 取 经度/纬度/高程/航向 → ENU(相对 CenterLat/Lon/Alt) → AbsPoseCmd
+//   → 取 经度/纬度/高程/航向 → 直角坐标(相对 CenterLat/Lon/Alt，用工程共用的
+//     WorldCoordinateConverter：x 东、y 南、z 天) → AbsPoseCmd
 //   → onPose 回调 → RtkPoseTracker::onAbsPose（下游与 MQ 通道完全一致）
 //
 // 位置取 KSXT 而不是 GNSH：
@@ -28,6 +29,7 @@
 #include <cmath>
 
 #include "Config/TerminalConfig.h"
+#include "Convert/WorldCoordinateConverter.h"
 
 #if defined(Q_OS_UNIX)
 #include <errno.h>
@@ -40,10 +42,49 @@
 namespace
 {
 
-const double kRadToDeg = 57.29577951308232;
-const double kWgs84A   = 6378137.0;                 // 长半轴
-const double kWgs84F   = 1.0 / 298.257223563;       // 扁率
-const double kE2       = kWgs84F * (2.0 - kWgs84F); // 第一偏心率平方
+// ---------------- 大地坐标 ↔ 直角坐标（2026-12-08 改为用工程共用类） ----------------
+// 不再自己写 ECEF/ENU 换算：直接使用 WorldCoordinateConverter（与服务端同一份
+// 实现、同一套口径）。它的口径是：
+//     x = Δ经度 × cos(中心纬度) × 每度米数   → 东正
+//     y = -Δ纬度 × 每度米数                  → **南正**（与地图/服务端 y 轴一致）
+//     z = Δ高程
+// 注意 y 是"南正"而不是"北正"：本工程的地图坐标（MapTransform.toMap 的
+// x 东 / y 南）与服务端都是这个口径，之前按北正写出去，等于把差分位置
+// 在南北方向镜像了一次。
+struct GeoPoint
+{
+    double longitude = 0.0;
+    double latitude = 0.0;
+    double height = 0.0;
+
+    GeoPoint() = default;
+    GeoPoint(double lon, double lat, double h)
+        : longitude(lon), latitude(lat), height(h) {}
+};
+
+struct Vec3d
+{
+    Vec3d() : _x(0.0), _y(0.0), _z(0.0) {}
+    Vec3d(double x, double y, double z) : _x(x), _y(y), _z(z) {}
+    double x() const { return _x; }
+    double y() const { return _y; }
+    double z() const { return _z; }
+    double _x, _y, _z;
+};
+
+using WorldConverter = WorldCoordinateConverter<Vec3d, GeoPoint>;
+
+// 相对中心点换算到地图直角坐标：e 东正、ySouth 南正、u 天正
+void toMapLocal(double latDeg, double lonDeg, double h,
+                double lat0, double lon0, double h0,
+                double *e, double *ySouth, double *u)
+{
+    const WorldConverter conv(GeoPoint(lon0, lat0, h0));
+    const Vec3d v = conv.toV3d(GeoPoint(lonDeg, latDeg, h));
+    *e = v.x();
+    *ySouth = v.y();
+    *u = v.z();
+}
 
 // ddmm.mmmm / dddmm.mmmm → 十进制度（度=整数部分，分=小数部分）
 bool dmToDeg(const QByteArray &v, double *out)
@@ -58,40 +99,6 @@ bool dmToDeg(const QByteArray &v, double *out)
         return false;
     *out = degPart + minutes / 60.0;
     return true;
-}
-
-void geodeticToEcef(double latDeg, double lonDeg, double h,
-                    double *x, double *y, double *z)
-{
-    const double lat = latDeg / kRadToDeg;
-    const double lon = lonDeg / kRadToDeg;
-    const double s = std::sin(lat);
-    const double c = std::cos(lat);
-    const double n = kWgs84A / std::sqrt(1.0 - kE2 * s * s);
-    *x = (n + h) * c * std::cos(lon);
-    *y = (n + h) * c * std::sin(lon);
-    *z = (n * (1.0 - kE2) + h) * s;
-}
-
-// 经纬高 → 以 (lat0,lon0,h0) 为原点的东北天（e 东 / n 北 / u 天），米
-void geodeticToEnu(double latDeg, double lonDeg, double h,
-                   double lat0, double lon0, double h0,
-                   double *e, double *n, double *u)
-{
-    double x = 0.0, y = 0.0, z = 0.0;
-    double x0 = 0.0, y0 = 0.0, z0 = 0.0;
-    geodeticToEcef(latDeg, lonDeg, h, &x, &y, &z);
-    geodeticToEcef(lat0, lon0, h0, &x0, &y0, &z0);
-    const double dx = x - x0;
-    const double dy = y - y0;
-    const double dz = z - z0;
-    const double p0 = lat0 / kRadToDeg;
-    const double l0 = lon0 / kRadToDeg;
-    const double sp = std::sin(p0), cp = std::cos(p0);
-    const double sl = std::sin(l0), cl = std::cos(l0);
-    *e = -sl * dx + cl * dy;
-    *n = -sp * cl * dx - sp * sl * dy + cp * dz;
-    *u =  cp * cl * dx + cp * sl * dy + sp * dz;
 }
 
 double norm360(double d)
@@ -583,10 +590,11 @@ QString NmeaRtkSource::framePrefix(const char *tag, qint64 localMs, double secOf
 
 void NmeaRtkSource::emitPose()
 {
-    double e = 0.0, n = 0.0, u = 0.0;
-    geodeticToEnu(_kLat, _kLon, _kAlt,
-                  _cfg.rtkCenterLat, _cfg.rtkCenterLon, _cfg.rtkCenterAlt,
-                  &e, &n, &u);
+    // 位置：用工程共用的 WorldCoordinateConverter（口径 x 东正、y 南正、z 天正）
+    double e = 0.0, ySouth = 0.0, u = 0.0;
+    toMapLocal(_kLat, _kLon, _kAlt,
+               _cfg.rtkCenterLat, _cfg.rtkCenterLon, _cfg.rtkCenterAlt,
+               &e, &ySouth, &u);
 
     // 航向：接收机惯例 0=正北顺时针；地图/服务端惯例 0=正东顺时针（南=90、西=180、北=270）。
     // 换算必须是 (270 + heading)，即"北(0) → 270、东(90) → 0。
@@ -600,10 +608,9 @@ void NmeaRtkSource::emitPose()
     DogProtocol::AbsPoseCmd cmd;
     cmd.diffId = _cfg.rtkDiffId;
     cmd.x = e;
-    // 地图系 y 轴极性：默认北正（y=+n），与 x 轴东正构成"东-北"右手系。
-    // NMEA 换算出来的 n 直接乘符号写入；若地图 y 朝南（历史口径），把
-    // [Rtk] NmeaYSign 写成 -1，代码不用动。
-    cmd.y = (_cfg.rtkNmeaYSign < 0) ? -n : n;
+    // y 轴极性：换算类给的就是"南正"（x 东、y 南），与地图/服务端一致，默认直接用。
+    // 需要临时改成北正（历史口径）时把 [Rtk] NmeaYSign 写成 -1，代码不动。
+    cmd.y = (_cfg.rtkNmeaYSign < 0) ? -ySouth : ySouth;
     cmd.z = u;         // 相对中心点的高差
     cmd.yawDeg = yawDeg;
 
@@ -617,11 +624,11 @@ void NmeaRtkSource::emitPose()
         const qint64 dtMs = (_lastKFrameMs > 0) ? (_kMs - _lastKFrameMs) : -1;
         _lastKFrameMs = _kMs;
         qInfo().noquote()
-            << QStringLiteral("[NmeaF] %1 lat=%2 lon=%3 alt=%4 e=%5 n=%6 u=%7 "
+            << QStringLiteral("[NmeaF] %1 lat=%2 lon=%3 alt=%4 e=%5 y=%6 u=%7 "
                               "yawRaw=%8 yawMap=%9 fix=%10 sats=%11 hdop=%12 sep=%13")
                    .arg(framePrefix("KSXT", _kMs, _kSecOfDay, dtMs))
                    .arg(_kLat, 0, 'f', 7).arg(_kLon, 0, 'f', 7).arg(_kAlt, 0, 'f', 3)
-                   .arg(e, 0, 'f', 3).arg(n, 0, 'f', 3).arg(u, 0, 'f', 3)
+                   .arg(e, 0, 'f', 3).arg(ySouth, 0, 'f', 3).arg(u, 0, 'f', 3)
                    .arg(_kYawDeg, 0, 'f', 2).arg(yawDeg, 0, 'f', 2)
                    .arg(_gFix.isEmpty() ? QStringLiteral("--") : QString::fromLatin1(_gFix))
                    .arg(_gSats)
@@ -640,24 +647,23 @@ void NmeaRtkSource::emitPose()
     {
         _dirInit = true;
         _dirE = e;
-        _dirN = n;
+        _dirN = ySouth;          // 存的是 y（南正），名字沿用 _dirN
         _dirTick = 0;
     }
     else if (++_dirTick >= 10)
     {
         _dirTick = 0;
         const double de = e - _dirE;
-        const double dn = n - _dirN;
+        const double dy = ySouth - _dirN;
         _dirE = e;
-        _dirN = n;
-        const double len = std::sqrt(de * de + dn * dn);
+        _dirN = ySouth;
+        const double len = std::sqrt(de * de + dy * dy);
         if (len > 0.25)
         {
             const double kDegPerRad = 180.0 / 3.14159265358979323846;
-            double dirN = std::atan2(de, dn) * kDegPerRad;   // 0=北、顺时针
-            if (dirN < 0.0)
-                dirN += 360.0;
-            const double dirMap = norm360(dirN + 270.0);     // → 0=东、顺时针
+            // 位移已经在"x 东、y 南"的地图口径里，直接 atan2(dy, dx) 就是地图角
+            // （0=正东、顺时针；南=+90、北=270），不用再绕北向做一次换算。
+            const double dirMap = norm360(std::atan2(dy, de) * kDegPerRad);
             double diff = yawDeg - dirMap;
             while (diff > 180.0) diff -= 360.0;
             while (diff < -180.0) diff += 360.0;
@@ -681,12 +687,12 @@ void NmeaRtkSource::logStats(qint64 now)
     double sep = -1.0;
     if (_hasKsxt && _hasGnsh && qAbs(now - _gMs) < 500)
     {
-        double e1 = 0.0, n1 = 0.0, u1 = 0.0, e2 = 0.0, n2 = 0.0, u2 = 0.0;
-        geodeticToEnu(_kLat, _kLon, _kAlt,
-                      _cfg.rtkCenterLat, _cfg.rtkCenterLon, _cfg.rtkCenterAlt, &e1, &n1, &u1);
-        geodeticToEnu(_gLat, _gLon, _gAlt,
-                      _cfg.rtkCenterLat, _cfg.rtkCenterLon, _cfg.rtkCenterAlt, &e2, &n2, &u2);
-        sep = std::sqrt((e1 - e2) * (e1 - e2) + (n1 - n2) * (n1 - n2));
+        double e1 = 0.0, y1 = 0.0, u1 = 0.0, e2 = 0.0, y2 = 0.0, u2 = 0.0;
+        toMapLocal(_kLat, _kLon, _kAlt,
+                   _cfg.rtkCenterLat, _cfg.rtkCenterLon, _cfg.rtkCenterAlt, &e1, &y1, &u1);
+        toMapLocal(_gLat, _gLon, _gAlt,
+                   _cfg.rtkCenterLat, _cfg.rtkCenterLon, _cfg.rtkCenterAlt, &e2, &y2, &u2);
+        sep = std::sqrt((e1 - e2) * (e1 - e2) + (y1 - y2) * (y1 - y2));
         _lastSepM = sep;
     }
 
