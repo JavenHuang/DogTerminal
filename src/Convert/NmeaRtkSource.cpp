@@ -504,12 +504,35 @@ void NmeaRtkSource::parseKsxt(const QList<QByteArray> &f)
     const double lon = f.at(2).toDouble(&okLon);
     const double lat = f.at(3).toDouble(&okLat);
     const double alt = f.at(4).toDouble(&okAlt);
-    const double yaw = f.at(5).toDouble(&okYaw);
+    double yaw = f.at(5).toDouble(&okYaw);
     if (!okLon || !okLat || !okAlt || !okYaw
         || std::fabs(lat) > 90.0 || std::fabs(lon) > 180.0)
     {
         ++_badFields;
         return;
+    }
+
+    // 【双天线失锁，固件给 0.00】直接采用会把地图航向从 X° 拽到 90-70=20°：
+    // 12-08 17:41:12~13 现场就是这样把航向从 261° 拽到 20°（差 115°），
+    // 随后还触发了一次 1m 锚定。这里按"沿用上一帧"处理，并计数告警。
+    // 判据带 15° 余量：只有上一帧明显不是正北时，0.00 才被当无效值，
+    // 避免狗真的朝正北时被误杀。
+    if ((std::fabs(yaw) < 1e-6) && _hasKsxt && (std::fabs(_kYawDeg) > 15.0))
+    {
+        ++_yawInvalid;
+        if ((_yawInvalid == 1) || ((_yawInvalid % 20) == 0))
+            qWarning().noquote()
+                << QStringLiteral("[Nmea] 差分航向无效（KSXT 第 6 位给 0.00）第 %1 帧，沿用上一帧 %2°")
+                       .arg(_yawInvalid)
+                       .arg(_kYawDeg, 0, 'f', 1);
+        yaw = _kYawDeg;
+    }
+    else if (std::fabs(yaw) >= 1e-6)
+    {
+        if (_yawInvalid > 0)
+            qInfo().noquote()
+                << QStringLiteral("[Nmea] 差分航向恢复（无效帧累计 %1 帧）").arg(_yawInvalid);
+        _yawInvalid = 0;
     }
 
     _kLat = lat;

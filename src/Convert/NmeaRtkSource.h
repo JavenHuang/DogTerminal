@@ -91,6 +91,7 @@ private:
     // 接收机 RTC 未对时）。绝对延迟因此不可得，但"相对基线"的抖动仍然有效，
     // 首帧算出的 lag 就当基线，之后报 dlag=lag−基线。
     mutable double _clockBaseLagMs = 1e9;
+    int    _yawInvalid = 0;          // KSXT 航向无效(0.00)累计帧数，用于日志与恢复提示
 
     qint64 _lastPoseMs = 0;
     qint64 _lastStatMs = 0;
