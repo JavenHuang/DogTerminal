@@ -412,6 +412,13 @@ void NmeaRtkSource::handleLine(const QByteArray &line)
     if (!checksumOk(line, &payload))
     {
         ++_badChecksum;
+        // 前 5 条坏帧留原文：现场 12-08 出现 2% 校验错（137/6656），且这批日志里
+        // 同一个串口还在被写 RTCM，需要看清坏的是哪一类句子（KSXT/GSV/回显二进制）
+        if (_badChecksum <= 5)
+            qWarning().noquote()
+                << QStringLiteral("[Nmea] 校验错 #%1（本帧丢弃，原文前 80 字节）：%2")
+                       .arg(_badChecksum)
+                       .arg(QString::fromLatin1(line.left(80).toPercentEncoding()));
         return;
     }
     if (_firstLines < 3)
