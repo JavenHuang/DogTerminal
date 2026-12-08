@@ -26,10 +26,7 @@ QDataStream &operator<<(QDataStream &s, const DogState &st)
       << st.batteryPercent << st.batteryVolt << st.temperature
       << st.functionMode << st.controlMode << st.speedLevel
       << st.faultCount << st.calibrated
-      << st.localX << st.localY << st.localYaw
-      // 2026-12-08：原始大地坐标 + 中心点（服务端据此自己算 ENU）
-      << st.lat << st.lon << st.alt
-      << st.centerLat << st.centerLon << st.centerAlt;
+      << st.localX << st.localY << st.localYaw;
     return s;
 }
 
@@ -44,9 +41,7 @@ QDataStream &operator>>(QDataStream &s, DogState &st)
       >> st.batteryPercent >> st.batteryVolt >> st.temperature
       >> st.functionMode >> st.controlMode >> st.speedLevel
       >> st.faultCount >> st.calibrated
-      >> st.localX >> st.localY >> st.localYaw
-      >> st.lat >> st.lon >> st.alt
-      >> st.centerLat >> st.centerLon >> st.centerAlt;
+      >> st.localX >> st.localY >> st.localYaw;
     return s;
 }
 
