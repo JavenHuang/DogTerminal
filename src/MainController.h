@@ -164,7 +164,6 @@ private:
     qint64 _yfPrevMs = 0;
     bool   _yfSeen = false;
     qint64 _rkYawAlignLogMs = 0;     // 航向延迟对齐诊断日志限流
-    int    _rkYawErrBigN = 0;        // 航向链与差分偏差 >45° 的连续帧计数（跑飞兜底）
     // 位置跟随的偏移速率限用"上次修正时刻"算 dt（差分帧周期不恒定）
     qint64 _rkCorrMs = 0;
 

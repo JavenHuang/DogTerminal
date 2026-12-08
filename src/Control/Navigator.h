@@ -523,6 +523,11 @@ private:
     double _legRateLead = 0.0;
     // 本段到末点的最近距离（过点判定：最近 ≤1m 又远离 → 判到达）
     double _legMinDist = 1e9;
+    // 侧滑角 β（轨迹方向 − 机头方向）：斜着走的补偿，见 updateLegSimple
+    double _legSlip = 0.0;
+    double _trkRefX = 0.0;
+    double _trkRefY = 0.0;
+    qint64 _trkRefMs = 0;
     int    _legPassFixN = 0;             // 本段"越过末点后回点"的纠偏次数（只允许 1 次）
     // 到点停稳确认：进半径先停车，等位姿静下来再上报完成
     qint64 _arriveHoldMs = 0;

@@ -404,6 +404,8 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
     _simpleRateF = 0.0;
     _legRateLead = 0.0;     // 新段：前瞻用的慢速转速清空
     _legMinDist = 1e9;      // 新段：最近距离（过点判定用）
+    _legSlip = 0.0;         // 新段：侧滑角从零开始估
+    _trkRefMs = 0;          // 新段：轨迹方向采样基准重置
     _legPassFixN = 0;
     _arriveHoldMs = 0;      // 新段：到点停稳计时
     _yawHistCount = 0;      // 新段：差分航向转速的样本窗口从零开始（防止跨段拿旧样本）
@@ -610,7 +612,46 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     const double cteBias = clamp(-std::atan2(cteNow, qMax(dist, 1.0)),
                                  -12.0 * PI / 180.0, 12.0 * PI / 180.0);
 
-    const double err = radStd(_legHeading + cteBias - ctlYaw);   // >0 = 需要右转
+    // ============================================================
+    // 【侧滑角 β · 2026-12-08 18:40 现场】
+    // 12.30m 那段：航向偏差全程 ±5°（机头确实对准了段方向），但横距一路单调涨到
+    // -0.71 → 1.25 → 1.47 → 1.59m，最后从末点旁边 1.46m 掠过。
+    // 同期 `行进校核`：方向=282.7° yawMap=270.4°（差 -12.3）、方向=233.0 yawMap=206.9
+    // （差 -26.1）、方向=302.0 yawMap=271.8（差 -30.1）——
+    // **狗是斜着走的：机头对段方向，实际轨迹比机头偏 12~30°**。
+    // 只锁机头是开环，这种侧滑永远补不回来（横距闭环 ±12° 的折角也被它吃掉）。
+    // 修法：实测"轨迹方向 − 机头方向"= 侧滑角 β，把它反向加进目标航向，
+    // 也就是"机头故意朝线外侧一点，让轨迹落回线上"。β 用 0.35m 位移一采样、
+    // 限幅 ±25°、EMA 平滑，慢速（<0.35m/1.5s 采样不出来）时不更新，保持上一值。
+    // ============================================================
+    {
+        if (_trkRefMs == 0)
+        {
+            _trkRefX = localX;
+            _trkRefY = localY;
+            _trkRefMs = now;
+        }
+        const double ddx = localX - _trkRefX;
+        const double ddy = localY - _trkRefY;
+        const double dd = std::hypot(ddx, ddy);
+        const double dtk = static_cast<double>(now - _trkRefMs) / 1000.0;
+        if (dd >= 0.35)
+        {
+            if (dtk <= 1.5)
+            {
+                const double trackYaw = std::atan2(ddy, ddx);
+                const double b = radStd(trackYaw - _legCtlYaw);
+                if (std::fabs(b) < (35.0 * PI / 180.0))
+                    _legSlip += (b - _legSlip) * 0.25;
+            }
+            _trkRefX = localX;
+            _trkRefY = localY;
+            _trkRefMs = now;
+        }
+        _legSlip = clamp(_legSlip, -25.0 * PI / 180.0, 25.0 * PI / 180.0);
+    }
+
+    const double err = radStd(_legHeading + cteBias - _legSlip - ctlYaw);   // >0 = 需要右转
     // 纯段方向的偏差：只用来判"是不是真的跑歪了要停车重转"。
     // 用带偏置/带前瞻的 err 判会被顶过门限，反而变成没必要的停车。
     const double errBody = radStd(_legHeading - _legCtlYaw);
@@ -875,7 +916,7 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     {
         _simpleLogMs = now;
         qInfo().noquote() << QStringLiteral(
-            "[LegS] 段%1/%2 段方向%3° 航向偏差%4° 横距%5m 剩余%6m vDes=%7 turn=%8 gyro=%9°/s")
+            "[LegS] 段%1/%2 段方向%3° 航向偏差%4° 横距%5m 剩余%6m vDes=%7 turn=%8 gyro=%9°/s β=%10°")
             .arg(_pathIdx + 1).arg(_path.size())
             .arg(_legHeading * kRad2Deg, 0, 'f', 1)
             .arg(err * kRad2Deg, 0, 'f', 1)
@@ -883,7 +924,8 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
             .arg(dist, 0, 'f', 2)
             .arg(vDes, 0, 'f', 2)
             .arg(turnRate, 0, 'f', 3)
-            .arg(_simpleRateF * kRad2Deg, 0, 'f', 1);
+            .arg(_simpleRateF * kRad2Deg, 0, 'f', 1)
+            .arg(_legSlip * kRad2Deg, 0, 'f', 1);
     }
 }
 
@@ -2259,7 +2301,7 @@ void Navigator::update(double localX, double localY, double localYaw,
             _arriveHoldY = localY;
             _arriveQuietMs = 0;
         }
-        if (std::hypot(localX - _arriveHoldX, localY - _arriveHoldY) > 0.10)
+        if (std::hypot(localX - _arriveHoldX, localY - _arriveHoldY) > 0.20)
         {
             _arriveHoldX = localX;
             _arriveHoldY = localY;
