@@ -588,10 +588,13 @@ void NmeaRtkSource::emitPose()
                   _cfg.rtkCenterLat, _cfg.rtkCenterLon, _cfg.rtkCenterAlt,
                   &e, &n, &u);
 
-    // 航向：接收机惯例 0=正北顺时针，地图系 0=正东顺时针 → (90-heading)
+    // 航向：接收机惯例 0=正北顺时针；地图/服务端惯例 0=正东顺时针（南=90、西=180、北=270）。
+    // 换算必须是 (270 + heading)，即"北(0) → 270、东(90) → 0。
+    // 2026-12-08 18:00 现场定案：原来写的 90-heading 是镜像（把北映射成南、把
+    // 右转算成左转），N/S 直线段的误差恰好对称看不出来，一转向就露馅。
     double yawDeg = _kYawDeg;
     if (_cfg.rtkNmeaHeadingNorth)
-        yawDeg = 90.0 - yawDeg;
+        yawDeg = 270.0 + yawDeg;
     yawDeg = norm360(yawDeg + _cfg.rtkNmeaHeadingOffsetDeg);
 
     DogProtocol::AbsPoseCmd cmd;
@@ -627,6 +630,44 @@ void NmeaRtkSource::emitPose()
     }
 
     logStats(_kMs);
+
+    // 【行进方向校核】每 1 s 一次、只在真的移动时打一行：
+    // 把 1 s 位移方向换算成地图 yaw（0=东顺时针），和同一个 yawMap 比。
+    // 直线摇控前进/后退时，这个"差"应当稳定在 0° 附近（±15° 内）；
+    // 如果稳在 ±150~180°，就是天线基线朝向与狗头方向反了，改 NmeaHeadingOffsetDeg。
+    // 有这个就能在不下车的情况下判断航向偏置配对没配对，不必再靠离线复算日志。
+    if (!_dirInit)
+    {
+        _dirInit = true;
+        _dirE = e;
+        _dirN = n;
+        _dirTick = 0;
+    }
+    else if (++_dirTick >= 10)
+    {
+        _dirTick = 0;
+        const double de = e - _dirE;
+        const double dn = n - _dirN;
+        _dirE = e;
+        _dirN = n;
+        const double len = std::sqrt(de * de + dn * dn);
+        if (len > 0.25)
+        {
+            const double kDegPerRad = 180.0 / 3.14159265358979323846;
+            double dirN = std::atan2(de, dn) * kDegPerRad;   // 0=北、顺时针
+            if (dirN < 0.0)
+                dirN += 360.0;
+            const double dirMap = norm360(dirN + 270.0);     // → 0=东、顺时针
+            double diff = yawDeg - dirMap;
+            while (diff > 180.0) diff -= 360.0;
+            while (diff < -180.0) diff += 360.0;
+            qInfo().noquote()
+                << QStringLiteral("[Nmea] 行进校核 方向=%1° yawMap=%2° 差=%3° 步长=%4m fix=%5")
+                       .arg(dirMap, 0, 'f', 1).arg(yawDeg, 0, 'f', 1).arg(diff, 0, 'f', 1)
+                       .arg(len, 0, 'f', 2)
+                       .arg(_gFix.isEmpty() ? QStringLiteral("--") : QString::fromLatin1(_gFix));
+        }
+    }
 }
 
 void NmeaRtkSource::logStats(qint64 now)
