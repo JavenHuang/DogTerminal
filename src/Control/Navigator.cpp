@@ -2194,7 +2194,8 @@ void Navigator::update(double localX, double localY, double localYaw,
     // ============================================================
     if (dist < _legMinDist)
         _legMinDist = dist;
-    if (isFinalPoint && _legInit && _legMinDist < 1e8 && _legMinDist <= 1.00
+    if (isFinalPoint && _legInit && _params.steeringMode == Steering_SimpleLeg
+        && _legMinDist < 1e8 && _legMinDist <= 1.00
         && (dist - _legMinDist) > 0.60)
     {
         finishHard(DogProtocol::MR_ARRIVED,
@@ -2203,6 +2204,7 @@ void Navigator::update(double localX, double localY, double localYaw,
         return;
     }
     if (isFinalPoint && _legInit && _legPassFixN == 0
+        && _params.steeringMode == Steering_SimpleLeg
         && _legMinDist < 1e8 && (dist - _legMinDist) > 0.80)
     {
         const double minD = _legMinDist;
@@ -2218,8 +2220,10 @@ void Navigator::update(double localX, double localY, double localYaw,
         _simpleAlignOkN = 0;
         _simpleErrBigN = 0;
         _legCtlYawValid = false;
-        vDes = 0.0;
-        turnRate = 0.0;
+        // update() 里没有 vDes/turnRate 这两个局部量（那是 updateLegSimple 的出口），
+        // 这里直接发一条零遥控把狗停住，再交给下一拍重新对准。
+        emit remoteCommand(0.0, 0.0);
+        _lastFwdJoy = 0.0;
         qWarning().noquote() << QStringLiteral(
             "[LegS] 段%1 已越过末点（最近 %2m，现距 %3m）：停车，转正后按新方向回点")
             .arg(_pathIdx + 1).arg(minD, 0, 'f', 2).arg(dist, 0, 'f', 2);
@@ -2245,8 +2249,9 @@ void Navigator::update(double localX, double localY, double localYaw,
         // 改为：进半径先停车，等位姿真的静下来（连续 0.4s 位移 <0.10m）再上报，
         // 最多等 1.5s（避免位置反馈卡住时永远不报）。
         // ============================================================
-        vDes = 0.0;
-        turnRate = 0.0;
+        // 同上：update() 内没有 vDes/turnRate，用零遥控停车等停稳
+        emit remoteCommand(0.0, 0.0);
+        _lastFwdJoy = 0.0;
         if (_arriveHoldMs == 0)
         {
             _arriveHoldMs = now;
