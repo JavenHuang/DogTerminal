@@ -52,6 +52,17 @@ public:
     // 串口层事件（打不开/断线重连/持续解析失败），只用于日志
     std::function<void(const QString &)> onError;
 
+    // 最近一帧 KSXT 的原始大地坐标（未做任何换算）。返回 false 表示还没收到过帧。
+    bool rawGeodetic(double *lat, double *lon, double *alt) const
+    {
+        if (!_hasKsxt)
+            return false;
+        *lat = _kLat;
+        *lon = _kLon;
+        *alt = _kAlt;
+        return true;
+    }
+
 private:
     void onActivated();
     void readAvailable();

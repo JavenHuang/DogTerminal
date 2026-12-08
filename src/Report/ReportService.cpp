@@ -212,26 +212,27 @@ DogProtocol::DogState ReportService::buildDogState() const
         st.faultCount = static_cast<quint8>(qMin(255, _dog->faults().size()));
     }
 
-    // ---------- 位置口径：直接用差分真值写 x/y（2026-12-08 现场定案） ----------
-    // 协议不加字段，服务端还是只认 DogState 的 x/y/z。收到差分帧后：
-    //   x = 差分 ENU 东向、y = 差分 ENU 北向（现场锚定日志实测：差分坐标与地图
-    //       坐标同向，只差约 0.5 m 的参考原点偏移），
-    //   yaw = 差分地图航向（含 -155° 安装角，与位置同一来源）。
-    // 这样显示位置只跟接收机真值走，不再受"里程计主导 + 停稳锚定慢修"影响
-    // （停车跳 17~24 m 就是那套带进来的）。
-    // z 仍保留里程计高度：差分 u 是相对 CenterAlt 的绝对高差（现场约 +0.9 m），
-    // 直接写会把狗抬离地面。
-    // 差分断流（>500 ms 没有新帧）时退回上面的里程计位姿，避免冻在旧点。
-    double rx = 0.0;
-    double ry = 0.0;
-    double ryaw = 0.0;
-    qint64 rms = 0;
-    if (st.calibrated && _rtk.lastFix(&rx, &ry, &rms, &ryaw)
-        && rms > 0 && (QDateTime::currentMSecsSinceEpoch() - rms) < 500)
+    // ---------- 位置口径：x/y/z 直接放接收机原始经纬高（2026-12-08 现场定案）-----
+    // 协议不加字段，x/y/z 三个 double 直接复用：
+    //    x = 原始经度 lon（度）
+    //    y = 原始纬度 lat（度）
+    //    z = 原始高度 alt（m）
+    // 不做 ENU 换算，服务端拿到什么就是接收机给什么。
+    // yaw 仍是换算后的地图航向（0=东、顺时针，含 -155° 安装角）。
+    // 差分断流（>500 ms 没有新帧）时不覆盖，退回上面的里程计位姿，避免冻在旧点。
+    double rlat = 0.0;
+    double rlon = 0.0;
+    double ralt = 0.0;
+    if (st.calibrated && _rtk.rawGeodetic(&rlat, &rlon, &ralt)
+        && _rtk.seen() && _rtk.lastRecvMs() > 0
+        && (QDateTime::currentMSecsSinceEpoch() - _rtk.lastRecvMs()) < 500)
     {
-        st.x = rx;
-        st.y = ry;
-        st.yaw = ryaw;
+        st.x = rlon;
+        st.y = rlat;
+        st.z = ralt;
+        double ryaw = 0.0;
+        if (_rtk.lastFix(nullptr, nullptr, nullptr, &ryaw))
+            st.yaw = ryaw;
     }
 
     // 本帧有效：记为最后一帧有效位姿（断连时用来回填）

@@ -96,6 +96,26 @@ public:
     // 诊断：是否已收到过差分帧 / 最近一帧时刻（上报与打印用）
     bool seen() const { return _rtkSeen; }
 
+    // ---- 原始大地坐标（串口通道专用）----
+    // 串口 NMEA 源把接收机直出的 lat/lon/alt 原样挂进来，上报服务再把它们放进
+    // DogState 的 x/y/z 带给服务端（不做 ENU 换算）。MQ 通道没有大地坐标。
+    void setRawGeodetic(double lat, double lon, double alt)
+    {
+        _rawLat = lat;
+        _rawLon = lon;
+        _rawAlt = alt;
+        _rawGeoValid = true;
+    }
+    bool rawGeodetic(double *lat, double *lon, double *alt) const
+    {
+        if (!_rawGeoValid)
+            return false;
+        *lat = _rawLat;
+        *lon = _rawLon;
+        *alt = _rawAlt;
+        return true;
+    }
+
     // 航向偏置是否已可用：AutoYawOffset=false 时恒为 true（直接用 ini 值）；
     // =true 时只有"启动静止窗口"跑完、自动标定锁定后才为 true。
     // 参考建立/导航都必须等它，否则整张地图的航向会偏一个安装角。
@@ -117,6 +137,11 @@ private:
 
     // ---- 观测状态 ----
     bool   _rtkSeen = false;
+    // 原始大地坐标（串口通道挂进来，上报服务写进 DogState 的 x/y/z）
+    bool   _rawGeoValid = false;
+    double _rawLat = 0.0;
+    double _rawLon = 0.0;
+    double _rawAlt = 0.0;
     bool   _mapYawZeroValid = false;   // mapreset 标定的航向零位是否就绪
     double _mapYawZeroRad = 0.0;       // mapreset 时的差分 yaw（之后差分角度减它）
     bool   _rtkOriginValid = false;
