@@ -102,19 +102,35 @@ double norm360(double d)
     return d;
 }
 
-// NMEA 时间 hhmmss.ss → UTC 当日秒；字段为空/非法返回 false（不是错误，RMC/GGA 有缺省）
+// 时间字段 → UTC 当日秒。现场两种格式都出现过：
+//   hhmmss.ss           （GGA/GNSH 惯例，6 位整数）
+//   yyyymmddhhmmss.ss   （KSXT/部分固件，14 位整数，2026-12-08 现场实测）
+// 逐字符切片而不是 toDouble，14 位小数在 double 里会丢秒的小数位。
 bool nmeaTimeToSec(const QByteArray &v, double *out)
 {
-    bool ok = false;
-    const double raw = v.trimmed().toDouble(&ok);
-    if (!ok || raw < 0.0)
+    const QString s = QString::fromLatin1(v).trimmed();
+    const int dot = s.indexOf('.');
+    const QString ip = (dot >= 0) ? s.left(dot) : s;
+    const double frac = (dot >= 0) ? (QStringLiteral("0") + s.mid(dot)).toDouble() : 0.0;
+    if (ip.size() != 6 && ip.size() != 14)
         return false;
-    const int hh = static_cast<int>(raw / 10000.0);
-    const int mm = static_cast<int>((raw - hh * 10000.0) / 100.0);
-    const double ss = raw - hh * 10000.0 - mm * 100.0;
-    if (hh > 23 || mm > 59 || ss >= 61.0)
+    bool ok1 = false, ok2 = false;
+    int hh = 0, mm = 0, ssInt = 0;
+    if (ip.size() == 14)
+    {
+        hh = ip.mid(8, 2).toInt(&ok1);
+        mm = ip.mid(10, 2).toInt(&ok2);
+        ssInt = ip.mid(12, 2).toInt();
+    }
+    else
+    {
+        hh = ip.mid(0, 2).toInt(&ok1);
+        mm = ip.mid(2, 2).toInt(&ok2);
+        ssInt = ip.mid(4, 2).toInt();
+    }
+    if (!ok1 || !ok2 || hh > 23 || mm > 59 || ssInt > 60)
         return false;
-    *out = hh * 3600.0 + mm * 60.0 + ss;
+    *out = hh * 3600.0 + mm * 60.0 + ssInt + frac;
     return true;
 }
 
@@ -517,15 +533,21 @@ QString NmeaRtkSource::framePrefix(const char *tag, qint64 localMs, double secOf
         const double nowSec = t.hour() * 3600.0 + t.minute() * 60.0 + t.second()
                               + t.msec() / 1000.0;
         double diff = nowSec - secOfDay;
-        if (diff > 1800.0)  diff -= 86400.0;   // 跨零点
-        if (diff < -1800.0) diff += 86400.0;
+        if (diff > 43200.0)  diff -= 86400.0;   // 跨零点
+        if (diff < -43200.0) diff += 86400.0;
         lagMs = diff * 1000.0;
+        // 首帧记基线：接收机时钟若没跟 UTC 对时，lag 里混着一个恒定偏置，
+        // 只有减掉基线后的 dlag 才是"解算→串口→本进程"的真实抖动。
+        if (_clockBaseLagMs > 1e8)
+            _clockBaseLagMs = lagMs;
     }
-    return QStringLiteral("%1 wall=%2 utc=%3 lag=%4 dt=%5")
+    const bool hasDlag = hasSec && _clockBaseLagMs < 1e8;
+    return QStringLiteral("%1 wall=%2 utc=%3 lag=%4 dlag=%5 dt=%6")
         .arg(QString::fromLatin1(tag))
         .arg(utc.toString(QStringLiteral("HH:mm:ss.zzz")))
         .arg(hasSec ? QString::number(secOfDay, 'f', 2) : QStringLiteral("--"))
         .arg(hasSec ? QString::number(lagMs, 'f', 0) : QStringLiteral("--"))
+        .arg(hasDlag ? QString::number(lagMs - _clockBaseLagMs, 'f', 0) : QStringLiteral("--"))
         .arg(dtMs >= 0 ? QString::number(dtMs) : QStringLiteral("--"));
 }
 

@@ -40,7 +40,47 @@ bool RtkJumpGate::accept(double &cx, double &cy, double yawRad, qint64 recvMs,
     const double dy = cy - baseY;
     const double dJump = std::sqrt(dx * dx + dy * dy);
     const double maxJump = qMax(0.2, _cfg.rtkMaxJumpM);
-    if (dJump > maxJump && (recvMs > 0) && (recvMs - _posJumpLogMs > 2000))
+
+    // ============================================================
+    // 【串口通道 2026-12-08：超门限就丢整帧】
+    // 下面"只诊断、放行"的理由是 MQ 通道 0.3~1.3s 的到达抖动 × 3.2m/s 会产生
+    // 3.5m 的合法帧间差。串口通道是接收机直出 10Hz —— 12-08 现场实测 dt 中位
+    // 100ms、最长 266ms，狗最快 1.3m/s，合法帧间差 ≤0.35m；而同一份日志里出现
+    // 成对的 1~2m 来回跳（17:25:44→45、17:25:48→49，fix 在 RRRRN/DDDDN 之间来回），
+    // 是解状态切换与多路径造成的野值，被 Anchor 当"修正量偏大"直接钉进地图
+    // （17:25:47 那条 6.10m）。所以串口通道下超门限的帧位置/航向/锚点全不进；
+    // 连续 3 帧（≈0.3s）都超门限才判定"真位移或重锚"，放行并把基准前移。
+    // ============================================================
+    if (_cfg.rtkSource == QStringLiteral("serial"))
+    {
+        if (dJump > maxJump)
+        {
+            ++_serialRejectRun;
+            if (_serialRejectRun < 3)
+            {
+                if ((recvMs > 0) && (recvMs - _posJumpLogMs > 2000))
+                {
+                    _posJumpLogMs = recvMs;
+                    qWarning().noquote()
+                        << QStringLiteral("[Rtk] 差分帧间位移 %1m 超门限 %2m（串口 10Hz，"
+                                          "合法步长 ≤0.35m）：丢本帧位置/航向，连续 %3 帧超限才会放行")
+                               .arg(dJump, 0, 'f', 2)
+                               .arg(maxJump, 0, 'f', 2)
+                               .arg(_serialRejectRun);
+                }
+                return false;
+            }
+            qWarning().noquote()
+                << QStringLiteral("[Rtk] 差分连续 3 帧位移超门限（本帧 %1m），判定真位移/重锚，放行并前移基准")
+                       .arg(dJump, 0, 'f', 2);
+            _serialRejectRun = 0;
+        }
+        else
+        {
+            _serialRejectRun = 0;
+        }
+    }
+    else if (dJump > maxJump && (recvMs > 0) && (recvMs - _posJumpLogMs > 2000))
     {
         _posJumpLogMs = recvMs;
         qWarning().noquote()
@@ -99,6 +139,9 @@ void RtkJumpGate::reset()
     _jumpSinceMs = 0;
     _yawJumpRun = 0;
     _rejectYawValid = false;
+    _posJumpLogMs = 0;
+    _yawJumpLogMs = 0;
+    _serialRejectRun = 0;
     // 新参考下航向基准本来就要重取，重取次数重新计数
     _restarts = 0;
     _rebaseExhausted = false;

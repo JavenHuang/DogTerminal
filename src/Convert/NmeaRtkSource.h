@@ -87,6 +87,10 @@ private:
     QByteArray _gFix;                // GNSH 解状态字段（如 AAAAN）
     int    _gSats = 0;
     double _gHdop = -1.0;
+    // 接收机时钟修正量：现场实测 KSXT/GNSH 的时间戳比本机 UTC 落后约 11h44m（
+    // 接收机 RTC 未对时）。绝对延迟因此不可得，但"相对基线"的抖动仍然有效，
+    // 首帧算出的 lag 就当基线，之后报 dlag=lag−基线。
+    mutable double _clockBaseLagMs = 1e9;
 
     qint64 _lastPoseMs = 0;
     qint64 _lastStatMs = 0;

@@ -22,7 +22,7 @@ public:
     RtkJumpGate(const TerminalConfig &cfg, RtkFusion &fusion);
 
     // 返回 false 表示本帧应丢弃（调用方直接 return）
-    // cx/cy 传引用：位置超门限时会在函数内被钳制后再返回 true（不丢帧）
+    // 位置超门限时：串口通道(Source=serial)丢整帧；MQ 通道只诊断、原样放行。
     bool accept(double &cx, double &cy, double yawRad, qint64 recvMs,
                 double baseX, double baseY, double baseYawRad,
                 bool hasOdom, double omyawRad);
@@ -58,6 +58,7 @@ private:
     qint64 _posJumpLastMs = 0;       // 最近一次超限时刻（时间窗清零用）
     qint64 _posJumpLogMs = 0;        // 日志节流
     qint64 _yawJumpLogMs = 0;        // 航向诊断日志节流
+    int    _serialRejectRun = 0;     // 串口通道：连续超门限丢帧计数（见 accept 里 2026-12-08 段）
 };
 
 #endif  // RTK_JUMP_GATE_H
