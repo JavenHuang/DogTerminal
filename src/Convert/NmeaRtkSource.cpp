@@ -475,8 +475,8 @@ void NmeaRtkSource::emitPose()
     DogProtocol::AbsPoseCmd cmd;
     cmd.diffId = _cfg.rtkDiffId;
     cmd.x = e;
-    // 地图系 y 轴极性：默认北正（y=+n）。之前按"y 朝南"写 -n，现场看到的是
-    // 整条轨迹沿 Y 轴镜像（狗往北走、地图上往南走）—— 用 [Rtk] NmeaYSign 可切换。
+    // 地图系 y 轴极性：默认南正（y=-n），即原样采用 NMEA 换算出来的值，不翻符号。
+    // 现场口径以"当前读到的数据"为准；确需镜像（地图 y 朝北）时把 [Rtk] NmeaYSign 写成 1。
     cmd.y = (_cfg.rtkNmeaYSign < 0) ? -n : n;
     cmd.z = u;         // 相对中心点的高差
     cmd.yawDeg = yawDeg;

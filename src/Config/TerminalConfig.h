@@ -173,10 +173,11 @@ struct TerminalConfig
     // 串口通道专用的附加安装角（度，顺时针为正）。与 [Rtk] YawOffsetDeg 是两码事：
     // YawOffsetDeg 在 RtkPoseTracker 里对所有来源统一生效，串口通道一般应置 0。
     double rtkNmeaHeadingOffsetDeg; // [Rtk] NmeaHeadingOffsetDeg（默认 0）
-    // 串口通道下的 Y 轴极性：1=北正（地图 y 轴指向北，y=+n），-1=南正（y=-n）。
-    // 现场实测：服务端地图是"x 东 / y 北"，而之前代码按"y 南"换算，导致整条轨迹
-    // 沿 Y 轴镜像 —— 所以默认改成 1；只有地图 y 轴确实朝南时才需要改 -1。
-    int    rtkNmeaYSign;         // [Rtk] NmeaYSign（默认 1）
+    // 串口通道下的 Y 轴极性：-1=南正（y=-n，直接采用 NMEA 换算出来的值），
+    // 1=北正（y=+n，对 Y 轴取反）。
+    // 现场口径（2026-12-08）：以当前串口读到的数据为准，不做符号改写，故默认 -1；
+    // 只有确认地图 y 轴朝北、需要镜像回来时才改成 1。
+    int    rtkNmeaYSign;         // [Rtk] NmeaYSign（默认 -1）
     // RTCM 播发通道：UIEDC 从 TCP 拿 RTCM → MQ(本键) → 终端原样写串口 → 接收机差分。
     // 空字符串 = 不订阅（只用 MQ 的 la 直接收坐标，或串口不需要外部 RTCM）。
     QString rtkRtcmKey;          // [Rtk] RtcmKey（默认 rtcm）
