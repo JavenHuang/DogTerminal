@@ -333,9 +333,11 @@ int main(int argc, char *argv[])
     alwaysMessage(QStringLiteral(
         "[Map] 参考未建立时=%1（%2）")
         .arg(cfg.mapRequireReference ? QStringLiteral("拒绝任务") : QStringLiteral("照常执行(坐标可能错位)"))
-        .arg(cfg.mapParams.enabled && !cfg.mapParams.serverLocalCoord
-                 ? QStringLiteral("本机下发地图坐标，需要参考")
-                 : QStringLiteral("本机不下发地图坐标，不检查")));
+        .arg(cfg.mapServerCoordGeo
+                 ? QStringLiteral("本机下发经纬度，需要参考")
+                 : (cfg.mapParams.enabled && !cfg.mapParams.serverLocalCoord
+                        ? QStringLiteral("本机下发地图米制，需要参考")
+                        : QStringLiteral("本机不下发地图坐标，不检查"))));
     alwaysMessage(QStringLiteral("[Dog] 速度档位=%1（取得控制权后自动下发）")
         .arg(cfg.dogSpeedLevel == 0 ? QStringLiteral("慢速")
              : cfg.dogSpeedLevel == 1 ? QStringLiteral("中速")

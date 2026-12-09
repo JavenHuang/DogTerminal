@@ -75,6 +75,14 @@ private:
     // dogConnected=false，让服务端表现为"原地停住"而不是"跳到原点"。
     mutable DogProtocol::DogState _lastGoodState;
     mutable bool _hasLastGoodState = false;
+
+    // 经纬度缓存（2026-12-09 坐标系定案：DogState.x/y 恒为经/纬，z 恒为 0）
+    // 差分断流时不再退回"米制数值"——那会让服务端在地图上报出 (3.2, -11.4) 这种
+    // 既不是经纬度、也不是它认的米制的数。断流时冻在最后一帧经纬度，
+    // 狗本来也停住不动，比跳一段假坐标可接受。
+    mutable double _lastGeoLon = 0.0;
+    mutable double _lastGeoLat = 0.0;
+    mutable bool _hasLastGeo = false;
 };
 
 #endif  // REPORT_SERVICE_H

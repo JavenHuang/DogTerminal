@@ -12,10 +12,9 @@
 //           RabbitMQ 消息体传输。
 // 兼容性：序列化版本固定为 QDataStream::Qt_5_12，
 //         保证服务器端(Qt5.12)与终端(Qt5.15)互通。
-// 当前 DogTerminal 与内置 simulator 共用本协议；坐标与姿态字段布局不变，
-// 其语义由 DogState::calibrated 区分：
-//   true  → 本地地图坐标（+x 东 +y 南，朝向角 0=正东，顺时针为正）
-//   false → 狗原始局部坐标（+x 前 +y 左，yaw 逆时针为正）
+// 当前 DogTerminal 与内置 simulator 共用本协议；坐标语义（2026-12-09 起）：
+//   任务点 / 状态位置 = 经纬度（x=经度、y=纬度、z=0），终端内部再投影成米制做控制；
+//   航向仍为地图角（0=正东、顺时针，弧度）。
 // ============================================================
 namespace DogProtocol {
 
@@ -121,9 +120,13 @@ struct DogState
     bool controlAcquired;   // 是否已取得SDK控制权
     qint32 status;          // TerminalStatus
 
-    // 位置与 yaw（单位：米/弧度）
-    // calibrated=true 时为本地地图坐标（+x 东 +y 南，朝向角 0=正东顺时针为正）；
-    // false 时为狗原始局部坐标（+x 前 +y 左，yaw 逆时针为正）
+    // 位置与 yaw
+    // 【2026-12-09 坐标系定案：全链路经纬度】
+    //   x = 经度 lon（度）、y = 纬度 lat（度）、z = 0（高度不再上报）
+    //   yaw = 地图航向，弧度，0=正东、顺时针为正
+    // calibrated 仅表示"位姿是否已由差分接管"（true = 经纬度可信）：
+    //   true  → x/y 为接收机原始经纬度
+    //   false → x/y 为狗原始局部坐标（+x 前 +y 左，yaw 逆时针），仅供排障
     double x, y, z;
     double yaw, pitch, roll;
 
@@ -176,11 +179,13 @@ struct AttitudeCmd
 };
 
 // 机动控制命令：下发一个目标点
-// 地图坐标启用时 (x,y) 为本地地图坐标；否则为狗局部坐标
+// 【2026-12-09】x/y = 经度/纬度（度），不再是米制。
+// 终端用 [Rtk] CenterLat/CenterLon 投影成米制后执行；
+// Map/ServerCoord=map|local 可回退到旧米制口径（内置 simulator 用）。
 struct MoveCmd
 {
     quint32 taskId;      // 任务ID（用于反馈关联）
-    double x, y;         // 目标点坐标 m
+    double x, y;         // 目标点 经度/纬度 度
     double maxSpeed;     // 最大线速度 m/s（<=0用默认）
     double arriveRadius; // 到达半径 m（<=0用默认）
     qint64 timeoutMs;    // 超时 ms（<=0 不限）
@@ -191,7 +196,7 @@ struct MoveCmd
 
 // 机动控制命令（整段路径）：一次下发一条完整路径，终端自己按点推进。
 // 与 MoveCmd 并存：MoveCmd 仍表示"只走这一个点"，MovePathCmd 表示"走完这条线"。
-// 坐标口径与 MoveCmd 的 x/y 完全一致（地图启用时为本地地图坐标）。
+// 坐标口径与 MoveCmd 完全一致（2026-12-09 起 x=经度、y=纬度）。
 // 语义：
 //   - 中间航点用 passRadius 判"已过点"，过点不停车，直接切下一个点；
 //   - 最后一个航点用 arriveRadius 判到达，到达即停车并回 MR_ARRIVED；
@@ -200,8 +205,8 @@ struct MovePathCmd
 {
     quint32 taskId;        // 任务ID（用于反馈关联）
     quint32 pointCount;    // 航点个数（与 xs/ys 长度一致）
-    QVector<double> xs;    // 航点 x 序列 m
-    QVector<double> ys;    // 航点 y 序列 m
+    QVector<double> xs;    // 航点经度序列 度
+    QVector<double> ys;    // 航点纬度序列 度
     double maxSpeed;       // 最大线速度 m/s（<=0用默认）
     double arriveRadius;   // 末点到达半径 m（<=0用默认）
     double passRadius;     // 中间航点过点判据 m（<=0用终端默认 0.40）
@@ -299,7 +304,7 @@ struct TaskFeedback
 {
     quint32 taskId;
     qint32 result;      // MoveResult
-    double currentX, currentY;  // 反馈时狗原始局部坐标
+    double currentX, currentY;  // 反馈时位置：经度/纬度（度），与 DogState.x/y 同一口径
     double remainingDist;       // 距目标剩余距离 m
     QString message;
 

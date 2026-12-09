@@ -161,6 +161,7 @@ HEADERS += \
     src/Config/TerminalConfig.h \
     src/Protocol/DogProtocol.h \
     src/Common/DogText.h \
+    src/Convert/GeoPointTypes.h \
     src/Convert/MapTransform.h \
     src/Convert/DrPose.h \
     src/Convert/RtkAnchor.h \

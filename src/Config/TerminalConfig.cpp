@@ -186,11 +186,19 @@ bool TerminalConfig::load(const QString &iniPath)
     // ---- 地图坐标：局部坐标 ↔ 本地地图坐标 ----
     // 地图约定：+x 正东 +y 正南，朝向角 0=正东、顺时针为正
     mapParams.enabled       = s.value("Map/Enabled", false).toBool();
-    // 服务端下发坐标口径：map（默认）= 地图坐标（差分系），需要 toLocal 反变换后再给导航；
+    // 服务端下发坐标口径：
+    //   geo（默认，2026-12-09 现场定案）= 经纬度，x=经度 y=纬度，需要 CenterLat/Lon 换算；
+    //   map   = 地图米制（x 东 y 南，差分切平面），需要 toLocal 反变换；
     //   local = 与狗 odom 同系，直接给导航、不反变换（仅当 UIEDC 改用局部位姿下发时才设）。
-    mapParams.serverLocalCoord =
-        (s.value("Map/ServerCoord", QStringLiteral("map")).toString()
-             .compare(QStringLiteral("local"), Qt::CaseInsensitive) == 0);
+    {
+        const QString coord =
+            s.value("Map/ServerCoord", QStringLiteral("geo")).toString().trimmed();
+        mapServerCoordGeo = (coord.compare(QStringLiteral("geo"), Qt::CaseInsensitive) == 0
+                             || coord.compare(QStringLiteral("经纬度"), Qt::CaseInsensitive) == 0
+                             || coord.compare(QStringLiteral("geodetic"), Qt::CaseInsensitive) == 0);
+        mapParams.serverLocalCoord =
+            (coord.compare(QStringLiteral("local"), Qt::CaseInsensitive) == 0);
+    }
     mapParams.originX       = s.value("Map/OriginX", 0.0).toDouble();
     mapParams.originY       = s.value("Map/OriginY", 0.0).toDouble();
     mapParams.autoReference = s.value("Map/AutoReference", true).toBool();
@@ -666,6 +674,16 @@ bool TerminalConfig::validate(QString *errMsg) const
             return false;
         }
     }
+    // 【经纬度口径 2026-12-09】下行任务点是经纬度，没有中心点就没法投影成米制，
+    // 换算出来会是几内亚湾附近的坐标（偏 10000km）。这种情况宁可不启动。
+    if (mapServerCoordGeo && mapParams.enabled
+        && rtkCenterLat == 0.0 && rtkCenterLon == 0.0)
+    {
+        if (errMsg) *errMsg = QStringLiteral(
+            "Map/ServerCoord=geo 时必须填 Rtk/CenterLat 与 Rtk/CenterLon"
+            "（经纬度→米制的投影原点）");
+        return false;
+    }
     if (detEnabled)
     {
         if (detPort == dogRecvPort)
@@ -712,9 +730,11 @@ QString TerminalConfig::summaryText() const
     const QString mapState = mapParams.enabled
         ? QStringLiteral("on(%1,%2,%3)").arg(mapParams.originX, 0, 'f', 2)
                                        .arg(mapParams.originY, 0, 'f', 2)
-                                       .arg(mapParams.serverLocalCoord
-                                                ? QStringLiteral("srv=local")
-                                                : QStringLiteral("srv=map"))
+                                       .arg(mapServerCoordGeo
+                                                ? QStringLiteral("srv=geo(经纬度)")
+                                                : (mapParams.serverLocalCoord
+                                                       ? QStringLiteral("srv=local")
+                                                       : QStringLiteral("srv=map")))
         : QStringLiteral("off");
     const QString rtkState = rtkEnabled
         ? QStringLiteral("on(yaw=%1)").arg(rtkYawFromRtk ? QStringLiteral("rtk")

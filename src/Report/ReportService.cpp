@@ -17,6 +17,7 @@
 #include "Control/Navigator.h"
 #include "Control/MotionState.h"
 #include "Control/YawStabilizer.h"
+#include "Convert/GeoPointTypes.h"
 #include "Convert/MapTransform.h"
 #include "Convert/RtkPoseTracker.h"
 #include "DogLink/DogClientBase.h"
@@ -212,28 +213,56 @@ DogProtocol::DogState ReportService::buildDogState() const
         st.faultCount = static_cast<quint8>(qMin(255, _dog->faults().size()));
     }
 
-    // ---------- 位置口径：x/y/z 直接放接收机原始经纬高（2026-12-08 现场定案）-----
-    // 协议不加字段，x/y/z 三个 double 直接复用：
-    //    x = 原始经度 lon（度）
-    //    y = 原始纬度 lat（度）
-    //    z = 原始高度 alt（m）
-    // 不做 ENU 换算，服务端拿到什么就是接收机给什么。
-    // yaw 仍是换算后的地图航向（0=东、顺时针，含 -155° 安装角）。
-    // 差分断流（>500 ms 没有新帧）时不覆盖，退回上面的里程计位姿，避免冻在旧点。
+    // ---------- 位置口径：x/y 恒为经纬度，z 恒为 0（2026-12-09 定案）-----
+    // 协议不加字段，复用 x/y/z 三个 double：
+    //    x = 经度 lon（度）
+    //    y = 纬度 lat（度）
+    //    z = 0（服务端不参与高度，任何高度值都不要）
+    // 不做二次 ENU 换算，服务端拿到什么就是接收机给什么；
+    // yaw 是换算后的地图航向（0=东、顺时针，含 -155° 安装角），与位置同轴。
+    // 差分断流（>500 ms 没有新帧）时不退回米制，冻在最后一帧经纬度。
     double rlat = 0.0;
     double rlon = 0.0;
     double ralt = 0.0;
-    if (st.calibrated && _rtk.rawGeodetic(&rlat, &rlon, &ralt)
+    bool haveGeo = false;
+    if (_rtk.rawGeodetic(&rlat, &rlon, &ralt)
         && _rtk.seen() && _rtk.lastRecvMs() > 0
         && (QDateTime::currentMSecsSinceEpoch() - _rtk.lastRecvMs()) < 500)
     {
         st.x = rlon;
         st.y = rlat;
-        st.z = ralt;
+        // 既然 x/y 是接收机经纬度，位姿就是差分真值：calibrated 置真，
+        // 服务端才敢按"差分坐标"判到达/画轨迹（与地图参考是否建好无关）。
+        st.calibrated = true;
         double ryaw = 0.0;
         if (_rtk.lastFix(nullptr, nullptr, nullptr, &ryaw))
             st.yaw = ryaw;
+        haveGeo = true;
     }
+    if (haveGeo)
+    {
+        _lastGeoLon = st.x;
+        _lastGeoLat = st.y;
+        _hasLastGeo = true;
+    }
+    else if (_hasLastGeo)
+    {
+        st.x = _lastGeoLon;
+        st.y = _lastGeoLat;
+        st.calibrated = true;
+    }
+    else if (st.calibrated)
+    {
+        // 本次会话一帧经纬度都还没收到，但地图参考已由差分建立：
+        // 地图米制就是"相对 CenterLat/Lon 的东/南偏移"，可以直接反算出经纬度。
+        double lon = 0.0;
+        double lat = 0.0;
+        mapMetersToGeo(st.x, st.y, 0.0,
+                       _cfg.rtkCenterLon, _cfg.rtkCenterLat, _cfg.rtkCenterAlt,
+                       &lon, &lat, nullptr);        st.x = lon;
+        st.y = lat;
+    }
+    st.z = 0.0;   // 高度一律发 0
 
     // 本帧有效：记为最后一帧有效位姿（断连时用来回填）
     _lastGoodState = st;

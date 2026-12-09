@@ -4,7 +4,8 @@
 // 七类指令共用同一条骨架：解包 → 校验链路/控制权/任务冲突 → 驱动执行器 → 回执。
 // 校验顺序刻意保持一致：先"狗是否在线"，再"控制权"，最后"是否与正在执行的任务冲突"，
 // 这样回执里的拒绝原因总是最贴近现场的那一条。
-// 坐标约定：服务器在地图模式下发地图坐标，进入执行器前统一反变换为狗局部坐标。
+// 坐标约定（2026-12-09 定案）：服务端下行任务点是经纬度（x=经度、y=纬度），
+// 进入执行器前用 Rtk/CenterLat/CenterLon 投影成地图米制、再反变换为狗局部坐标。
 // ============================================================
 #include "Command/CommandRouter.h"
 
@@ -19,10 +20,69 @@
 #include "Control/MotionState.h"
 #include "Control/Navigator.h"
 #include "Control/YawStabilizer.h"
+#include "Convert/GeoPointTypes.h"
 #include "Convert/MapTransform.h"
 #include "DogLink/DogClientBase.h"
 #include "DogLink/ZsibotDefs.h"
 #include "Report/ReportService.h"
+
+namespace
+{
+
+// 服务器下发点 → 终端内部局部米制（唯一入口，单点与整段路径共用）
+//
+// 口径由 [Map] ServerCoord 决定：
+//   geo  ：(inX, inY) = (经度, 纬度)。用 Rtk/CenterLat/CenterLon 投影成地图米制
+//          （x 东、y 南），再按地图参考变换到狗 odom 局部系。
+//   map  ：(inX, inY) 已经是地图米制，直接 toLocal。
+//   local：(inX, inY) 已是 odom 局部米制，原样返回。
+// 返回 false 时 why 写原因（调用方回 MR_REJECTED），绝不"猜一个坐标继续跑"。
+bool servPointToLocal(const TerminalConfig &cfg,
+                      bool mapActive,
+                      const MapTransform &map,
+                      double inX, double inY,
+                      double *mapX, double *mapY,
+                      double *localX, double *localY,
+                      QString *why)
+{
+    double mx = inX;
+    double my = inY;
+    if (cfg.mapServerCoordGeo)
+    {
+        // 经纬度必须真的是经纬度：反了 180/90 的、NaN 的，一律拒。
+        if (!geoDegValid(inX, inY))
+        {
+            if (why)
+                *why = QStringLiteral("下发点不是合法经纬度（%1, %2）："
+                                      "确认服务端已按 ServerCoord=geo 下发")
+                           .arg(inX, 0, 'f', 7).arg(inY, 0, 'f', 7);
+            return false;
+        }
+        // 高度一律按中心点取（任务点不带高度，z 不参与平面导航）
+        geoToMapMeters(inX, inY, cfg.rtkCenterAlt,
+                       cfg.rtkCenterLon, cfg.rtkCenterLat, cfg.rtkCenterAlt,
+                       &mx, &my, nullptr);
+    }
+    if (mapX) *mapX = mx;
+    if (mapY) *mapY = my;
+
+    if (mapActive && !map.params().serverLocalCoord)
+        map.toLocal(mx, my, 0.0, localX, localY, nullptr);
+    else
+    {
+        if (localX) *localX = mx;
+        if (localY) *localY = my;
+    }
+    return true;
+}
+
+// 日志数值格式：经纬度要 7 位小数（1e-7°≈1cm），米制 2 位就够
+QString numByCoord(bool geo, double v)
+{
+    return QString::number(v, 'f', geo ? 7 : 2);
+}
+
+}  // namespace
 
 CommandRouter::CommandRouter(const TerminalConfig &cfg, Navigator &navigator,
                              AttitudeExecutor &attitude, MapTransform &map, YawStabilizer &yaw,
@@ -153,7 +213,9 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
             qWarning().noquote() << QStringLiteral(
                 "[Main] 拒绝单点移动 task%1：地图参考未建立（差分自动标定未完成），"
                 "服务端目标(%2, %3) 无法换算：等参考建立后请重发")
-                .arg(cmd.taskId).arg(cmd.x, 0, 'f', 2).arg(cmd.y, 0, 'f', 2);
+                .arg(cmd.taskId)
+                .arg(cmd.x, 0, 'f', _cfg.mapServerCoordGeo ? 7 : 2)
+                .arg(cmd.y, 0, 'f', _cfg.mapServerCoordGeo ? 7 : 2);
             _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
                                     QStringLiteral("地图参考未建立（差分自动标定未完成），等参考建立后重发"));
             return;
@@ -200,22 +262,58 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
         arriveRadius = arriveMax;
     }
 
-    // 地图坐标启用时服务器下发的是地图坐标，需反变换为狗局部坐标
-    // 例外：Map/ServerCoord=local —— 服务端下发的本来就是局部坐标，不做反变换。
-    // 默认 map（2026-11-23 现场实测确认：UIEDC 下发的就是终端上报的地图坐标）。
+    // 坐标口径：geo（默认）= 经纬度 → 投影成地图米制 → 参考变换到局部；
+    //            map = 地图米制直接反变换；local = 已是局部米制，原样。
+    // 单点与整段路径共用 servPointToLocal，两条入口不会各算一套。
     double targetX = cmd.x;
     double targetY = cmd.y;
-    if (_map.isActive() && !_map.params().serverLocalCoord)
-        _map.toLocal(cmd.x, cmd.y, 0.0, &targetX, &targetY, nullptr);
-    // 服务端原值与局部值分开打，避免把局部坐标误读成"服务端下发值"
+    double targetMapX = cmd.x;
+    double targetMapY = cmd.y;
+    {
+        QString why;
+        if (!servPointToLocal(_cfg, _map.isActive(), _map, cmd.x, cmd.y,
+                              &targetMapX, &targetMapY, &targetX, &targetY, &why))
+        {
+            qWarning().noquote()
+                << QStringLiteral("[Nav] 拒绝单点 task%1：%2").arg(cmd.taskId).arg(why);
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED, why);
+            _report.update();
+            return;
+        }
+    }
+    const bool geo = _cfg.mapServerCoordGeo;
+    // 【口径自检 2026-12-09】经纬度模式下，若服务端其实还在发米制（-2.25, -11.06 这种
+    // 也落在 ±180/±90 内，单看数值分不出来），换算出来会是一个离本机几万公里的点。
+    // 现场就在场馆里，任何 >2km 的目标都只可能是口径错，直接拒，别让狗照它跑。
+    if (geo && _st.valid)
+    {
+        const double farM = std::hypot(targetX - _st.x, targetY - _st.y);
+        if (farM > 2000.0)
+        {
+            const QString why = QStringLiteral(
+                "目标距本机 %1km：服务端很可能仍在按米制下发，"
+                "把 Map/ServerCoord 改回 map 或让服务端改发经纬度").arg(farM / 1000.0, 0, 'f', 1);
+            qWarning().noquote()
+                << QStringLiteral("[Nav] 拒绝单点 task%1：%2").arg(cmd.taskId).arg(why);
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED, why);
+            _report.update();
+            return;
+        }
+    }
+    // 服务端原值、地图米制、局部值三段分开打，避免把局部坐标误读成"服务端下发值"
     qInfo().noquote()
-        << QStringLiteral("[Nav] 下发单点 task%1：服务端(%2, %3) → 局部(%4, %5) %6")
+        << QStringLiteral("[Nav] 下发单点 task%1：服务端%2 → 地图米(%3, %4) → 局部(%5, %6) %7")
               .arg(cmd.taskId)
-              .arg(cmd.x, 0, 'f', 2).arg(cmd.y, 0, 'f', 2)
+              .arg(geo ? QStringLiteral("经纬(%1, %2)")
+                             .arg(numByCoord(true, cmd.x)).arg(numByCoord(true, cmd.y))
+                       : QStringLiteral("(%1, %2)")
+                             .arg(numByCoord(false, cmd.x)).arg(numByCoord(false, cmd.y)))
+              .arg(targetMapX, 0, 'f', 2).arg(targetMapY, 0, 'f', 2)
               .arg(targetX, 0, 'f', 2).arg(targetY, 0, 'f', 2)
-              .arg((_map.isActive() && !_map.params().serverLocalCoord)
-                   ? QStringLiteral("[map→local]")
-                   : QStringLiteral("[原样]"));
+              .arg(geo ? QStringLiteral("[geo→map→local]")
+                       : ((_map.isActive() && !_map.params().serverLocalCoord)
+                              ? QStringLiteral("[map→local]")
+                              : QStringLiteral("[原样]")));
 
     // wasActive/taskId/softArrived 必须在 start() 之前取，否则拿到的是新任务。
     const bool wasActive = _navigator.isActive();
@@ -264,19 +362,19 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
             _report.publishFeedback(prevTaskId, DogProtocol::MR_CANCELLED, why);
     }
 
+    const QString srvX = numByCoord(geo, cmd.x);
+    const QString srvY = numByCoord(geo, cmd.y);
+    const QString coordTag = geo ? QStringLiteral("经纬") : QStringLiteral("地图");
     _report.publishFeedback(cmd.taskId, DogProtocol::MR_ACCEPTED,
-                    QStringLiteral("%1目标(%2, %3)")
-                        .arg(_map.isActive() ? QStringLiteral("地图") : QStringLiteral("局部"))
-                        .arg(cmd.x, 0, 'f', 2)
-                        .arg(cmd.y, 0, 'f', 2));
+                            QStringLiteral("%1目标(%2, %3)").arg(coordTag).arg(srvX).arg(srvY));
     _report.update();
     qInfo().noquote()
         << QStringLiteral("[Main] 导航启动 task %1%2 %3目标(%4, %5) → 局部(%6, %7)")
                .arg(cmd.taskId)
                .arg(wasActive ? QStringLiteral("(抢占正在执行的任务)") : QString())
-               .arg(_map.isActive() ? QStringLiteral("地图") : QStringLiteral("局部"))
-               .arg(cmd.x, 0, 'f', 2)
-               .arg(cmd.y, 0, 'f', 2)
+               .arg(coordTag)
+               .arg(srvX)
+               .arg(srvY)
                .arg(targetX, 0, 'f', 2)
                .arg(targetY, 0, 'f', 2);
 }
@@ -289,7 +387,7 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
 //   - 中间航点：距离 < passRadius 或已越过 → 切下一点，不停车；
 //   - 换点转角 > Nav/PathTurnStopDeg → 停一次原地转正（Phase_Align）；
 //   - 末点：按 arriveRadius 判到达，到达停车并回 MR_ARRIVED。
-// 坐标口径与 MoveCmd 一致：地图启用时下发的是地图坐标。
+// 坐标口径与 MoveCmd 一致：默认 ServerCoord=geo，即下发的 (x, y) 是 (经度, 纬度)。
 // ============================================================
 void CommandRouter::handleMovePathCmd(const QByteArray &body)
 {
@@ -361,8 +459,8 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
                 "[Main] 拒绝路径任务 task%1（%2 点，终点(%3, %4)）："
                 "地图参考未建立（差分自动标定未完成），坐标无法换算：等参考建立后请重发")
                 .arg(cmd.taskId).arg(cmd.xs.size())
-                .arg(cmd.xs.isEmpty() ? 0.0 : cmd.xs.last(), 0, 'f', 2)
-                .arg(cmd.ys.isEmpty() ? 0.0 : cmd.ys.last(), 0, 'f', 2);
+                .arg(cmd.xs.isEmpty() ? 0.0 : cmd.xs.last(), 0, 'f', _cfg.mapServerCoordGeo ? 7 : 2)
+                .arg(cmd.ys.isEmpty() ? 0.0 : cmd.ys.last(), 0, 'f', _cfg.mapServerCoordGeo ? 7 : 2);
             _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
                                     QStringLiteral("地图参考未建立（差分自动标定未完成），等参考建立后重发"));
             return;
@@ -397,37 +495,80 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
         arriveRadius = arriveMax;
     }
 
-    // 地图坐标 → 狗局部坐标
-    // 例外同上：Map/ServerCoord=local 时服务端下发的已经是局部坐标，
-    // 逐个点反变换会把整条路径搬到别的位置上去。
+    // 坐标口径：与单点移动同一个入口 servPointToLocal ——
+    //   geo（默认）逐点 (经度, 纬度) → 地图米 → 局部；
+    //   map 逐点 toLocal；local 原样。
+    // 任何一点不合法就整条拒掉：宁可让服务端重发，也不能拿错坐标让狗跑。
     const bool needMapToLocal = _map.isActive() && !_map.params().serverLocalCoord;
+    const bool geo = _cfg.mapServerCoordGeo;
     QVector<QPointF> localPts;
     localPts.reserve(cmd.xs.size());
+    double lastMapX = 0.0;
+    double lastMapY = 0.0;
     for (int i = 0; i < cmd.xs.size(); ++i)
     {
-        double lx = cmd.xs.at(i);
-        double ly = cmd.ys.at(i);
-        if (needMapToLocal)
-            _map.toLocal(cmd.xs.at(i), cmd.ys.at(i), 0.0, &lx, &ly, nullptr);
+        double mx = cmd.xs.at(i);
+        double my = cmd.ys.at(i);
+        double lx = mx;
+        double ly = my;
+        QString why;
+        if (!servPointToLocal(_cfg, _map.isActive(), _map,
+                              cmd.xs.at(i), cmd.ys.at(i), &mx, &my, &lx, &ly, &why))
+        {
+            qWarning().noquote()
+                << QStringLiteral("[Nav] 拒绝路径 task%1（第%2点）：%3")
+                       .arg(cmd.taskId).arg(i + 1).arg(why);
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED, why);
+            _report.update();
+            return;
+        }
         localPts.append(QPointF(lx, ly));
+        if (i + 1 == cmd.xs.size())
+        {
+            lastMapX = mx;
+            lastMapY = my;
+        }
     }
 
-    // 服务端原值与转换后的局部值必须分开打。局部坐标系的数值本来就在 10~20 的量级
-    // （参考局部约 (15.5, 1.5)），而服务端地图坐标在 ±7。只打局部值时，很容易被
-    // 误读成"服务端下发了 8.91"——这个误判已经真实发生过一次。
+    // 【口径自检 2026-12-09】同单点：经纬度模式下整条路径都必须落在场馆内（<2km），
+    // 否则说明服务端还在发米制（数值虽在 ±180/±90 内，换算后离本机几万公里）。
+    if (geo && _st.valid && !localPts.isEmpty())
+    {
+        double farM = 0.0;
+        for (const QPointF &p : localPts)
+            farM = qMax(farM, std::hypot(p.x() - _st.x, p.y() - _st.y));
+        if (farM > 2000.0)
+        {
+            const QString why = QStringLiteral(
+                "路径最远点距本机 %1km：服务端很可能仍在按米制下发，"
+                "把 Map/ServerCoord 改回 map 或让服务端改发经纬度").arg(farM / 1000.0, 0, 'f', 1);
+            qWarning().noquote()
+                << QStringLiteral("[Nav] 拒绝路径 task%1：%2").arg(cmd.taskId).arg(why);
+            _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED, why);
+            _report.update();
+            return;
+        }
+    }
+
+    // 服务端原值、地图米制、局部值必须分开打。局部坐标系的数值本来就在 10~20 的量级
+    // （参考局部约 (15.5, 1.5)），而地图米制在 ±7；经纬度又是 1e-7 量级的小数。
+    // 只打其中一段，很容易被误读成"服务端下发了 8.91"——这个误判真实发生过。
     if (!cmd.xs.isEmpty())
     {
         const int last = cmd.xs.size() - 1;
         qInfo().noquote()
-            << QStringLiteral("[Nav] 下发路径 task%1：%2 点 · 服务端首(%3, %4) 末(%5, %6) → 局部首(%7, %8) 末(%9, %10) %11")
+            << QStringLiteral("[Nav] 下发路径 task%1：%2 点 · 服务端首(%3, %4) 末(%5, %6)"
+                              " → 地图米末(%7, %8) → 局部首(%9, %10) 末(%11, %12) %13")
                   .arg(cmd.taskId)
                   .arg(cmd.xs.size())
-                  .arg(cmd.xs.first(), 0, 'f', 2).arg(cmd.ys.first(), 0, 'f', 2)
-                  .arg(cmd.xs.at(last), 0, 'f', 2).arg(cmd.ys.at(last), 0, 'f', 2)
+                  .arg(numByCoord(geo, cmd.xs.first())).arg(numByCoord(geo, cmd.ys.first()))
+                  .arg(numByCoord(geo, cmd.xs.at(last))).arg(numByCoord(geo, cmd.ys.at(last)))
+                  .arg(lastMapX, 0, 'f', 2).arg(lastMapY, 0, 'f', 2)
                   .arg(localPts.first().x(), 0, 'f', 2).arg(localPts.first().y(), 0, 'f', 2)
                   .arg(localPts.at(last).x(), 0, 'f', 2).arg(localPts.at(last).y(), 0, 'f', 2)
-                  .arg(needMapToLocal ? QStringLiteral("[map→local]")
-                                      : QStringLiteral("[原样·服务端已是局部坐标]"));
+                  .arg(geo ? QStringLiteral("[geo→map→local]")
+                           : (needMapToLocal ? QStringLiteral("[map→local]")
+                                             : QStringLiteral("[原样·服务端已是局部坐标]")));
     }
 
     const bool wasActive = _navigator.isActive();

@@ -90,6 +90,15 @@ struct TerminalConfig
     // 置 false 可退回"不检查"的老行为（差分坏掉、只想用纯里程计兜底时）。
     bool mapRequireReference = true;
 
+    // [Map] ServerCoord=geo（2026-12-09 起默认）：服务端下发的任务点就是经纬度，
+    // x=经度、y=纬度，进终端后用 Rtk/CenterLat/CenterLon 换算成地图米制再给导航。
+    // true  ：geo，下行点 = (经度, 纬度)   —— 当前现场口径
+    // false ：下行点按米制处理（legacy）。map = 地图米制（x 东 y 南），
+    //         local = 狗 odom 局部米制（mapParams.serverLocalCoord=true）。
+    // 保留这个开关只为一件事：内置 simulator / 老服务端仍是米制时能一键回退，
+    // 回退不需要改代码。
+    bool mapServerCoordGeo = true;
+
     // ---- 位姿质量（yaw 稳定化）----
     bool yawStabilize;          // yaw 零偏在线估计 + 跳变抑制
     double staticLockSec;       // 静止多少秒后冻结 yaw（0=不冻结）
