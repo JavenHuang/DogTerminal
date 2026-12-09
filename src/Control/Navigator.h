@@ -453,6 +453,13 @@ private:
     double _targetY;
     double _maxSpeed;
     double _arriveRadius;
+    // 【到位逼近】2026-12-09 17:25 现场：末端一律停在 0.40m 半径上（日志剩 0.399/0.398/
+    // 0.336m），服务端（到达半径 1.00m）却继续每 1s 重发"当前位置→同一末点"，
+    // 狗就卡在离点 0.4m 的地方原地扭。这里把"停车上报"的真正半径单独拉出来：
+    // 进 0.40m 只表示该收油，继续以 creep 贴到 _arriveStopRadius 内才停车上报，
+    // 贴着点站住，服务端才会推进下一段。逼近阶段最多 2000ms，超时按现状上报。
+    double _arriveStopRadius;
+    qint64 _approachMs;
     qint64 _timeoutMs;
     qint64 _startMs;
     double _remainingDist;

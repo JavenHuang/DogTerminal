@@ -81,6 +81,19 @@ void CommandRouter::handleAttitudeCmd(const QByteArray &body)
         return;
     }
 
+    // 【标定配套动作窗口】见 CommandRouter.h：被拒的标定之后，面板还会补发
+    // 站立/卧倒与"转到朝东"。这些不是任务，执行它们只会让狗白动一下。
+    if (_calibTailUntilMs > 0
+        && QDateTime::currentMSecsSinceEpoch() < _calibTailUntilMs)
+    {
+        qWarning().noquote()
+            << QStringLiteral("[Main] 忽略标定配套姿态命令 action=%1（本次启动已标定，"
+                              "标定面板配套动作不作执行）").arg(cmd.action);
+        _report.publishFeedback(0, DogProtocol::MR_REJECTED,
+                                QStringLiteral("本次启动已标定，忽略标定配套姿态命令"));
+        return;
+    }
+
     _attitude.execute(action);
 }
 
@@ -527,6 +540,30 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
         return;
     }
 
+    // 【重复微任务·已在点上 · 2026-12-09 现场】
+    // 17:25:24→17:25:35 的日志：服务端每 1~2s 重发一条"当前位置 → 同一末点"的
+    // 2 点路径（task2..task8，末点全是 (-4.01, 0.00)），首点就是狗现在的位姿。
+    // 这既不是新航点，也不是新任务，是"它认为还没到点上"的重试。
+    // 若照旧启动导航：Navigator 重新记一段、按新方向先原地对准，狗就在点上
+    // 原地扭一下、再蹭几十厘米 —— 现场看到的是"到了第一个点就不走了，后面的
+    // 点一个也没来"。这里直接回"到达（已在点上）"，把下一段留给服务端推进。
+    if (!_navigator.isActive() && _st.valid && !localPts.isEmpty())
+    {
+        const QPointF &goal = localPts.last();
+        const double dGoal = std::hypot(goal.x() - _st.x, goal.y() - _st.y);
+        if (dGoal <= 0.25)
+        {
+            qWarning().noquote()
+                << QStringLiteral("[Main] 路径 task%1 的末点就在脚下（距 %2m）："
+                                  "按服务端重发的同一目标处理，直接回到达、不再起第二段")
+                       .arg(cmd.taskId).arg(dGoal, 0, 'f', 2);
+            _report.publishTaskResult(cmd.taskId, DogProtocol::MR_ARRIVED, dGoal,
+                                      QStringLiteral("已在目标点上（同一末点重发），未再移动"));
+            _report.update();
+            return;
+        }
+    }
+
     _host.exitVelocityMode(true);
     _navigator.startPath(cmd.taskId, localPts, maxSpeed, arriveRadius,
                          cmd.passRadius, cmd.timeoutMs);
@@ -587,6 +624,25 @@ void CommandRouter::handleRotateCmd(const QByteArray &body, bool absolute)
     if (!imu.valid)
     {
         _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED, QStringLiteral("IMU尚未生效"));
+        return;
+    }
+
+    // 【标定配套"朝东旋转"】见 CommandRouter.h：标定面板的第 ③ 步是
+    // "绝对旋转到地图 yaw=0°"（现场 17:23:35 task 2149102312，地图yaw=0.00°）。
+    // 终端启动时已把自己标成"O点/0°正东"，这一步没有任何意义，只会让狗原地
+    // 转 67° 并因为旋转时要带 creep 前进量而白走约 1m —— 现场看到的就是
+    // "连上服务端后狗自己转向、还走了一小段"。
+    if (absolute && _calibTailUntilMs > 0
+        && QDateTime::currentMSecsSinceEpoch() < _calibTailUntilMs
+        && std::fabs(cmd.angleRad) < 2.0 * 3.14159265358979323846 / 180.0)
+    {
+        qWarning().noquote()
+            << QStringLiteral("[Main] 拒绝旋转 task%1：目标≈地图0°（朝东），"
+                              "属标定面板配套动作，本次启动已标定 → 忽略")
+                   .arg(cmd.taskId);
+        _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
+                                QStringLiteral("本次启动已标定，忽略标定面板的朝东旋转"));
+        _report.update();
         return;
     }
 
@@ -677,8 +733,12 @@ void CommandRouter::handleMapCalibCmd(const QByteArray &body)
         // 反复重标定会让原点/零位/refYaw 每 10 秒换一套，表现为"越走越偏、直线画大弧"。
         if (_host.mapReferenceLocked())
         {
+            // 标定面板不是只发这一条：紧接着还有"站立"和"转到朝东"。这里开一个
+            // 15s 窗口，把配套动作一起挡掉（见 CommandRouter.h 的说明）。
+            _calibTailUntilMs = QDateTime::currentMSecsSinceEpoch() + 15000;
             qWarning().noquote()
-                << QStringLiteral("[Map] 参考重建被拒绝: 本次启动已标定（只允许启动时自动标定一次）");
+                << QStringLiteral("[Map] 参考重建被拒绝: 本次启动已标定（只允许启动时自动标定一次）"
+                                  "；标定面板后续配套动作（姿态/朝东旋转）一并忽略 15s");
             _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED,
                             QStringLiteral("本次启动已标定，不再接受重标定（需重标定请重启终端）"));
             return;

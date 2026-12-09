@@ -78,6 +78,14 @@ private:
     // 任务一律丢弃，只打日志，不启动导航。
     qint64 _bootMs = 0;
     bool _startupIgnoreLogged = false;
+
+    // 标定配套动作静默窗口：UIEDC 的标定面板固定流程是
+    //   ①MapCalib(0x15, MC_RESET) ②AttitudeCmd(action=1 站立) ③RotateCmd(绝对, 地图0°朝东)
+    // 终端本次启动已自动标定完成 → ①被拒，但②③仍会照常执行：现场 17:23:35
+    // "收到 CALIBRATION(忽略) → 收到姿态 action=1 → 旋转启动 地图yaw=0.00°"，
+    // 狗从 7° 自己转到 -57.5°，加上原地旋转的 creep 前进量，白走约 1m。
+    // 这里把"被拒的标定"之后 15s 内收到的配套动作一并忽略，直到窗口结束。
+    qint64 _calibTailUntilMs = 0;
 };
 
 #endif  // COMMAND_ROUTER_H

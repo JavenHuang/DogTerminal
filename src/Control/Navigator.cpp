@@ -51,6 +51,8 @@ Navigator::Navigator(QObject *parent)
     , _targetY(0)
     , _maxSpeed(0)
     , _arriveRadius(0)
+    , _arriveStopRadius(0.15)
+    , _approachMs(0)
     , _timeoutMs(0)
     , _startMs(0)
     , _remainingDist(0)
@@ -408,6 +410,7 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
     _trkRefMs = 0;          // 新段：轨迹方向采样基准重置
     _legPassFixN = 0;
     _arriveHoldMs = 0;      // 新段：到点停稳计时
+    _approachMs = 0;        // 新段：到位逼近计时从零开始
     _yawHistCount = 0;      // 新段：差分航向转速的样本窗口从零开始（防止跨段拿旧样本）
     _yawHistLast = 1e9;
     _legAlignSign = 0;
@@ -1307,6 +1310,10 @@ void Navigator::start(quint32 taskId, double localX, double localY,
     if (_maxSpeed <= 0.0)
         _maxSpeed = 1.0;
     _arriveRadius = (arriveRadius > 0.0) ? arriveRadius : _params.arriveRadiusDefault;
+    // 真正"停车并上报"的半径：进 0.40 只收油，继续贴到 0.15 才算到（复核补段给的是
+    // 0.10，取更小者）。不留 0.4m 的落点，服务端才认可"到位"。
+    _arriveStopRadius = qMin(_arriveRadius, 0.15);
+    _approachMs = 0;
     _timeoutMs = timeoutMs;
     _startMs = QDateTime::currentMSecsSinceEpoch();
     _remainingDist = 0;
@@ -2272,7 +2279,37 @@ void Navigator::update(double localX, double localY, double localYaw,
         return;
     }
 
-    if (isFinalPoint && (distJudge <= _arriveRadius || crossedTarget || overshootLeg))
+    // ============================================================
+    // 【到位逼近 · 2026-12-09 现场】进入 arriveRadius(0.40m) 只表示"该收油"，
+    // 不再直接停车上报：17:25 那跑每次都在剩 0.399/0.398/0.336/0.294m 处报"到达"，
+    // 服务端（到达半径 1.00m）却把它当成"没到"，每 1s 重发一条同末点的 2 点路径，
+    // 狗就卡在离点 0.4m 的地方原地扭，后面的航点一个也不来。
+    // 这里继续用 creep 贴到 _arriveStopRadius(0.15m) 内才停车上报，最多 2s。
+    // ============================================================
+    const bool approachRing = isFinalPoint && !crossedTarget && !overshootLeg
+                              && (distJudge <= _arriveRadius)
+                              && (distJudge > _arriveStopRadius);
+    if (approachRing)
+    {
+        if (_approachMs == 0)
+        {
+            _approachMs = now;
+            qWarning().noquote() << QStringLiteral(
+                "[LegS] 段%1 进入到达半径 %2m（剩余 %3m）：不收工，继续以 creep "
+                "贴到 %4m 内再停车上报")
+                .arg(_pathIdx + 1).arg(_arriveRadius, 0, 'f', 2)
+                .arg(distJudge, 0, 'f', 2).arg(_arriveStopRadius, 0, 'f', 2);
+        }
+        _arriveHoldMs = 0;   // 还没真停稳，停稳计时作废
+    }
+    else
+    {
+        _approachMs = 0;   // 已经离开逼近环（或已进到位半径）：下次再进重新计时
+    }
+    const bool approachTimeout = (_approachMs > 0) && ((now - _approachMs) >= 2000);
+
+    if (isFinalPoint && (distJudge <= _arriveStopRadius || crossedTarget
+                         || overshootLeg || approachTimeout))
     {
         const QString msg = crossedTarget
                                 ? QStringLiteral("线段穿过到达半径(%1m)，剩余 %2m，已停车")
@@ -2280,9 +2317,13 @@ void Navigator::update(double localX, double localY, double localYaw,
                                 : (overshootLeg
                                        ? QStringLiteral("沿段已越过末点（横向 ≤1.2m），剩余 %1m，已停车")
                                              .arg(dist, 0, 'f', 3)
-                                       : QStringLiteral("进入到达半径(%1m)，剩余 %2m（前瞻 %3m），已停车")
-                                             .arg(_arriveRadius, 0, 'f', 2).arg(dist, 0, 'f', 3)
-                                             .arg(leadM, 0, 'f', 2));
+                                       : (approachTimeout
+                                              ? QStringLiteral("到位逼近超时 2s，剩余 %1m，已停车")
+                                                    .arg(dist, 0, 'f', 3)
+                                              : QStringLiteral("进入到位半径(%1m)，剩余 %2m（前瞻 %3m），已停车")
+                                                    .arg(_arriveStopRadius, 0, 'f', 2)
+                                                    .arg(dist, 0, 'f', 3)
+                                                    .arg(leadM, 0, 'f', 2)));
 
         // ============================================================
         // 【停稳后再上报完成 · 2026-12-08 现场】
@@ -2301,7 +2342,7 @@ void Navigator::update(double localX, double localY, double localYaw,
             _arriveHoldY = localY;
             _arriveQuietMs = 0;
         }
-        if (std::hypot(localX - _arriveHoldX, localY - _arriveHoldY) > 0.20)
+        if (std::hypot(localX - _arriveHoldX, localY - _arriveHoldY) > 0.30)
         {
             _arriveHoldX = localX;
             _arriveHoldY = localY;
