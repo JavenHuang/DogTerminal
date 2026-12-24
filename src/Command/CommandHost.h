@@ -39,6 +39,11 @@ public:
     // 差分帧是否新鲜（差分未启用时恒 true，判据不适用）。
     // ageMs 出参给"已多少 ms 没更新"的提示用，可为 nullptr。
     virtual bool rtkFixFresh(qint64 *ageMs) const = 0;
+
+    // 定位解是否"差分成功"（KSXT 定位解状态 ≥ [Rtk] FixMinState，默认只认固定解）。
+    // 帧新 ≠ 解好：单点解的位置有米级漂移，不能拿来走路径。
+    // 差分未启用 / 非串口源 / FixMinState=0 时恒 true。
+    virtual bool rtkPosFixed(qint64 *ageMs) const = 0;
     // 地图标定（mapreset / mapline）成功后，把 Scale 与 refYaw 直接写给融合，
     // 现场不再依赖"4 个停点解 k/α"。由 Router 在标定成功分支里调用。
     virtual void applyMapCalibToFusion() = 0;

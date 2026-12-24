@@ -36,6 +36,27 @@
 #include "ServerLink/CalibPanel.h"
 #include "Convert/NmeaRtkSource.h"
 
+namespace {
+// RTCM3 的 CRC-24Q：多项式 0x1864CFB、初值 0、不反转、无终值异或，
+// 覆盖范围是"帧头(0xD3) + 长度 + 载荷"共 3+len 字节，与 3 字节校验域比对。
+// 只给 auditRtcm 用：读，不写。
+quint32 rtcmCrc24q(const uchar *p, int n)
+{
+    quint32 crc = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        crc ^= static_cast<quint32>(p[i]) << 16;
+        for (int b = 0; b < 8; ++b)
+        {
+            crc <<= 1;
+            if (crc & 0x1000000u)
+                crc ^= 0x1864CFBu;
+        }
+    }
+    return crc & 0xFFFFFFu;
+}
+} // namespace
+
 MainController::MainController(QObject *parent)
     : QObject(parent)
     , _mq(nullptr)
@@ -220,12 +241,24 @@ void MainController::onMqMessage(const QString &routingKey, const QByteArray &pa
         const bool ok = _nmea && _nmea->writeBytes(payload);
         if (!ok)
             ++_rtcmFail;
-        if (_rtcmMsgs == 1 || (_rtcmMsgs % 200) == 0)
+        // 体检放在写之后：绝不改变写串口的时序（现场排查期间优先保证转发路径不变）
+        if (_cfg.rtkRtcmAudit)
+            auditRtcm(payload);
+        // 体检开着的时候把节奏从 200 条(≈100s) 提到 50 条(≈25s)：
+        // 现场要拿"每一段掉固定时段"和"当时的字节好坏"对齐，100s 太粗。
+        const quint64 period = _cfg.rtkRtcmAudit ? 50 : 200;
+        if (_rtcmMsgs == 1 || (_rtcmMsgs % period) == 0)
         {
+            QString audit;
+            if (_cfg.rtkRtcmAudit)
+                audit = QStringLiteral(" | 帧 好 %1/坏 %2/帧外 %3B（含 NMEA %4 条）")
+                            .arg(_rtcmFrameGood).arg(_rtcmFrameBad)
+                            .arg(_rtcmJunkBytes).arg(_rtcmNmeaSent);
             if (ok)
                 qInfo().noquote()
-                    << QStringLiteral("[Rtk] RTCM %1 条/%2 字节 已写串口 %3（写入失败 %4）")
-                           .arg(_rtcmMsgs).arg(_rtcmBytes).arg(_cfg.rtkSerialPort).arg(_rtcmFail);
+                    << QStringLiteral("[Rtk] RTCM %1 条/%2 字节 已写串口 %3（写入失败 %4）%5")
+                           .arg(_rtcmMsgs).arg(_rtcmBytes).arg(_cfg.rtkSerialPort)
+                           .arg(_rtcmFail).arg(audit);
             else
                 qWarning().noquote()
                     << QStringLiteral("[Rtk] RTCM 写串口 %1 失败（%2 字节）：串口未打开或发送缓冲满，"
@@ -261,6 +294,96 @@ void MainController::onMqMessage(const QString &routingKey, const QByteArray &pa
         _serverHeartbeatSeen = true;
 
     dispatchMessage(header.msgType, body);
+}
+
+// ---- RTCM 下行字节体检（只读）-------------------------------------------
+// 【现场 2026-12-18】接收机侧报"RTCM CRC 过不去"，而源端(TCP 8000)与被测字节都是好的。
+// 这个函数只回答一个问题：**我们收到并写给接收机的字节，本身是不是好的**。
+// 明确不做的事：不改 payload、不参与任何决策、不缓存转发内容、不影响前面那次
+// writeBytes 的时序（调用点在写串口之后）。
+//
+// 判读口径：
+//   坏帧 = 0  -> 我们的字节是好的，问题在写串口之后（第二个写者 / pty 桥 / 接线 /
+//               接收机输入口配置），可以拿这份日志直接排除终端；
+//   坏帧 > 0  -> 坏在到达终端或写出的这一段，往服务端 publish / MQ / 串口查。
+//   帧外字节中 NMEA>0 -> 源头在改正数通道里混了 NMEA 句子（12-18 实测：1Hz $GNRMC），
+//               它本身无害，但会和接收机的输入解析抢缓冲，值得让源头关掉。
+void MainController::auditRtcm(const QByteArray &data)
+{
+    if (data.isEmpty())
+        return;
+    _rtcmAuditBuf.append(data);
+
+    int off = 0;
+    const int n = _rtcmAuditBuf.size();
+    const char *p = _rtcmAuditBuf.constData();
+    while (n - off >= 6)
+    {
+        const uchar *b = reinterpret_cast<const uchar *>(p + off);
+        if (b[0] != 0xD3)
+        {
+            // 帧外字节：历元之间的 \r\n、源头混进来的 NMEA……接收机靠 0xD3 重新找帧头，
+            // 这段本身无害，但要计数：它能证明"源头在改正数通道里塞了别的东西"。
+            // 注意从 off 本身开始数：NMEA 的 '$' 往往正是这段的第一个字节，
+            // 从 off+1 数会把每句的 '$' 漏掉、让 NMEA 计数永远为 0。
+            int i = off;
+            while (i < n && static_cast<uchar>(p[i]) != 0xD3)
+            {
+                if (static_cast<uchar>(p[i]) == '$')
+                    ++_rtcmNmeaSent;
+                ++i;
+            }
+            _rtcmJunkBytes += static_cast<quint64>(i - off);
+            off = i;
+            continue;
+        }
+        if ((b[1] & 0xFC) != 0)
+        {
+            // RTCM3 帧头的 6 个保留位必须为 0。不是就当杂字节跳 1 字节，
+            // 免得把后面的数据当成"长度"读出一个天文数字。
+            ++_rtcmJunkBytes;
+            ++off;
+            continue;
+        }
+        const int len = ((b[1] & 0x03) << 8) | b[2];
+        const int total = 3 + len + 3;
+        if (n - off < total)
+            break;                          // 这一帧还没收全，等下一批消息补齐
+        const quint32 crcRx = (static_cast<quint32>(b[3 + len]) << 16)
+                            | (static_cast<quint32>(b[4 + len]) << 8)
+                            | static_cast<quint32>(b[5 + len]);
+        const quint32 crcCalc = rtcmCrc24q(b, 3 + len);
+        if (crcRx == crcCalc)
+        {
+            ++_rtcmFrameGood;
+        }
+        else
+        {
+            ++_rtcmFrameBad;
+            const qint64 ms = nowMs();
+            if (_rtcmBadShown < 3 || (_rtcmFrameBad % 100) == 0 || (ms - _rtcmBadLogMs) > 5000)
+            {
+                ++_rtcmBadShown;
+                _rtcmBadLogMs = ms;
+                qWarning().noquote()
+                    << QStringLiteral("[Rtk][体检] 坏帧 累计%1（本帧 长度=%2 收到CRC=%3 算出CRC=%4）"
+                                      "前 32 字节：%5")
+                           .arg(_rtcmFrameBad).arg(len)
+                           .arg(crcRx, 6, 16, QLatin1Char('0'))
+                           .arg(crcCalc, 6, 16, QLatin1Char('0'))
+                           .arg(QString::fromLatin1(
+                                    QByteArray(reinterpret_cast<const char *>(b),
+                                               qMin(total, 32)).toHex(' ')));
+            }
+        }
+        off += total;
+    }
+
+    if (off > 0)
+        _rtcmAuditBuf.remove(0, off);
+    // 兜底：一直接不出帧就整体丢掉重来，别把内存吃满（8KB 已远大于任何一帧）
+    if (_rtcmAuditBuf.size() > 8192)
+        _rtcmAuditBuf.clear();
 }
 
 void MainController::dispatchMessage(quint16 msgType, const QByteArray &body)

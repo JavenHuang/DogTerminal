@@ -173,12 +173,13 @@ void NavBridge::flushNavRemote()
         return;
 
     // ============================================================
-    // 【档位动态管理 2026-12-01】
+    // 【档位动态管理 2026-12-01 · 2026-12-21 已恢复】
     // 原地对准/旋转阶段（Phase_Align / Phase_Rotate）强制切慢速档：
     //   快档满杆 3.2m/s 时 turnJoy=0.5 就已经是大角速度，现场转身太快 →
     //   打滑 / 过冲 / 来回摆头。慢速档下同样 turnJoy 对应的物理角速度慢 2~3 倍，
-    //   对准更稳。对准完成进入 Phase_Move 后立刻切回配置档位（直行速度不受影响）。
-    //   （直行速度不受影响）。
+    //   对准更稳。对准完成进入 Phase_Move 后切回配置档位（直行速度不受影响）。
+    // 2026-12-21 曾把档位钉死成慢速档（"只走低速档"），当天 18:10 现场证明
+    // 慢档根本转不动（170° 要 10.3s、直行满杆 0.13~0.8m/s），已撤销回本逻辑。
     // 档位自愈也认这个动态档位（不再硬拉 _cfg.dogSpeedLevel），每 5s 确认一次
     // 狗端确实在期望档位，避免"慢速档被配置自愈拉回去"的冲突。
     // 【单位】SDK 枚举 1=慢/2=正常/3=快速，终端 0/1/2，比较要 +1。
@@ -205,6 +206,13 @@ void NavBridge::flushNavRemote()
         const bool gearSlow = aligning && (_alignGearSinceMs > 0)
                               && ((gnow - _alignGearSinceMs) > 1500);
         // 对准/旋转阶段 → 强制慢速档 (0)；其他阶段 → 配置档位
+        // 【2026-12-21 18:10 现场 · 撤销"恒定低速档"】上一版把档位钉死在慢速，
+        // 结果比想象严重：慢速档下原地转的角速度只有快档 1/3 左右
+        //   18:14:27 段1 转 170° 用了 10.3s（快档同量级只要 4.8s），
+        //   18:11 那次干脆 60s 没转过来；直行满杆实测也只有 0.13~0.8m/s。
+        // 用户口径：太慢了，调回原样。所以恢复"对准慢速、直行回配置档位"，
+        // 让 ini 的 SpeedLevel=fast 重新生效。安全靠横距硬门 + 航向不可信限速兜，
+        // 不再靠压档位。
         const int desiredLv = gearSlow ? 0 : _cfg.dogSpeedLevel;
 
         // 边沿检测：期望档位变化时立刻切档（不等 5s 自愈周期）
@@ -396,6 +404,10 @@ void NavBridge::stepFromCache()
         }
     }
 
+    // 【航向不可信 → 限速】差分与里程计航向绝对差 >20° 持续 ≥1.5s 时，
+    // RtkPoseTracker 置位；导航侧把现实速度压到 0.5m/s（不动转向、不清任务）。
+    // 2026-12-21 17:49 现场那条 37→58° 的脱开就是这么撞上障碍物的。
+    _navigator.setYawSuspect(_rtk.yawSuspect());
     _navigator.update(nx, ny, nyaw, vx, yawRate, odomSpeed);
     // 任务边界同步：导航开始前/结束后各让差分吸附一次，段内不再跟踪（见 Rtk/SyncOnlyOnTask）
     _rtk.setNavActive(_navigator.isActive());
@@ -444,7 +456,17 @@ void NavBridge::stepFromCache()
         const qint64 wnow = nowMs();
         const auto &fbm = _dog->feedback();
         const double pitchDeg = _dog->imu().rpy[1] * 57.2957795;
-        const bool cmdMove = (std::fabs(_pendTurn) >= 0.30) || (std::fabs(_pendFwd) >= 0.10);
+        const bool cmdMove = !_pendRtkHold
+                            && ((std::fabs(_pendTurn) >= 0.30) || (std::fabs(_pendFwd) >= 0.10));
+        // 【2026-12-17】停车等差分（_pendRtkHold）期间不算"走不动"：
+        // 那时 NavBridge 只发零速、狗当然不动。不加这一条，一次 3 分钟的
+        // 掉固定停车会被判成"卡住"——每 5s 唤醒一次（MOVE_MODE/0x9A 轮流发），
+        // 日志还会写出"狗端持续 stay/forbid，需人工"这种指向错误的结论。
+        if (_pendRtkHold)
+        {
+            _stallMs = 0;
+            _wakeStage = 0;
+        }
         const bool bodyFrozen = (std::fabs(_st.yawRate) < (3.0 * 3.14159265358979 / 180.0))
                                 && (std::fabs(_st.vx) < 0.05);
         if (_pendValid && cmdMove && bodyFrozen)

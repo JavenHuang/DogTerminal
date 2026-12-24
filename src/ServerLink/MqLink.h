@@ -3,6 +3,7 @@
 
 #include <QObject>
 #include <QTimer>
+#include <QHash>
 #include <QString>
 #include <QStringList>
 #include <QByteArray>
@@ -38,7 +39,12 @@ public:
 
     // mimeType 仅作消息属性标注（服务端按字节解析，不依赖它）；
     // 二进制协议消息保持 application/octet-stream，JSON 转发用 application/json
-    void publish(const QString &routingKey, const QByteArray &payload,
+    // 返回值：true = 已交给 broker；false = 链路未就绪（本帧没发出）。
+    // 未就绪时这里会按路由键留一条最新的待发报文，链路就绪后自动补发一次
+    // （见 flushPending）—— 启动瞬间那条"标定面板/心跳"不会因为 MQ 还在握手
+    // 就永久丢掉（12-17 两轮日志里 calib.1 都是在 100ms 内被丢的）。
+    // 只留"每个路由键最新一条"：状态/差分这类高频报文本来就有下一拍，不需要队列。
+    bool publish(const QString &routingKey, const QByteArray &payload,
                  const QString &mimeType = QStringLiteral("application/octet-stream"));
     void subscribe(const QString &bindingKey);
     // 追加一条绑定键（同一队列可绑多个主题，如差分定位的 la）
@@ -65,6 +71,7 @@ private:
     void createClient();   // 新建客户端（重连一律重建，绝不复用旧客户端）
     void setupChannels();  // 连接成功后建立交换机/队列
     void teardownChannels();
+    void flushPending();   // 链路刚就绪：把未就绪期间攒下的"每键最新一条"补发出去
 
     QAmqpClient *_client;
     QAmqpExchange *_exchange;
@@ -84,6 +91,9 @@ private:
     bool _ready;
     bool _consuming;          // 多绑定下 bound 事件会多次触发，只 consume 一次
     qint64 _dropReportMs;     // 未就绪丢包的上次告警时间（防刷屏）
+
+    QHash<QString, QByteArray> _pending;      // 未就绪期间各路由键的最新一条
+    QHash<QString, QString>    _pendingMime;
 
     QTimer *_retryTimer;
 };

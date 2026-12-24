@@ -86,6 +86,10 @@ private:
     // 狗从 7° 自己转到 -57.5°，加上原地旋转的 creep 前进量，白走约 1m。
     // 这里把"被拒的标定"之后 15s 内收到的配套动作一并忽略，直到窗口结束。
     qint64 _calibTailUntilMs = 0;
+
+    // 差分定位解门槛：_host.rtkPosFixed() 不成立时拒绝任务并回 REJECTED。
+    // 返回 true = 放行。what 只用于日志/反馈文案（"单点移动"/"整段路径"…）。
+    bool rtkFixGate(const QString &what, quint32 taskId);
 };
 
 #endif  // COMMAND_ROUTER_H

@@ -51,8 +51,15 @@ TerminalConfig::TerminalConfig()
     , rtkNmeaHeadingOffsetDeg(0.0)
     , rtkNmeaYSign(1)
     , rtkNmeaLog(1)
+    , rtkRawLogSec(10)
     , rtkRtcmKey(QStringLiteral("rtcm"))
+    , rtkRtcmAudit(1)
     , rtkStaleMs(600)
+    , rtkFixMinState(3)
+    , rtkRefHeadFixMin(2)
+    , rtkLossStopMs(500)
+    , rtkLossAbortMs(180000)
+    , rtkReanchorSnapM(1.0)
     , rtkMaxJumpM(3.5)
     , rtkMaxJumpDeg(70.0)
     , rtkFixedDelaySec(0.0)
@@ -421,6 +428,10 @@ bool TerminalConfig::load(const QString &iniPath)
     navParams.legCrabComp    = s.value("Nav/LegCrabComp", true).toBool();
     navParams.legCrabMaxRad  = qBound(0.0, s.value("Nav/LegCrabMaxDeg", 20.0).toDouble(),
                                       40.0) * 3.14159265358979323846 / 180.0;
+    // 【2026-12-22】直行用航迹角反馈（默认开）：不再追被步态摆动带跑的体轴航向
+    navParams.straightUseCourse = s.value("Nav/StraightUseCourse", true).toBool();
+    navParams.alignMaxDriftM    = qBound(0.0, s.value("Nav/AlignMaxDriftM", 0.35).toDouble(),
+                                         2.0);
     navParams.legNearSlowM   = qBound(0.0, s.value("Nav/LegNearSlowM", 2.0).toDouble(), 20.0);
     navParams.legNearSpeedMps = qBound(0.0, s.value("Nav/LegNearSpeedMps", 0.5).toDouble(),
                                        5.0);
@@ -492,13 +503,17 @@ bool TerminalConfig::load(const QString &iniPath)
     rtkNmeaHeadingOffsetDeg = qBound(-180.0, s.value("Rtk/NmeaHeadingOffsetDeg", 0.0).toDouble(), 180.0);
     // Y 轴极性：只认 ±1，其它值一律按北正处理（现场口径：地图 y 朝北，n 取反）
     rtkNmeaYSign = (s.value("Rtk/NmeaYSign", 1).toInt() < 0) ? -1 : 1;
-    // 原始帧日志：none/ksxt/all 或 0/1/2，未知值按 ksxt 处理（现场要看数据时的默认）
+    // 原始帧日志：none/ksxt/all/raw 或 0/1/2/3，未知值按 ksxt 处理
+    //   raw(3) = 每帧原样打完整 NMEA 整句（含校验和），**不打** [NmeaF] 字段视图。
+    //   这条是给人自己看/自己拿脚本解析用的：不加工、不节流、不改字段顺序。
     {
         const QString v = s.value("Rtk/NmeaLog", QStringLiteral("ksxt")).toString().trimmed().toLower();
         if (v == QStringLiteral("none") || v == QStringLiteral("0"))
             rtkNmeaLog = 0;
         else if (v == QStringLiteral("all") || v == QStringLiteral("2"))
             rtkNmeaLog = 2;
+        else if (v == QStringLiteral("raw") || v == QStringLiteral("3"))
+            rtkNmeaLog = 3;
         else
             rtkNmeaLog = 1;
     }
@@ -506,8 +521,27 @@ bool TerminalConfig::load(const QString &iniPath)
     // 空串表示明确不要；“None” 也当不要，避免 ini 里写 None 被当成路由键去绑定
     if (rtkRtcmKey.compare(QStringLiteral("none"), Qt::CaseInsensitive) == 0)
         rtkRtcmKey.clear();
+    // RTCM 下行字节体检：默认开（只读，不改字节）。
+    // 2026-12-18：接收机报 CRC 过不去，先让终端自己出证据，再决定往哪一头查。
+    rtkRtcmAudit    = (s.value("Rtk/RtcmAudit", 1).toInt() != 0) ? 1 : 0;
     // 5 帧(1s)内无新帧即判为断流；下限 200ms，避免误配置成"每帧都判断"
     rtkStaleMs      = qBound(200, s.value("Rtk/StaleMs", 600).toInt(), 5000);
+    // 移动类任务的定位解门槛：0 关闭 / 2 浮点及以上 / 3 仅固定（默认最严格）
+    rtkFixMinState  = qBound(0, s.value("Rtk/FixMinState", 3).toInt(), 3);
+    // 建参考/重锚时对"定向解"的最低要求：2 浮点及以上 / 3 仅固定（默认 2）/
+    // 0 或 1 = 不看定向（只要定位解达标）。定向是双天线自己的一套解，
+    // 现场若长期停在 1（单点定向），可以放宽到 0 先跑起来，但航向会偏。
+    rtkRefHeadFixMin = qBound(0, s.value("Rtk/RefHeadFixMin", 2).toInt(), 3);
+    rtkLossStopMs   = qBound(0, s.value("Rtk/LossStopMs", 500).toInt(), 5000);
+    // 掉固定停车等待的上限：默认 3 分钟，最长 30 分钟，0 = 不自动中止
+    {
+        const int v = s.value("Rtk/LossAbortMs", 180000).toInt();
+        rtkLossAbortMs = (v <= 0) ? 0 : qBound(5000, v, 1800000);
+    }
+    // 断流重锚时"位姿 vs 差分"差多少就强制钉回真值（默认 1.0m，0 = 关闭）
+    rtkReanchorSnapM = qBound(0.0, s.value("Rtk/ReanchorSnapM", 1.0).toDouble(), 20.0);
+    // 原始整句回显周期：0=只打启动 3 句，上限 60s（再长就失去"看变化过程"的意义）
+    rtkRawLogSec    = qBound(0, s.value("Rtk/RawLogSec", 10).toInt(), 60);
     rtkMaxJumpM     = qBound(0.2, s.value("Rtk/MaxJumpM", 3.5).toDouble(), 20.0);
     rtkMaxJumpDeg   = qBound(5.0, s.value("Rtk/MaxJumpDeg", 70.0).toDouble(), 179.0);
     rtkFixedDelaySec = qBound(0.0, s.value("Rtk/DelaySec", 0.0).toDouble(), 5.0);
@@ -737,8 +771,9 @@ QString TerminalConfig::summaryText() const
                                                        : QStringLiteral("srv=map")))
         : QStringLiteral("off");
     const QString rtkState = rtkEnabled
-        ? QStringLiteral("on(yaw=%1)").arg(rtkYawFromRtk ? QStringLiteral("rtk")
-                                                          : QStringLiteral("odom"))
+        ? QStringLiteral("on(yaw=%1,fixmin=%2,loss=%3ms,rlog=%4s)")
+              .arg(rtkYawFromRtk ? QStringLiteral("rtk") : QStringLiteral("odom"))
+              .arg(rtkFixMinState).arg(rtkLossStopMs).arg(rtkRawLogSec)
         : QStringLiteral("off");
     const QString detState = detEnabled
         ? QStringLiteral("on(%1:%2,%3Hz)").arg(detBind).arg(detPort).arg(detMaxHz)
@@ -822,7 +857,7 @@ QStringList TerminalConfig::dumpParams() const
            .arg(navParams.ppLookaheadMin, 0, 'f', 2)
            .arg(navParams.ppLookaheadMax, 0, 'f', 2)
            .arg(navParams.ppLookaheadK, 0, 'f', 2);
-    out << QStringLiteral("[Rtk] enabled=%1 routingkey=%2 diffid=%3 stale=%4 yawfromrtk=%5 useforpose=%6 autocalib=%7 autozero=%8 zerofromline=%9 holdms=%10 yawbiaswarn=%11 anchormode=%12 anchorwin=%13 anchorspread=%14 anchorstillms=%15 anchorapplym=%16 posfollow=%17 guard=%18/%19ms/%20m/%21f")
+    out << QStringLiteral("[Rtk] enabled=%1 routingkey=%2 diffid=%3 stale=%4 yawfromrtk=%5 useforpose=%6 autocalib=%7 autozero=%8 zerofromline=%9 holdms=%10 yawbiaswarn=%11 anchormode=%12 anchorwin=%13 anchorspread=%14 anchorstillms=%15 anchorapplym=%16 posfollow=%17 guard=%18/%19ms/%20m/%21f fixmin=%22 lossstop=%23ms")
            .arg(rtkEnabled ? QStringLiteral("true") : QStringLiteral("false"))
            .arg(rtkRoutingKey).arg(rtkDiffId).arg(rtkStaleMs)
            .arg(rtkYawFromRtk ? QStringLiteral("true") : QStringLiteral("false"))
@@ -841,7 +876,9 @@ QStringList TerminalConfig::dumpParams() const
            .arg(rtkGuardStop ? QStringLiteral("on") : QStringLiteral("off"))
            .arg(rtkGuardStaleMs)
            .arg(rtkGuardJumpM, 0, 'f', 2)
-           .arg(rtkGuardRecoverFrames);
+           .arg(rtkGuardRecoverFrames)
+           .arg(rtkFixMinState)
+           .arg(rtkLossStopMs);
     out << QStringLiteral("[Nav] arriveverify=%1 residual=%2 maxfix=%3 waitms=%4 fixradius=%5")
            .arg(navArriveVerify ? QStringLiteral("true") : QStringLiteral("false"))
            .arg(navArriveResidualM, 0, 'f', 2)

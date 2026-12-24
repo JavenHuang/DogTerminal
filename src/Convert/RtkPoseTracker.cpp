@@ -213,7 +213,22 @@ void RtkPoseTracker::onAbsPose(const DogProtocol::AbsPoseCmd &cmd)
     //       新点、置 reanchor 让位姿保持不动。这样既不把野值当真位移，
     //       也不会因为永久拒绝而导致差分基准停在旧点、一起步就跳 3m。
     // ============================================================
-    const bool movingNow = !_st.valid
+    // 【控制权在狗端 · 2026-12-17 现场】遥控(control_mode=rl)时状态包 vx/Δ 恒 0：
+    // 狗被遥控走了 7~8 米，终端全程判"静止"，于是把真实位移当成"差分重解"，
+    // 连做 8 次基准前移（1.47m / 4.41m）。遥控模式下"狗没动"这个前提不成立，
+    // 直接按"在动"处理：不进静止期分支，超门限的帧交给跳变门控 —— 固定解下
+    // 连续 3 帧才算真位移，非固定解一律丢，两条路都不会动基准。
+    const bool dogCtrl = (_dogCtrlGate && _dogCtrlGate());
+    if (dogCtrl != _remoteMode)
+    {
+        _remoteMode = dogCtrl;
+        qInfo().noquote() << (dogCtrl
+            ? QStringLiteral("[Rtk] 控制权在狗端（functionMode≠sdk）：状态包 vx/Δ 不可信，"
+                             "静止期重锚判据停用，跳变只按「固定解 + 连续超限帧」判")
+            : QStringLiteral("[Rtk] 控制权回到 SDK：恢复静止期重锚判据"));
+    }
+    const bool movingNow = dogCtrl
+                           || !_st.valid
                            || qMax(std::fabs(_st.vx), _st.speed) > 0.10
                            || std::fabs(_st.yawRate) > 0.15;
     _lastMoving = movingNow;
@@ -223,6 +238,21 @@ void RtkPoseTracker::onAbsPose(const DogProtocol::AbsPoseCmd &cmd)
         const double limitS = qMax(0.40, _cfg.rtkMaxJumpM);
         if (djS > limitS)
         {
+            // 【2026-12-17 现场】非固定解：位置本身就偏 1~4m，"连续 8 帧停在
+            // 新点"只说明单点解稳定地错在那儿，不是接收机重解。丢帧、基准不动。
+            if (_fixGate && !_fixGate())
+            {
+                _staticRejectRun = 0;
+                if ((recvMs - _staticDropLogMs) > 3000)
+                {
+                    _staticDropLogMs = recvMs;
+                    qWarning().noquote()
+                        << QStringLiteral("[Rtk] 静止期差分帧间位移 %1m，但当前不是固定解："
+                                          "丢本帧、基准不动（单点解米级误差不能当「接收机重解」）")
+                               .arg(djS, 0, 'f', 2);
+                }
+                return;
+            }
             ++_staticRejectRun;
             if ((recvMs - _staticLogMs) > 2000)
             {
@@ -270,7 +300,15 @@ void RtkPoseTracker::onAbsPose(const DogProtocol::AbsPoseCmd &cmd)
         // 的较大者，横向运动也能拦住。
         const double vNow  = (_st.valid) ? qMax(std::fabs(_st.vx), _st.speed) : 1e9;
         const double yrNow = (_st.valid) ? _st.yawRate : 1e9;
-        _anchor.onFrame(cx, cy, vNow, yrNow, recvMs);
+        // 【2026-12-17】锚点是"停稳后拿差分位移差校正地图位姿"，两个前提都得成立：
+        //   ① 位置是固定解（单点解的 1~4m 误差会被写进去）；
+        //   ② 速度判据可信（遥控时 vx/Δ 恒 0，狗在走也会被当成"停稳"）。
+        // 任一不成立就把窗口喂成"在动"，整窗不采信。
+        const bool anchorUsable = (!dogCtrl) && (!_fixGate || _fixGate());
+        _anchor.onFrame(cx, cy,
+                        anchorUsable ? vNow : 1e9,
+                        anchorUsable ? yrNow : 1e9,
+                        recvMs);
     }
 
     // 同一时刻的里程计地图位姿：融合的参照点。
@@ -414,6 +452,52 @@ void RtkPoseTracker::onAbsPose(const DogProtocol::AbsPoseCmd &cmd)
     _rtkPrevRtkYawRad = yawMap;
     _rtkPrevMapYawRad = mapYaw;
     _rtkPrevCheckMs = recvMs;
+
+    // ============================================================
+    // 【航向不可信（绝对差持续超限）· 2026-12-21 17:49 现场】
+    // 上面的 Δψ 校核只看窗口增量，而且"窗口内在真转(>6°)"就整段跳过——
+    // 现场那次全程都是"(转xx°不判)"，一句有效判据都没有：
+    //   17:49:08.7 差分 135.2 / 里程计 135.1（差 0.1°，正常）
+    //   17:49:09.7 差分 172.7 / 里程计 135.4（差 37.3°）
+    //   17:49:10.7 差 57.5° → 12.7 差 58.8° 一路顶住
+    // 而狗就在这段里按错航向跑：直行 2 秒横距 0.65→2.71m，撞上障碍物。
+    // 判据只看绝对差（两边都是"地图顺"口径，可比）：>20° 持续 ≥1.5s →
+    // 航向不可信，导航侧把现实速度压到 0.5m/s（Navigator::setYawSuspect）。
+    // 迟滞：回到 10° 以内才解除，免得在门限附近来回抖。
+    // ============================================================
+    if (hasMap)
+    {
+        // 口径必须与 TRACK 日志里的"差=…/Y°"一致（yawZeroed − mapYaw），
+        // 否则告警里的角度和现场看到的那一列对不上（会差一个航向零位）。
+        const double yawMismatchDeg =
+            std::fabs(DogProtocol::radStd(yawZeroed - mapYaw)) * kRadToDeg;
+        if (yawMismatchDeg > 20.0)
+        {
+            if (_yawSuspectSinceMs == 0)
+                _yawSuspectSinceMs = recvMs;
+            if (!_yawSuspect && (recvMs - _yawSuspectSinceMs) >= 1500)
+            {
+                _yawSuspect = true;
+                _yawSuspectLogMs = recvMs;
+                qWarning().noquote() << QStringLiteral(
+                    "[Rtk] 航向不可信：差分与里程计相差 %1° 已持续 %2s → 导航限速 0.50m/s"
+                    "（先查天线安装角是否松动/被撞偏、差分航向口径、里程计零漂）")
+                    .arg(yawMismatchDeg, 0, 'f', 1)
+                    .arg((recvMs - _yawSuspectSinceMs) / 1000.0, 0, 'f', 1);
+            }
+        }
+        else
+        {
+            _yawSuspectSinceMs = 0;
+            if (_yawSuspect && yawMismatchDeg < 10.0)
+            {
+                _yawSuspect = false;
+                qInfo().noquote() << QStringLiteral(
+                    "[Rtk] 航向恢复一致（相差 %1°）：速度限制解除")
+                    .arg(yawMismatchDeg, 0, 'f', 1);
+            }
+        }
+    }
 
     // 打印顺序：服务端原值(逆时针) → 修正后(顺时针·0=东·含偏置) → 里程计地图位姿 → 实际上报值
     // 上报值必须与差分原值同一点位（差分给 2,2 就报 2,2），对差≈0 即证明链路正确

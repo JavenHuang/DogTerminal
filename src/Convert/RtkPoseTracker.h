@@ -5,6 +5,8 @@
 #include <QString>
 #include <QtGlobal>
 
+#include <functional>
+
 #include "Control/RtkJumpGate.h"
 #include "Convert/RtkAnchor.h"
 #include "Convert/RtkFrameReader.h"
@@ -45,6 +47,20 @@ public:
 
     // 标定面板（可空）：[Rtk] Enabled=false 时仍会创建，用于显示"纯里程计基线"
     void setPanel(CalibPanel *panel) { _panel = panel; }
+
+    // ---- 两条外部判据（由 MainController 注入，本类不反向依赖它）----
+    // ① 基准可用：定位解固定 + 双天线定向有效。为 false 时，静止期"判接收机
+    //    重解、基准前移"和跳变门控的"3 帧放行"一律不许动基准 —— 单点解的
+    //    1~4m 误差被写进地图基准，就是 12-17 现场"每次停车跳 3~4m"的来源。
+    void setFixGate(std::function<bool()> fn)
+    {
+        _fixGate = std::move(fn);
+        _jump.setFixGate(_fixGate);
+    }
+    // ② 控制权在狗端（functionMode != sdk，遥控/被接管）：状态包的 vx/Δ 恒 0，
+    //    "狗没动"这个判据整体不成立，静止期分支必须停用，交给跳变门控按
+    //    "超门限就丢"处理（固定解下连续 3 帧才算真位移）。
+    void setDogControlGate(std::function<bool()> fn) { _dogCtrlGate = std::move(fn); }
 
     // 断流告警（只告警不干预；阈值 = max(配置值, 3 个实测平均周期)）
     void checkStale();
@@ -129,6 +145,9 @@ public:
     // =true 时只有"启动静止窗口"跑完、自动标定锁定后才为 true。
     // 参考建立/导航都必须等它，否则整张地图的航向会偏一个安装角。
     bool yawOffsetLatched() const;
+    // 航向不可信（差分与里程计绝对差 >20° 已持续 ≥1s）：导航侧据此限速 0.5m/s。
+    // 见 _yawSuspectSinceMs 处的说明。
+    bool yawSuspect() const { return _yawSuspect; }
     double yawOffsetDeg() const;   // 当前实际生效的偏置（自动标定值 或 ini 值）
     qint64 lastRecvMs() const { return _rtkRecvMs; }
     quint32 frames() const { return _rtkFrames; }
@@ -165,6 +184,10 @@ private:
     qint64 _staticLogMs = 0;          // 该日志节流
     bool   _staticRebasePending = false;  // 判"接收机重解"：位姿需保持不动地重锚
     bool   _lastMoving = true;        // 最近一帧的"狗在动"判据结果（诊断用）
+    std::function<bool()> _fixGate;       // 基准可用判据（未注入 = 可用）
+    std::function<bool()> _dogCtrlGate;   // 控制权在狗端判据（未注入 = 否）
+    bool   _remoteMode = false;       // 上一帧的"遥控模式"判定（边沿处打一条日志）
+    qint64 _staticDropLogMs = 0;      // "非固定解丢帧"日志节流
     qint64 _rtkStartMs = 0;
     qint64 _rtkLastInterMs = 0;
     qint64 _rtkMaxGapMs = 0;
@@ -185,6 +208,18 @@ private:
     double _rtkPrevMapYawRad = 0.0;
     qint64 _rtkPrevCheckMs = 0;
     qint64 _rtkDpsiWarnMs = 0;
+
+    // ---- 航向不可信判据（绝对差持续超限）· 2026-12-21 现场 ----
+    // Δψ 校核只看增量、且窗口在真转时跳过，管不到 17:49 那种"绝对航向脱开
+    // 半个直角、狗自己边转边走"的场面。这里对绝对差单独计时：
+    // |差分(扣零位) − 里程计地图 yaw| > 20° 持续 ≥1.5s → _yawSuspect，
+    // 由导航侧把现实速度压到 0.5m/s（Navigator::setYawSuspect）。
+    // 口径与 TRACK 日志那一列"差=…/Y°"完全相同（yawZeroed − mapYaw），
+    // 告警里的角度可以直接和现场日志对号。判据挂在 1Hz 打印节流之后，
+    // 实际按 ~1Hz 采样评估，1.5s 持久化 ≈ 连续 2 个样本。
+    qint64 _yawSuspectSinceMs = 0;
+    bool   _yawSuspect = false;
+    qint64 _yawSuspectLogMs = 0;   // 置位时刻（留作现场回溯用）
 
     // ---- 航向偏置自动标定（启动一次：靠"狗朝东摆放"这一物理前提）----
     bool   _yawOffAutoLatched = false;

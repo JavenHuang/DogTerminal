@@ -8,6 +8,7 @@
 #include "Report/ReportService.h"
 
 #include <QDataStream>
+#include <QByteArray>
 #include <QDateTime>
 #include <QIODevice>
 #include <QDebug>
@@ -28,10 +29,10 @@ ReportService::ReportService(const TerminalConfig &cfg, MqLink *&mq, MapTransfor
                              YawStabilizer &yaw, RtkPoseTracker &rtk,
                              DogProtocol::TerminalStatus &status, DogClientBase *&dog,
                              Navigator &navigator, bool &controlAcquired, bool &velCtrlActive,
-                             MotionState &state)
+                             MotionState &state, const bool &rtkFixed)
     : _cfg(cfg), _mq(mq), _map(map), _yaw(yaw), _rtk(rtk), _status(status),
       _dog(dog), _navigator(navigator), _controlAcquired(controlAcquired),
-      _velCtrlActive(velCtrlActive), _st(state)
+      _velCtrlActive(velCtrlActive), _st(state), _rtkFixed(rtkFixed)
 {
 }
 
@@ -63,6 +64,28 @@ void ReportService::publishState()
 
     DogProtocol::MessageHeader header(DogProtocol::MSG_STATE_REPORT, _cfg.terminalId);
     _mq->publish(routingKeyState(_cfg.terminalId), DogProtocol::packMessage(header, body));
+
+    // calibrated 翻转时打一条：现场一眼就能定位"哪一秒差分掉了 / 哪一秒回来的"，
+    // 不用在一堆 [NmeaF] 里数时间戳。只在翻转时打，10Hz 不会刷屏。
+    // 【2026-12-11】文案改成把两个条件分别打出来：原来一律写"差分已固定 + 地图参考已建立"，
+    // 实际是 参考建好但解掉了 / 解好但参考没建 也会翻 true/false，现场会误判是哪一条没到。
+    if (!_hasCalibLog || _calibLog != report.state.calibrated)
+    {
+        _hasCalibLog = true;
+        _calibLog = report.state.calibrated;
+        const QString whyText = QStringLiteral("定位解达标=%1 · 地图参考已建立=%2")
+                                    .arg(_rtkFixed ? QStringLiteral("是") : QStringLiteral("否"))
+                                    .arg(_map.isActive() ? QStringLiteral("是") : QStringLiteral("否"));
+        if (_calibLog)
+            qInfo().noquote() << QStringLiteral(
+                "[Report] calibrated=true（%1），服务端可按此下发任务").arg(whyText);
+        else
+            qWarning().noquote() << QStringLiteral(
+                "[Report] calibrated=false（%1），移动类任务会被拒绝").arg(whyText);
+    }
+
+    // 每次状态拍顺带尝试补发断链期暂存的任务反馈（10 Hz，链路一恢复最多 100ms 内发出）
+    flushPendingFeedback();
 }
 
 void ReportService::publishHeartbeat()
@@ -96,7 +119,55 @@ void ReportService::publishFeedback(quint32 taskId, DogProtocol::MoveResult resu
     out << fb;
 
     DogProtocol::MessageHeader header(DogProtocol::MSG_TASK_FEEDBACK, _cfg.terminalId);
-    _mq->publish(routingKeyFeedback(_cfg.terminalId), DogProtocol::packMessage(header, body));
+    const QByteArray packet = DogProtocol::packMessage(header, body);
+    if (!_mq->publish(routingKeyFeedback(_cfg.terminalId), packet))
+        stashPendingFeedback(taskId, packet);
+    else
+        dropPendingFeedbackFor(taskId);
+}
+
+void ReportService::stashPendingFeedback(quint32 taskId, const QByteArray &packet)
+{
+    // 只保留最后一条：任务终态必须且只发一次，队列里堆多条旧反馈反而会误导服务端
+    _fbPendingTaskId = taskId;
+    _fbPendingBody = packet;
+    _fbPendingMs = QDateTime::currentMSecsSinceEpoch();
+    _fbPending = true;
+    qWarning().noquote()
+        << QStringLiteral("[Report] 任务反馈未发出（MQ 未就绪），已暂存，链路恢复后补发");
+}
+
+void ReportService::dropPendingFeedbackFor(quint32 taskId)
+{
+    if (_fbPending && _fbPendingTaskId == taskId)
+    {
+        _fbPending = false;
+        _fbPendingBody.clear();
+    }
+}
+
+void ReportService::flushPendingFeedback()
+{
+    if (!_fbPending)
+        return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // 超过 60s 未送出：服务端手里的任务大概率已判超时/重排，再补一条迟到的
+    // ARRIVED 会让平台误判"已到点"，宁可不发，留日志追。
+    if (now - _fbPendingMs > 60000)
+    {
+        _fbPending = false;
+        _fbPendingBody.clear();
+        qWarning().noquote()
+            << QStringLiteral("[Report] 暂存的任务反馈超过 60s 未送出，丢弃（避免服务端按旧任务判到达）");
+        return;
+    }
+    if (!_mq->publish(routingKeyFeedback(_cfg.terminalId), _fbPendingBody))
+        return;   // 还没就绪，下一拍继续试
+    _fbPending = false;
+    _fbPendingBody.clear();
+    qInfo().noquote()
+        << QStringLiteral("[Report] 链路恢复，已补发暂存的任务反馈（延迟 %1ms）")
+               .arg(now - _fbPendingMs);
 }
 
 DogProtocol::DogState ReportService::buildDogState() const
@@ -105,8 +176,11 @@ DogProtocol::DogState ReportService::buildDogState() const
     st.dogConnected = _dog->isConnected();
     st.controlAcquired = _controlAcquired;
     st.status = _status;
-    // 地图坐标启用且已建立参考时上报地图坐标，否则上报原始局部坐标
-    st.calibrated = _map.isActive();
+    // 地图坐标启用且已建立参考时上报地图坐标，否则上报原始局部坐标。
+    // 【2026-12-10】calibrated 与"定位解固定"绑定：服务端只认 status=3 + calibrated=true
+    // 才下发任务，把它绑到固定解等于让服务端自己"看不见能动"的狗 —— 比终端回了
+    // REJECTED 再让服务端重试更省事，也避免"能连上但一发任务就被拒"的错觉。
+    st.calibrated = _map.isActive() && _rtkFixed;
 
     // ---------- 位姿无效时禁止发"全 0 占位" ----------
     // 两种情况会让下面的位姿填充块跑不到/填不出东西：
@@ -231,9 +305,13 @@ DogProtocol::DogState ReportService::buildDogState() const
     {
         st.x = rlon;
         st.y = rlat;
-        // 既然 x/y 是接收机经纬度，位姿就是差分真值：calibrated 置真，
-        // 服务端才敢按"差分坐标"判到达/画轨迹（与地图参考是否建好无关）。
-        st.calibrated = true;
+        // 差分帧新鲜只说明"有数据"，不说明"解好"：定位解仍可能是单点/浮点。
+        // calibrated 跟定位解走，解不达标时服务端不该按这份位置下发任务。
+        // 【2026-12-11】geo 分支原来只判固定解、丢掉"地图参考已建立"这一条：
+        // 参考没建起来时 calibrated 也可能是 true，而任务会被 [Map] 那道闸拒掉
+        // （日志"参考未建立时=拒绝任务"），服务端就看到"说能发、发下去被拒"。
+        // 现在三个分支统一：参考已建立 && 解达标，calibrated 才为 true。
+        st.calibrated = _map.isActive() && _rtkFixed;
         double ryaw = 0.0;
         if (_rtk.lastFix(nullptr, nullptr, nullptr, &ryaw))
             st.yaw = ryaw;
@@ -249,12 +327,16 @@ DogProtocol::DogState ReportService::buildDogState() const
     {
         st.x = _lastGeoLon;
         st.y = _lastGeoLat;
-        st.calibrated = true;
+        // 位置是冻结帧：解已经掉了就别让服务端继续任务（重发也只会在闸门被拒）
+        // 同上：解达标 且 参考已建立，两者缺一都不算可执行。
+        st.calibrated = _map.isActive() && _rtkFixed;
     }
-    else if (st.calibrated)
+    else if (_map.isActive())
     {
         // 本次会话一帧经纬度都还没收到，但地图参考已由差分建立：
         // 地图米制就是"相对 CenterLat/Lon 的东/南偏移"，可以直接反算出经纬度。
+        // 条件用 _map.isActive() 而不是 st.calibrated：后者现在跟固定解绑定，
+        // 掉解时仍需要把米制位姿换成经纬度发出去（否则服务端会收到 3.2 这种米数）。
         double lon = 0.0;
         double lat = 0.0;
         mapMetersToGeo(st.x, st.y, 0.0,
@@ -307,7 +389,11 @@ void ReportService::publishTaskResult(quint32 taskId, DogProtocol::MoveResult re
     out.setVersion(QDataStream::Qt_5_12);
     out << fb;
     DogProtocol::MessageHeader header(DogProtocol::MSG_TASK_FEEDBACK, _cfg.terminalId);
-    _mq->publish(routingKeyFeedback(_cfg.terminalId), DogProtocol::packMessage(header, body));
+    const QByteArray packet = DogProtocol::packMessage(header, body);
+    if (!_mq->publish(routingKeyFeedback(_cfg.terminalId), packet))
+        stashPendingFeedback(taskId, packet);
+    else
+        dropPendingFeedbackFor(taskId);
 
     update();
 }

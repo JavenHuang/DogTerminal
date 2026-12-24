@@ -114,6 +114,8 @@ void MqLink::stop()
     _exchange = nullptr;
     _queue = nullptr;
     _consuming = false;
+    _pending.clear();
+    _pendingMime.clear();
     if (_ready)
     {
         _ready = false;
@@ -121,30 +123,56 @@ void MqLink::stop()
     }
 }
 
-void MqLink::publish(const QString &routingKey, const QByteArray &payload, const QString &mimeType)
+bool MqLink::publish(const QString &routingKey, const QByteArray &payload, const QString &mimeType)
 {
     if (!_ready || !_exchange)
     {
+        // 未就绪时按路由键留一条最新的，链路就绪后补发（flushPending）。
+        // 高频报文（状态 10Hz / RTCM）下一拍就会覆盖，不需要真队列；
+        // 低频的"标定面板、任务终态"因此不会在启动握手那 100ms 里丢掉。
+        _pending.insert(routingKey, payload);
+        _pendingMime.insert(routingKey, mimeType);
         // MQ 未就绪时静默丢包在现场很难查（服务器显示"已下发"、狗没动、日志无痕）。
-        // 行为不变（不排队），但每 5s 报一次，并区分"没连上"和"连上了但收发通道没建好"。
+        // 本层只报一次（5s 限流），把"发没发出去"通过返回值交给调用方。
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
         if (now - _dropReportMs >= 5000)
         {
             _dropReportMs = now;
             qWarning().noquote()
-                << QStringLiteral("[Link] MQ 未就绪，丢弃下发 %1（%2，%3 字节）：%4")
+                << QStringLiteral("[Link] MQ 未就绪，暂存下发 %1（%2，%3 字节）：%4")
                        .arg(routingKey)
                        .arg(_ready ? QStringLiteral("通道未建立") : QStringLiteral("连接未就绪"))
                        .arg(payload.size())
                        .arg(_ready ? QStringLiteral("等 exchange/queue 建立完再发")
-                                   : QStringLiteral("查 Host/Port/账号或网络"));
+                                   : QStringLiteral("链路就绪后会自动补发一次，持续如此再查 Host/Port"));
         }
-        return;
+        return false;
     }
     // 必须显式指定 mimeType 以命中 QByteArray 重载：
     // 两参数调用会因 QByteArray→QString 隐式转换命中 QString 重载，
     // 二进制负载被当作文本处理（QDataStream 头部的 0x00 字节导致截断）
     _exchange->publish(payload, routingKey, mimeType);
+    return true;
+}
+
+void MqLink::flushPending()
+{
+    if (!_ready || !_exchange || _pending.isEmpty())
+        return;
+    const QHash<QString, QByteArray> pend = _pending;
+    const QHash<QString, QString> mimes = _pendingMime;
+    _pending.clear();
+    _pendingMime.clear();
+    for (auto it = pend.constBegin(); it != pend.constEnd(); ++it)
+    {
+        QString mt = mimes.value(it.key());
+        if (mt.isEmpty())
+            mt = QStringLiteral("application/octet-stream");
+        _exchange->publish(it.value(), it.key(), mt);
+    }
+    if (!pend.isEmpty())
+        qInfo().noquote() << QStringLiteral("[MqLink] 补发未就绪期间暂存的报文 %1 类（每类只留最新一条）")
+                                 .arg(pend.size());
 }
 
 void MqLink::subscribe(const QString &bindingKey)
@@ -225,6 +253,8 @@ void MqLink::onQueueBound()
         QStringList keys = QStringList() << _bindingKey << _extraKeys;
         qInfo() << "[MqLink] 链路就绪，绑定路由键:" << keys.join(QStringLiteral(" / "));
         emit connected();
+        // 先发信号（调用方可能在 connected 里立刻发首帧），再补发握手期间攒下的
+        flushPending();
     }
 }
 
@@ -252,6 +282,9 @@ void MqLink::onDisconnected()
         _ready = false;
         emit disconnected();
     }
+    // 断连时丢弃暂存：隔了几分钟的"旧任务终态/旧面板"补发出去只会误导服务端
+    _pending.clear();
+    _pendingMime.clear();
     if (_connectRequested)
     {
         qWarning() << QStringLiteral("[MqLink] 连接断开，%1ms后重建客户端并重试").arg(_retryMs);

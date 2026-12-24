@@ -51,7 +51,7 @@ Navigator::Navigator(QObject *parent)
     , _targetY(0)
     , _maxSpeed(0)
     , _arriveRadius(0)
-    , _arriveStopRadius(0.15)
+    , _arriveStopRadius(0.30)
     , _approachMs(0)
     , _timeoutMs(0)
     , _startMs(0)
@@ -408,7 +408,19 @@ void Navigator::beginLeg(double localX, double localY, double yaw)
     _legMinDist = 1e9;      // 新段：最近距离（过点判定用）
     _legSlip = 0.0;         // 新段：侧滑角从零开始估
     _trkRefMs = 0;          // 新段：轨迹方向采样基准重置
+    _legCourseValid = false;   // 新段：航迹角重新采样（上一段的不能带过来）
+    _legCourseMs = 0;
+    _simpleTrOut = 0.0;        // 新段：直行舵量斜坡从零开始
     _legPassFixN = 0;
+    // 【2026-12-21 19:00 现场 · 本段"离目标过远"门限必须按段重算】
+    // 原来这两个只在 startPath 清一次：5 点路径里 _startDist 一直停在
+    // "第 1 段起点到第 1 点的 1.29m"，门限被算成 3.87m。第 2 段一换点
+    // dist 就跳成 10.9m（本来是正常的段长），2s 后必然误判"偏离目标过远"。
+    // 每段进入时清零，让下面的门限按"本段起点距离"来定。
+    _startDist = 0.0;
+    _escapeSinceMs = 0;
+    _latGuardSinceMs = 0;   // 横距硬门：新段重新给 3 次纠偏配额
+    _latGuardFixN = 0;
     _arriveHoldMs = 0;      // 新段：到点停稳计时
     _approachMs = 0;        // 新段：到位逼近计时从零开始
     _yawHistCount = 0;      // 新段：差分航向转速的样本窗口从零开始（防止跨段拿旧样本）
@@ -646,6 +658,25 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
                 const double b = radStd(trackYaw - _legCtlYaw);
                 if (std::fabs(b) < (35.0 * PI / 180.0))
                     _legSlip += (b - _legSlip) * 0.25;
+                // 【2026-12-22 现场】把同一段位移的"航迹角"单独存下来。
+                // 它和体轴航向的差就是上面那个 β；但 β 再补回去也补不准 ——
+                // 因为 β 是拿"已经滞后 0.7s 的 _legCtlYaw"当参照算的，
+                // 步态摆动在 0.35m 窗口内的相位差全部混进 β（日志 β 在 -3~+13° 乱跳）。
+                // 直接用航迹角做反馈就没有这个问题：机身怎么摆都不影响它。
+                // 【2026-12-23 17:32 现场 · 单样本不能当反馈量】
+                // 0.35m 一采 @1.35m/s = 0.26s，而机身行走时 ±30°/s、以步态频率摆，
+                // 蛇形波长只有 ~1m —— 0.35m 窗口正好落在摆动内部，算出的航迹角
+                // 本身就有 ±18° 的假波动（同日 [Nmea] 行进校核：1.3m 尺度只 ±5°）。
+                // 12-22 把这 ±18° 直接灌进闭环，[LegS] 航向偏差 P90 从 16.6° 涨到 20.7°、
+                // 20% 的拍子舵量贴顶 0.299 —— 控制器在追自己的摆动。
+                // 改成 α=0.25 环回 EMA：等效窗口 ≈1.4m、滞后 ≈0.5s（长过一个步态周期），
+                // 噪声降到 ±5°，真实航向偏差照样跟得上（腿长 2~12m，0.5s 只走 0.7m）。
+                if (!_legCourseValid)
+                    _legCourse = trackYaw;
+                else
+                    _legCourse = radStd(_legCourse + radStd(trackYaw - _legCourse) * 0.25);
+                _legCourseMs = now;
+                _legCourseValid = true;
             }
             _trkRefX = localX;
             _trkRefY = localY;
@@ -654,7 +685,24 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         _legSlip = clamp(_legSlip, -25.0 * PI / 180.0, 25.0 * PI / 180.0);
     }
 
-    const double err = radStd(_legHeading + cteBias - _legSlip - ctlYaw);   // >0 = 需要右转
+    // ============================================================
+    // 【直行反馈量 · 2026-12-22 现场】
+    // 旧：err = 段方向 + 横距偏置 − β − 体轴航向(LPF 0.7s)。
+    //     体轴航向测的就是步态摆动：这跑 [LegS] 里 turn 打到 0.30 上限的占 21%，
+    //     而 |turn|=0.0 那 156 拍实测 gyro 范围仍是 [-51,+37]°/s —— 舵量再压也不
+    //     会让它更"直"，因为机身自己在摆。控制器每秒追一次，狗看起来就左扭右扭。
+    //     同一条日志的 `行进校核`（0.35m 位移尺度）却只有 -0.4~-9.7°：真实走向是稳的。
+    // 新：直行段直接用航迹角做反馈，机身摆动不进控制环；β 也就不需要了。
+    //     对准段（_legNeedAlign）仍用体轴航向 —— 原地转的时候没有位移，没有航迹角。
+    //     航迹角样本超过 1.2s 没更新（慢速/停住）自动退回旧口径。
+    // ============================================================
+    const bool courseFb = _params.straightUseCourse
+                          && _legCourseValid
+                          && !_legNeedAlign
+                          && ((now - _legCourseMs) <= 1200);
+    const double hdgFb = courseFb ? _legCourse : ctlYaw;
+    const double err = radStd(_legHeading + cteBias
+                              - (courseFb ? 0.0 : _legSlip) - hdgFb);   // >0 = 需要右转
     // 纯段方向的偏差：只用来判"是不是真的跑歪了要停车重转"。
     // 用带偏置/带前瞻的 err 判会被顶过门限，反而变成没必要的停车。
     const double errBody = radStd(_legHeading - _legCtlYaw);
@@ -669,6 +717,13 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
             _simpleAlignBeginMs = now;   // 累计止损用的起点（不被超时重置）
             _simpleAlignLogged = false;
             _simpleKickMs = 0;
+            _simpleAlignAccumRad = 0.0;  // 本次对准的累计转角（硬止损用）
+            // 对准起点位姿：对准"应该原地转"，结束时报一次真实平移量。
+            // 12-17 现场那次是 1.02m（0.25m/s 起转量 × 8s），现场只有这个数
+            // 才能判断"转身画圈"是参数问题还是腿足侧移。
+            _alignStartX = localX;
+            _alignStartY = localY;
+            _alignStartValid = true;
         }
         if (!_simpleAlignLogged)
         {
@@ -713,7 +768,7 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         const bool stuckStart = (aerr > (10.0 * PI / 180.0))
                                 && (std::fabs(_simpleRateF) < (3.0 * PI / 180.0))
                                 && ((now - _simpleAlignMs) > 1000)
-                                && ((now - _simpleAlignMs) < 12000);  // 只管前 12s，之后交给 20s 硬止损
+                                && ((now - _simpleAlignMs) < 6000);  // 只管前 6s，之后交给 20s 硬止损
         if (stuckStart)
         {
             want = qMax(want, 0.45);
@@ -733,16 +788,42 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         // 原地掉头 196°，横向画出去 1.4m —— 用户看到的"转身不是原地转"，
         // 以及"冲出终点 2m"（下一个任务一来就先走 1.5~2m 再转），都是它。
         // 降到 0.06m/s：r = v/ω = 0.06/0.35 ≈ 0.17m，视觉上就是原地转。
-        // 只有确实转不动（stuckStart）才临时抬到 0.25m/s 破腿足死区。
+        // 只有确实转不动（stuckStart）才临时抬到 0.15m/s 破腿足死区。
         // 注意：不能直接给 0 —— 这台固件 forward=0 时给舵不转（此前实测证伪）。
+        // 【2026-12-17 现场】抬到 0.25 且管 12s 时，转 158° 用了 8s、期间真实
+        // 平移 1.02m（差分实测 地图(0.55,-2.38)→(-0.26,-3.00)），起步横距直接
+        // -0.59m。破死区只要"能起步"，0.15 就够：同样 6s 的窗口把最坏位移
+        // 从 3.0m 压到 0.9m，转起来（>3°/s）后立刻掉回 0.06。
         // ============================================================
-        vDes = stuckStart ? 0.25 : 0.06;
+        vDes = stuckStart ? 0.15 : 0.06;
+        // ============================================================
+        // 【转正画弧硬上限 · 2026-12-22 现场】
+        // 这跑 51 次转正，位移和转角几乎成正比：±45° 平移 0.24~0.48m，
+        // 125~135° 平移 0.70~0.94m —— 折成速度就是恒定 ~0.20m/s，正好是
+        // "起转前进 0.15m/s × (反复转不动被踢的那几秒) + 0.06m/s 常驻"。
+        // 也就是说不是原地转，是"边走边画弧"：每换一个点，狗先偏出去 0.8m，
+        // 直行段再拿横距去追（这就是"走不直/到不了点"的另一半来源）。
+        // 这里用实测量（对准起点到当前位姿）卡死：超过 alignMaxDriftM(0.35m)
+        // 就只保留最小维持量 0.06（不能给 0：固件 forward=0 时给舵不转），
+        // 转向照旧，绝对不再往上加。
+        // ============================================================
+        if (_alignStartValid)
+        {
+            const double driftNow = std::hypot(localX - _alignStartX, localY - _alignStartY);
+            if (driftNow > _params.alignMaxDriftM)
+                vDes = 0.06;
+        }
         // 快到位且还在同向转：先给反向刹车，别让 1Hz 的陀螺残值把狗带过头
         if (!stuckStart && aerr < (8.0 * PI / 180.0)
             && std::fabs(_simpleRateF) > (6.0 * PI / 180.0)
             && ((err > 0.0) == (_simpleRateF < 0.0)))
             tr = (_simpleRateF > 0.0) ? -0.15 : 0.15;
         turnRate = tr;
+
+        // 【2026-12-11】累计转角 = |实际转速| × 本拍时间。对准时如果已经转掉
+        // 200°，说明不是在收敛而是在绕圈（19:08 现场就是绕目标连转多圈，
+        // 15s 超时后重新计时继续转）。到这里直接放行交回直行，别再烧时间。
+        _simpleAlignAccumRad += std::fabs(_simpleRateF) * dtS;
 
         const bool inTol = aerr <= (3.0 * PI / 180.0);
         const bool calm = std::fabs(_simpleRateF) <= (8.0 * PI / 180.0);
@@ -756,7 +837,8 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         const bool closeEnough = aerr <= (6.0 * PI / 180.0)
                                  && std::fabs(_simpleRateF) <= (4.0 * PI / 180.0);
         const bool forceGo = timeout && (std::fabs(err) <= (10.0 * PI / 180.0));
-        if ((_simpleAlignOkN >= 2) || closeEnough || forceGo)
+        const bool spinOut = _simpleAlignAccumRad > (200.0 * PI / 180.0);
+        if ((_simpleAlignOkN >= 2) || closeEnough || forceGo || spinOut)
         {
             _legNeedAlign = false;
             _phase = Phase_Move;
@@ -770,8 +852,21 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
                 .arg(_pathIdx + 1)
                 .arg(err * kRad2Deg, 0, 'f', 1)
                 .arg((now - _simpleAlignMs) / 1000.0, 0, 'f', 1)
-                .arg(forceGo ? QStringLiteral("（超时放行）") : QString());
+                .arg(spinOut ? QStringLiteral("（累计已转 %1° 仍未对准，放行直行）")
+                                  .arg(_simpleAlignAccumRad * kRad2Deg, 0, 'f', 0)
+                             : (forceGo ? QStringLiteral("（超时放行）") : QString()));
             _simpleAlignMs = 0;
+            _simpleAlignAccumRad = 0.0;
+            if (_alignStartValid)
+            {
+                const double drift = std::hypot(localX - _alignStartX, localY - _alignStartY);
+                if (drift >= 0.10)
+                    qWarning().noquote() << QStringLiteral(
+                        "[LegS] 段%1 对准期间平移 %2m（对准本应原地转；>0.3m 先查起转前进量与"
+                        "腿足侧移，横距由直行段修正吸收）")
+                        .arg(_pathIdx + 1).arg(drift, 0, 'f', 2);
+            }
+            _alignStartValid = false;
         }
         else if (timeout)
         {
@@ -814,16 +909,25 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     // 【12-04 17:28 校准】到点残差实测 0.195~0.399m（都在半径内、没有过冲），
     // 说明这条曲线偏保守：a 从 1.0 提到 1.5，1.5m 内才明显收油，
     // 10m 段省掉约 1s。若出现冲过终点，先把它调回 1.0。
-    // 多段路径按"到终点"的距离收油（同 distJudge 的口径），不在中间点停车。
-    // ============================================================
-    double v = _maxSpeed;
-    {
+        // 多段路径按"到终点"的距离收油（同 distJudge 的口径），不在中间点停车。
+        // 【2026-12-22 17:47 现场 · a 1.5 → 0.9】末段只有 0.81m 时，原曲线还允许
+        // 1.2m/s（d=0.51 → √(2·1.5·0.51)=1.24），而实测速度是 1.44m/s（见 FullStickMps），
+        // 0.30m 到达半径根本进不去 —— 17:47:34 就是"掠过末点：最近 0.63m"收场。
+        // a=0.9：同样 0.81m 处只给 0.96m/s，1.2m 处 1.34 → 更早收油，末段不再冲过去。
+        // ============================================================
+        double v = _maxSpeed;
         double dToEnd = dist;
-        if (_pathMode && !_path.isEmpty())
-            dToEnd = std::hypot(_path.last().x() - localX, _path.last().y() - localY);
-        const double d = qMax(0.0, dToEnd - 0.30);
-        v = qMin(_maxSpeed, std::sqrt(2.0 * 1.5 * d));
-        if (dToEnd < 0.30)
+        {
+            if (_pathMode && !_path.isEmpty())
+                dToEnd = std::hypot(_path.last().x() - localX, _path.last().y() - localY);
+        // 【2026-12-11 现场】收油零点原来硬编码 0.30m，而补段任务的到达半径是 0.10m：
+        // 于是狗在 0.30~0.43m 区间仍按 √(2ad) 给 0.6m/s，配上 60° 航向偏差就是
+        // 半径 0.7m 的圈 —— 绕着目标转，永远进不了 0.10m（19:08:25 那 30 秒）。
+        // 现在零点跟着本段自己的到达半径走：进半径之前一定先把速度收到 0。
+        const double stopM = qMax(0.05, _arriveRadius);
+        const double d = qMax(0.0, dToEnd - stopM);
+        v = qMin(_maxSpeed, std::sqrt(2.0 * 0.9 * d));
+        if (dToEnd < stopM)
             v = 0.0;
     }
 
@@ -877,11 +981,31 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     if (aerr < (6.0 * PI / 180.0))
         want = qMin(want, 0.10);            // 小偏差只轻修，别把噪声换成舵量
     double tr = (err >= 0.0) ? want : -want;
-    tr -= 0.30 * _simpleRateF;              // 同一个阻尼：压掉左右摆
+    // 【2026-12-22】阻尼项：用航迹角反馈时，_simpleRateF（体轴转速）里 90% 是
+    // 步态摆动，再按 0.30 减下去等于又把摆动灌回舵量，所以降到 0.10 只压真实转动。
+    tr -= (courseFb ? 0.10 : 0.30) * _simpleRateF;   // 压掉左右摆
     tr = clamp(tr, -_params.moveTurnCapRad * 1.15, _params.moveTurnCapRad * 1.15);
     // 死区 3°：航向真值 1Hz、步态摆动 ±6°，再往下修就是在追噪声
     if (aerr < (3.0 * PI / 180.0))
         tr = 0.0;
+
+    // ============================================================
+    // 【2026-12-23 17:32 现场 · 直行舵量斜坡】上面 want 曲线在 3° 小偏差处
+    // 就有 0.125 的舵量（√(2·0.15·θ)），是"刹车曲线"的固有高增益。
+    // 只要反馈量还剩一点步态摆动，这条高增益就会把舵量在 ±0.1~0.26 之间
+    // 每秒甩一次，机身看着就是"左扭右扭、越修越扭"——舵量不能比摆动更快。
+    // 这里给直行舵加 0.012/帧（20Hz → 0.24/s）的斜坡：打满 0.26 要 1.1s，
+    // 慢过步态周期，摆动进不了舵量。对准段（上面 _legNeedAlign 分支）不受影响，
+    // 原地转正照样满舵。
+    // ============================================================
+    {
+        const double slewStep = 0.012;
+        if (tr > _simpleTrOut + slewStep)
+            tr = _simpleTrOut + slewStep;
+        else if (tr < _simpleTrOut - slewStep)
+            tr = _simpleTrOut - slewStep;
+        _simpleTrOut = tr;
+    }
 
     // 【停车重转判据 2026-12-04】门限由 Nav/MoveTurnStopDeg 决定（默认 35°），
     // 且要求连续 3 拍都在门限外、距上次转正完成已过 4s 才允许停。
@@ -902,6 +1026,7 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
         _simpleErrBigN = 0;
         vDes = 0.0;
         turnRate = 0.0;
+        _simpleTrOut = 0.0;     // 停车了：斜坡归零，重启后从零爬
         qWarning().noquote() << QStringLiteral(
             "[LegS] 航向偏差 %1° 连续 3 拍 > %2°：停车转正（不走弧线）")
             .arg(errBody * kRad2Deg, 0, 'f', 1)
@@ -911,6 +1036,13 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     if (std::fabs(errBody) > (15.0 * PI / 180.0))
         v = qMin(v, qMax(0.30, _params.cornerSlowMps));   // 大偏差：限速边走边收
 
+    // 【2026-12-11 现场】离目标 0.6m 内、航向还差 20° 以上时只准小步走。
+    // 原来这一段仍给 0.6m/s + 满舵，半径 = v/ω ≈ 0.7m，就是"快到目标点原地转好几圈"
+    // （19:08:25.872 实测 vx=0.64、yawRate=-40.6°/s）。0.12m/s 配 0.85rad/s，
+    // 半径≈0.14m，一次就能进 0.18m 的补段半径。
+    if ((dToEnd < 0.60) && (aerr > (20.0 * PI / 180.0)))
+        v = qMin(v, 0.12);
+
     vDes = qMax(0.0, v);
     turnRate = tr;
 
@@ -919,7 +1051,7 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
     {
         _simpleLogMs = now;
         qInfo().noquote() << QStringLiteral(
-            "[LegS] 段%1/%2 段方向%3° 航向偏差%4° 横距%5m 剩余%6m vDes=%7 turn=%8 gyro=%9°/s β=%10°")
+            "[LegS] 段%1/%2 段方向%3° 航向偏差%4° 横距%5m 剩余%6m vDes=%7 turn=%8 gyro=%9°/s β=%10° fb=%11 航迹角=%12°")
             .arg(_pathIdx + 1).arg(_path.size())
             .arg(_legHeading * kRad2Deg, 0, 'f', 1)
             .arg(err * kRad2Deg, 0, 'f', 1)
@@ -928,7 +1060,9 @@ void Navigator::updateLegSimple(double localX, double localY, double yaw, double
             .arg(vDes, 0, 'f', 2)
             .arg(turnRate, 0, 'f', 3)
             .arg(_simpleRateF * kRad2Deg, 0, 'f', 1)
-            .arg(_legSlip * kRad2Deg, 0, 'f', 1);
+            .arg(_legSlip * kRad2Deg, 0, 'f', 1)
+            .arg(courseFb ? QStringLiteral("C") : QStringLiteral("B"))
+            .arg(_legCourseValid ? _legCourse * kRad2Deg : 0.0, 0, 'f', 1);
     }
 }
 
@@ -1310,15 +1444,21 @@ void Navigator::start(quint32 taskId, double localX, double localY,
     if (_maxSpeed <= 0.0)
         _maxSpeed = 1.0;
     _arriveRadius = (arriveRadius > 0.0) ? arriveRadius : _params.arriveRadiusDefault;
-    // 真正"停车并上报"的半径：进 0.40 只收油，继续贴到 0.15 才算到（复核补段给的是
-    // 0.10，取更小者）。不留 0.4m 的落点，服务端才认可"到位"。
-    _arriveStopRadius = qMin(_arriveRadius, 0.15);
+    // 【到即停 · 2026-12-10】停车半径 = 到达半径，不再向 0.15m 贴点。
+    // 依据：服务端判点口径是 1m（日志"按 1m 判点"），终端把服务端值钳到
+    // Nav/ArriveRadiusMax(0.30) 后，在 0.30m 处停车、静稳后上报，实际落点
+    // 0.33~0.40m，仍满足"末点到点误差 ≤0.40m"的验收口径，余量还有 0.6m。
+    // 省掉的是原来 0.40→0.15 那段 0.12m/s 的 creep 贴点，每段约 1.5~2s；
+    // 同时也让"逼近环"分支（arriveStopRadius < arriveRadius 才进）不再触发，
+    // 那条分支正是 12-09 现场卡 47s 的地方，现在正常任务根本走不到。
+    _arriveStopRadius = _arriveRadius;
     _approachMs = 0;
     _timeoutMs = timeoutMs;
     _startMs = QDateTime::currentMSecsSinceEpoch();
     _remainingDist = 0;
     _startDist = 0.0;
     _escapeSinceMs = 0;
+    _lastWasRotate = false;     // 位置任务：到点复核要按目标点算残差（startPath 也走这里）
     _softArrivedReported = false;
     // 新任务不许继承上一段的接近速度/前瞻量：跨任务时 dist 会突然变大，
     // 残留的 _closeV 会算出一个假前瞻，让新任务一开局就判到点。
@@ -1347,6 +1487,24 @@ void Navigator::start(quint32 taskId, double localX, double localY,
     _navYawLastMs = 0;
     _stuckSinceMs = 0;
     _stuckAlign = false;
+    // ============================================================
+    // 【补段 0ms 自灭 · 2026-12-09 现场】到点复核补段走的也是 start()：上一段的
+    // _legInit 还是 true，第一拍跳过 beginLeg，直接拿上一段的 _legMinDist（0.76m）
+    // 和新距离（1.46m）比，"掠过末点"判据当场命中 → 补段一步没走就硬结束，
+    // 两次配额 200ms 烧光、上报失败，服务端停车重排白等 10s。
+    // 这里把段状态复位成"未进段"，下一拍由 beginLeg 用当前位姿重新锁段。
+    // ============================================================
+    _legInit = false;
+    _legMinDist = 1e9;
+    _legPassFixN = 0;
+    _latGuardSinceMs = 0;   // 横距硬门：新任务重新计数
+    _latGuardFixN = 0;
+    _legNeedAlign = _params.pathLegMode;
+    _legAlignMs = 0;
+    _legAlignLogged = false;
+    _legCtlYawValid = false;
+    _arriveHoldMs = 0;
+    _arriveQuietMs = 0;
     _phase = Phase_Align;  // 先对准
     _alignStartLogged = false;
     _alignDoneLogged = false;
@@ -1396,6 +1554,11 @@ void Navigator::startRotate(quint32 taskId, double currentYaw, double angleRad,
     _timeoutMs = timeoutMs;
     _startMs = QDateTime::currentMSecsSinceEpoch();
     _remainingDist = 0.0;
+    // 纯旋转不改 _targetX/_targetY（还是上一段路径的末点）。
+    // 打上标记，让 MainController 的到点复核跳过位置残差：
+    // 12-21 18:58 task2150159655 旋转 1.62° 到位，却被拿残留末点算出
+    // 7.22m 残差，报成 MR_FAILED。
+    _lastWasRotate = true;
     _vDesPrev = 0.0;
     _lastUpdateMs = 0;
     _lastFwdJoy = 0.0;
@@ -1584,14 +1747,43 @@ void Navigator::updateRotation(double localYaw, double yawRate, qint64 now)
 
 void Navigator::cancel()
 {
+    abortWithReason(QStringLiteral("任务被取消"));
+}
+
+void Navigator::abortWithReason(const QString &reason)
+{
     if (_phase == Phase_Idle)
         return;
-    finishHard(DogProtocol::MR_FAILED, QStringLiteral("任务被取消"));
+    finishHard(DogProtocol::MR_FAILED, reason);
 }
 
 QVector<QPointF> Navigator::getPath()
 {
     return _path;
+}
+
+// ============================================================
+// 【航向不可信 → 限速】由 RtkPoseTracker 的持续航向不一致判据驱动。
+// 只在边沿打日志（每 1s 一次的判据那边已经限流，这里再限一道避免刷屏）。
+// 12-21 17:49 现场：09.73s 差分与里程计航向就差 37.2°，当时只有一句 W，
+// 没有任何动作；狗随后 2 秒偏出 2.7m 撞障碍。这里把"航向对不上"变成动作。
+// ============================================================
+void Navigator::setYawSuspect(bool on)
+{
+    if (_yawSuspect == on)
+        return;
+    _yawSuspect = on;
+    if (on)
+    {
+        qWarning().noquote() << QStringLiteral(
+            "[Nav] 航向不可信（差分/里程计持续不一致）：现实速度压到 0.50m/s，"
+            "转向照旧；恢复后自动放行");
+    }
+    else
+    {
+        qInfo().noquote() << QStringLiteral(
+            "[Nav] 航向恢复一致：速度限制解除");
+    }
 }
 
 // ============================================================
@@ -2231,6 +2423,129 @@ void Navigator::update(double localX, double localY, double localYaw,
     }
 
     // ============================================================
+    // 【横距硬门 · 2026-12-21 17:49 task5 现场（撞障碍物）】
+    // 那次 15.97m 长段：对准完起步横距 0.65m，直行 2 秒内横距 0.65→1.10
+    // →2.50→2.71m，狗斜着跑出去撞上障碍物（vx 1.49 被硬挡到 0，pitch -19.9°）。
+    // 为什么原来拦不住：SimpleLeg 只把横距折成 ≤12° 的航向偏置，
+    // 2.50m/14.4m = 10.6° 连限幅都没到，等于"横距再大也不管"；
+    // 越过末点的判据只看沿段方向，横着跑完全没有出口。
+    // 现在：剩余 >2m（短段贴点不算）且横距超限 → 零遥控停车，以当前位姿→
+    // 末点重起一段原地转正再走。每段最多纠 3 次，防来回打转。
+    // 门限分两档，因为 17:49 那次横距从 1.5m 涨到撞墙只有 ~0.6s：
+    //   横距 >2.00m → 当拍立即停车（不设驻留，1.49m/s 时 0.6s 就是 0.9m）；
+    //   1.50~2.00m → 驻留 500ms（滤掉单帧野值，横距 0.65→1.10 那种正常收敛不算）。
+    // ============================================================
+    {
+        double latGate = -1.0;
+        double lenGate = 0.0;
+        if (_params.steeringMode == Steering_SimpleLeg && _pathMode && _legInit)
+        {
+            const double sxG = _targetX - _legStartX;
+            const double syG = _targetY - _legStartY;
+            const double lenG = std::hypot(sxG, syG);
+            lenGate = lenG;
+            if (lenG > 0.60)
+            {
+                latGate = std::fabs(((localX - _legStartX) * (-syG)
+                                     + (localY - _legStartY) * sxG) / lenG);
+            }
+        }
+        // 【2026-12-21 19:27 现场 · task17 第 2 段差点撞上掩体】
+        // 固定 1.50m 门限对短段太松：那段只有 3.00m 长，横距 0.84m 已经是段长的
+        // 28%，狗却还在 1.2m/s 上跑，等横距涨到 1.5m 早撞上了（3m 段上横距
+        // 1.5m 意味着几乎横着走）。改成按段长比例取门限：
+        //   软门 = min(1.50, max(0.60, 0.25×段长)) → 3.0m 段给 0.75m、
+        //          10.7m 长段仍是 1.50m（长段上 1.5m 才是真跑飞）
+        //   硬门（当拍停车）保持 2.00m 绝对量不变
+        const double latSoft = (lenGate > 0.60)
+                               ? qMin(1.50, qMax(0.60, 0.25 * lenGate)) : 1.50;
+        const bool latBad = (latGate > latSoft) && (dist > 2.00)
+                            && (_phase == Phase_Move)   // 对准中横距本来就会变，不判
+                            && (_latGuardFixN < 3);
+        if (latBad)
+        {
+            const qint64 latDwellMs = (latGate > 2.00) ? 0 : 500;
+            if (_latGuardSinceMs == 0)
+            {
+                _latGuardSinceMs = now;
+            }
+            if ((now - _latGuardSinceMs) >= latDwellMs)
+            {
+                ++_latGuardFixN;
+                _latGuardSinceMs = 0;
+                _legStartX = localX;
+                _legStartY = localY;
+                _legHeading = std::atan2(_targetY - localY, _targetX - localX);
+                _legNeedAlign = true;
+                _simpleAlignMs = 0;
+                _simpleAlignBeginMs = 0;
+                _simpleAlignLogged = false;
+                _simpleAlignOkN = 0;
+                _simpleErrBigN = 0;
+                _legCtlYawValid = false;
+                _phase = Phase_Align;
+                emit remoteCommand(0.0, 0.0);
+                _lastFwdJoy = 0.0;
+                qWarning().noquote() << QStringLiteral(
+                    "[LegS] 横距超限 %1m（剩余 %2m）：停车重起对准（本段第 %3 次）")
+                    .arg(latGate, 0, 'f', 2).arg(dist, 0, 'f', 2).arg(_latGuardFixN);
+                return;
+            }
+        }
+        else
+        {
+            _latGuardSinceMs = 0;
+        }
+    }
+
+    // ============================================================
+    // 【纠偏配额用完还横着跑 → 直接停车上报失败 · 2026-12-21 现场同源】
+    // 横距硬门每段只给 3 次纠偏。3 次之后仍然横着跑（>2.00m 持续 2s），
+    // 说明这条段线已经收敛不回来了（多半是航向不可信或障碍物挡在段线上）。
+    // 这时唯一安全的动作是停在原地并报失败，绝不带着 2m+ 横距继续走 ——
+    // 17:49 那次就是"没有任何出口"，一路斜着 2.71m 撞上去。
+    // 与"偏离目标过远"共用同一套失败冷却，挡住服务端 1s 内重发同一末点。
+    // ============================================================
+    if (_params.steeringMode == Steering_SimpleLeg && _pathMode && _legInit
+        && _phase == Phase_Move && _latGuardFixN >= 3 && dist > 2.00)
+    {
+        double latNow = -1.0;
+        const double sxQ = _targetX - _legStartX;
+        const double syQ = _targetY - _legStartY;
+        const double lenQ = std::hypot(sxQ, syQ);
+        if (lenQ > 0.60)
+        {
+            latNow = std::fabs(((localX - _legStartX) * (-syQ)
+                                + (localY - _legStartY) * sxQ) / lenQ);
+        }
+        if (latNow > 2.00)
+        {
+            if (_latGuardSinceMs == 0)
+            {
+                _latGuardSinceMs = now;
+            }
+            else if ((now - _latGuardSinceMs) >= 2000)
+            {
+                _abortMs = now;
+                _abortGoal = _path.isEmpty() ? QPointF(_targetX, _targetY) : _path.last();
+                emit remoteCommand(0.0, 0.0);
+                _lastFwdJoy = 0.0;
+                qWarning().noquote() << QStringLiteral(
+                    "[LegS] 横距 %1m 超 2m 且已纠偏 %2 次：停车上报失败（防跑飞/防撞）")
+                    .arg(latNow, 0, 'f', 2).arg(_latGuardFixN);
+                finishHard(DogProtocol::MR_FAILED,
+                           QStringLiteral("横距 %1m 超 2m 且已纠偏 %2 次，停车")
+                               .arg(latNow, 0, 'f', 2).arg(_latGuardFixN));
+                return;
+            }
+        }
+        else
+        {
+            _latGuardSinceMs = 0;
+        }
+    }
+
+    // ============================================================
     // 【掠过点 / 越走越远 · 2026-12-08 现场】
     // 18:18:07→14 task7：狗从末点旁边 0.71m 掠过（没进 0.40m 半径），
     // 之后剩余 1.80→1.96→2.66→3.48→4.00→5.10m 一路涨，横向也涨到 -2.86m，
@@ -2280,11 +2595,13 @@ void Navigator::update(double localX, double localY, double localYaw,
     }
 
     // ============================================================
-    // 【到位逼近 · 2026-12-09 现场】进入 arriveRadius(0.40m) 只表示"该收油"，
-    // 不再直接停车上报：17:25 那跑每次都在剩 0.399/0.398/0.336/0.294m 处报"到达"，
-    // 服务端（到达半径 1.00m）却把它当成"没到"，每 1s 重发一条同末点的 2 点路径，
-    // 狗就卡在离点 0.4m 的地方原地扭，后面的航点一个也不来。
-    // 这里继续用 creep 贴到 _arriveStopRadius(0.15m) 内才停车上报，最多 2s。
+    // 【到位逼近 · 2026-12-09 现场】进入 arriveRadius 只表示"该收油"，
+    // 原来还要求继续 creep 贴到 _arriveStopRadius(0.15m) 才停车上报，
+    // 结果 17:25 那跑在 0.29~0.40m 处贴不进去，服务端 1s 重发同末点路径，
+    // 狗原地扭、后面的航点一个也不来。
+    // 【2026-12-10 口径】_arriveStopRadius 已默认等于 _arriveRadius（到即停），
+    // 本分支一般不再进入；只有调用方显式想要"贴点"（stopRadius < arriveRadius）
+    // 时才走这里，2s 逼不到就按当前位姿上报，不会无限挂住。
     // ============================================================
     const bool approachRing = isFinalPoint && !crossedTarget && !overshootLeg
                               && (distJudge <= _arriveRadius)
@@ -2300,7 +2617,10 @@ void Navigator::update(double localX, double localY, double localYaw,
                 .arg(_pathIdx + 1).arg(_arriveRadius, 0, 'f', 2)
                 .arg(distJudge, 0, 'f', 2).arg(_arriveStopRadius, 0, 'f', 2);
         }
-        _arriveHoldMs = 0;   // 还没真停稳，停稳计时作废
+        // 【不许在这里清停稳计时 · 2026-12-09 现场】原来这一拍写 _arriveHoldMs = 0，
+        // 而"进环 2s 超时"也会进下面的收工分支：每拍先被环清成 0、再被收工分支
+        // 设成 now，1.5s 兜底永远不成立、400ms 静置也永远重新计时，输出恒为 0，
+        // 狗停在 0.20m 处不动也不上报，一直卡到服务端重排（实测 47s）。
     }
     else
     {
@@ -2318,7 +2638,8 @@ void Navigator::update(double localX, double localY, double localYaw,
                                        ? QStringLiteral("沿段已越过末点（横向 ≤1.2m），剩余 %1m，已停车")
                                              .arg(dist, 0, 'f', 3)
                                        : (approachTimeout
-                                              ? QStringLiteral("到位逼近超时 2s，剩余 %1m，已停车")
+                                              ? QStringLiteral("到位逼近 2s 未贴到 %1m，按当前位姿上报到达（剩余 %2m）")
+                                                    .arg(_arriveStopRadius, 0, 'f', 2)
                                                     .arg(dist, 0, 'f', 3)
                                               : QStringLiteral("进入到位半径(%1m)，剩余 %2m（前瞻 %3m），已停车")
                                                     .arg(_arriveStopRadius, 0, 'f', 2)
@@ -2353,12 +2674,16 @@ void Navigator::update(double localX, double localY, double localYaw,
             _arriveQuietMs = now;
         }
         const bool settled = (_arriveQuietMs > 0) && ((now - _arriveQuietMs) >= 400);
-        if (!settled && (now - _arriveHoldMs) < 1500)
+        // 进环满 2s 还没贴到 0.15m：不再等停稳，直接按当前位姿上报到达。
+        // 这时狗已经停在环内（上一拍就发了零遥控），残差 ≤arriveRadius（0.40m），
+        // 在 1m 验收口径内；比起无限等下去，宁可带 0.2~0.4m 残差收工。
+        if (!approachTimeout && !settled && (now - _arriveHoldMs) < 1500)
             return;                      // 等停稳再报
 
         finishHard(DogProtocol::MR_ARRIVED,
-                   settled ? msg
-                           : QStringLiteral("%1（停稳确认超时 1.5s，按当前位姿上报）").arg(msg));
+                   (settled || approachTimeout)
+                       ? msg
+                       : QStringLiteral("%1（停稳确认超时 1.5s，按当前位姿上报）").arg(msg));
         return;
     }
 
@@ -2383,7 +2708,22 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 防跑飞（硬到达，必然停车）
     if (_startDist <= 0.0)
         _startDist = dist;
-    const double escapeLimit = qMax(_startDist * 3.0, _startDist + 10.0);
+    // 【2026-12-21 19:00 现场 · task4 / task22 / task53 三次"偏离目标过远"误停车】
+    // 现象：三条任务都在换到第 2 段（10.70m 长段）之后整整 2.00s 报
+    //   task4  18:57:19.548 换点 → 18:57:21.549 偏离 9.4m
+    //   task22 18:57:30.247 换点 → 18:57:32.255 偏离 7.3m
+    //   task53 18:59:35.048 换点 → 18:59:37.050 偏离 9.3m
+    // 而换点前一刻的日志是干净的：航向偏差 1.7°、横距 0.14m、局部残差 0.8° ——
+    // 狗一直是贴着段线走的，根本没跑飞。
+    // 根因：_startDist 只在 startPath 清一次，换点不清，于是它还停在
+    // "第 1 段起点到第 1 点的 1.29m"，门限算成 qMax(3.87, 3.0)=3.87m；
+    // 换点后 dist 一跳成段长 10.9m（正常值），立刻超门限，2s 定时器走完就硬停。
+    // 门限本身也改成"本段起点距离 + 相对余量"，不再用 3× 这种乘法：
+    //   余量 = max(3.0m, min(0.35×startDist, 10.0m))
+    //   补段 0.76m → 3.76m（12-20 task12 那次绕出去 8m 的口子仍堵着）
+    //   2.1m 段 → 5.1m ；10.7m 段 → 14.4m
+    // 配合 beginLeg 里每段清零 _startDist，换点不再继承上一段的基准。
+    const double escapeLimit = _startDist + qMax(3.0, qMin(_startDist * 0.35, 10.0));
     if (dist > escapeLimit)
     {
         if (_escapeSinceMs == 0)
@@ -2721,7 +3061,16 @@ void Navigator::update(double localX, double localY, double localYaw,
         // 【信任基线版 2026-11-30】原来固定给 alignCreepSpeed(0.25) —— 一进这个
         // 分支速度就从 2m/s 掉到 0.25。现在给 1.0（仍高于狗端 0.2 丢弃门限），
         // 大角度转向时不停步。
-        vDesRaw = qMin(1.00, _maxSpeed);
+        // 【2026-12-20 17:53 现场 · 近距绕圈】补段任务（限速 0.35、到位 0.18m）
+        // 走的就是这个分支：vDes=0.35，实测 vx 0.21、|yawRate| 46°/s ⇒ 转弯半径
+        // ≈0.26m，绕圈半径 0.33~0.66m，全在 0.18m 的到位圈外面；而绕圈时目标
+        // 方位角跟着一起转，headingErr 被顶死在 75~95°，永远出不了对准阶段 ——
+        // task56 补段 41s 转了 5 圈多，剩余只从 0.706m 缩到 0.481m，最后被取消。
+        // 现在：距目标 ≤0.8m 且偏差 >45° 时只留破腿足静摩擦的 creep（0.06，
+        // 与 SimpleLeg 对准同一口径），先把机头转正，再由直行段走进半径。
+        const bool nearOrbit = (dist <= 0.80)
+                               && (std::fabs(headingErr) > (45.0 * PI / 180.0));
+        vDesRaw = nearOrbit ? qMin(0.06, _maxSpeed) : qMin(1.00, _maxSpeed);
         // P + D：yawRate 阻尼抑制真狗约 38° 的停转惯性过冲；
         // 误差用连续展开值，掉头时不会在 ±180° 处反向
         turnRate = clamp(_params.kpAlign * headingErrCont - _params.kdAlign * yawRate,
@@ -2740,7 +3089,32 @@ void Navigator::update(double localX, double localY, double localYaw,
         const bool bigDev = std::fabs(headingErr) > _params.reAlignThresholdRad;
         if (bigDev)
         {
-            vDesRaw = _maxSpeed;
+            // ============================================================
+            // 【2026-12-20 18:08 现场 · task12 补段绕圈 38.6s】这里原来是
+            // "保持下发速度 + 满舵纠偏"。补段限速 0.35，实测 vx 0.66、
+            // yawRate 50°/s ⇒ 转弯半径 0.6~0.76m，狗绕着末点画圈；而绕圈时
+            // 末点方位角跟着一起转，headingErr 被顶死在 30~150°，永远回不到
+            // reAlign 阈值内 ⇒ 满舵+全速的正反馈极限环：38.6s 跑出 ~25m，
+            // 离点最远 8.07m，绕了 1.5 圈才碰巧进 0.30m 圈（对照 task10/14
+            // 的同类补段只要 3s）。
+            // 现在：距目标 ≤1.5m 且偏差 >45° → 只留破腿足静摩擦的 creep
+            // 0.06 m/s，先把机头在到位圈外转正，再由直行段走进圈。
+            // （与对准段 nearOrbit、SimpleLeg 对准分支同一口径，别三处不一致）
+            // ============================================================
+            const bool nearOrbit = (dist <= 1.50)
+                                   && (std::fabs(headingErr) > (45.0 * PI / 180.0));
+            // 【2026-12-21 19:27 现场 · task17 第 2 段】
+            // 换点时带着 38.4° 偏差"直接直行"，2m 处偏差 -35° 走的就是这一支：
+            // 满舵（63°/s）+ 全速 1.20m/s ⇒ 转弯半径 v/ω≈1.09m，3m 短段上
+            // 单次纠偏就切出 0.8m 横距（日志 0.39→0.84 还在涨），狗直奔掩体。
+            // SimpleLeg 的方向是锁死的段方向，慢下来转弯半径就小 —— 与 11-30
+            // 那句"慢下来不会更直"（针对 PurePursuit 的横向修正量）不冲突。
+            // 现在：距离 ≤4m 的近距离纠偏把速度夹到 0.60m/s（半径 0.55m，
+            // 横向切出量约 0.3m）；4m 以外仍按原口径全速满舵。
+            double bigDevSpeed = _maxSpeed;
+            if (dist <= 4.00)
+                bigDevSpeed = qMin(_maxSpeed, 0.60);
+            vDesRaw = nearOrbit ? qMin(0.06, _maxSpeed) : bigDevSpeed;
             applyArriveDecay(vDesRaw, decayDist);
             turnRate = (headingErr >= 0.0 ? 1.0 : -1.0) * _params.maxTurnRate;
         }
@@ -2853,6 +3227,22 @@ void Navigator::update(double localX, double localY, double localYaw,
     // 注意：PurePursuit 内部已经按 sin(α) 自动处理了倒车符号，不能再取反一次
     if (_params.steeringMode == Steering_AlignThenGo && backward)
         vDesRaw = -vDesRaw;
+
+    // ============================================================
+    // 【航向不可信 → 现实速度压到 0.5m/s · 2026-12-21 17:49 现场】
+    // 那次差分航向与里程计航向的绝对差从 0.1° 变成 37→58°，狗的腿足内环
+    // 按错航向跑：指令 turnJoy −0.219、偏差 −1.7°，实测 −57°/s，2 秒横距
+    // 0.65→2.71m，1.49m/s 撞上障碍物（vx 被硬挡到 0，pitch −19.9°）。
+    // 航向对不上时唯一"一定安全"的动作是慢下来：方向错了走得越快偏得越远。
+    // 只压现实速度、不动转向、不打断对准（降速可逆，停车要重启任务）。
+    // ============================================================
+    if (_yawSuspect)
+    {
+        if (vDesRaw > 0.50)
+            vDesRaw = 0.50;
+        else if (vDesRaw < -0.50)
+            vDesRaw = -0.50;
+    }
 
     // ============================================================
     // 第二步：统一平滑出口 —— 两种模式只在这里区分
@@ -2986,31 +3376,38 @@ void Navigator::update(double localX, double localY, double localYaw,
     _lastTurnJoyValid = true;
 
     // ---- 指令与实跑偏差告警 ----
-    if ((now - _satWarnMs) > 3000)
+    // 【2026-12-17 现场】换档(0xb0)+ 起步的瞬态里实测只有 0.12m/s，2.5s 后就
+    // 到 1.52m/s —— 原来一拍就报"狗端可能仍把速度轴 clamp 在 1.0"，把人往
+    // 狗端 SetRemote 的线速度单位上带（那次改动其实是冤枉的）。改成"条件
+    // 连续成立 ≥1.5s 才报"，瞬态一律不报。
+    bool satCond = false;
+    if (_params.joyCmdIsMps)
+        satCond = (std::fabs(fwdCmd) > 1.10 && std::fabs(bodyVx) < 1.05);
+    else if (gain > 1e-3)
+        satCond = (std::fabs(fwdCmd) > gain * 1.05 && std::fabs(bodyVx) < gain * 0.95);
+    if (!satCond)
+        _satCondMs = 0;
+    else if (_satCondMs == 0)
+        _satCondMs = now;
+    if (satCond && (now - _satCondMs) >= 1500 && (now - _satWarnMs) > 3000)
     {
+        _satWarnMs = now;
         if (_params.joyCmdIsMps)
         {
             // m/s 模式：指令已超 1m/s 而实测仍卡在 1.0 附近 → 狗端多半还在当摇杆用。
-            if (std::fabs(fwdCmd) > 1.10 && std::fabs(bodyVx) < 1.05)
-            {
-                _satWarnMs = now;
-                qWarning().noquote() << QStringLiteral(
-                    "[Nav] 指令 %1m/s 但实测只有 %2m/s：狗端可能仍把速度轴 clamp 在 1.0"
-                    "（按归一化摇杆处理）。请确认狗端 SetRemote 的线速度单位")
-                    .arg(fwdCmd, 0, 'f', 2).arg(bodyVx, 0, 'f', 2);
-            }
+            qWarning().noquote() << QStringLiteral(
+                "[Nav] 指令 %1m/s 但实测只有 %2m/s（已连续 %3s）：狗端可能仍把速度轴 clamp 在 1.0"
+                "（按归一化摇杆处理）。请确认狗端 SetRemote 的线速度单位")
+                .arg(fwdCmd, 0, 'f', 2).arg(bodyVx, 0, 'f', 2)
+                .arg((now - _satCondMs) / 1000.0, 0, 'f', 1);
         }
-        else if (gain > 1e-3)
+        else
         {
             const double capV = gain;   // 满摇杆能兑现的 m/s
-            if (std::fabs(fwdCmd) > capV * 1.05 && std::fabs(bodyVx) < capV * 0.95)
-            {
-                _satWarnMs = now;
-                qWarning().noquote() << QStringLiteral(
-                    "[Nav] 速度饱和：请求 %1m/s，摇杆满量程仅约 %2m/s，实测 %3m/s"
-                    " —— 终端已打满，再快需改狗端摇杆映射或改用 vel 速度指令")
-                    .arg(fwdCmd, 0, 'f', 2).arg(capV, 0, 'f', 2).arg(bodyVx, 0, 'f', 2);
-            }
+            qWarning().noquote() << QStringLiteral(
+                "[Nav] 速度饱和：请求 %1m/s，摇杆满量程仅约 %2m/s，实测 %3m/s"
+                " —— 终端已打满，再快需改狗端摇杆映射或改用 vel 速度指令")
+                .arg(fwdCmd, 0, 'f', 2).arg(capV, 0, 'f', 2).arg(bodyVx, 0, 'f', 2);
         }
     }
 

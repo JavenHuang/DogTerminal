@@ -45,6 +45,12 @@ void YawStabilizer::forceReference(double localYawRad)
     _yawInit = true;
     _yawSuspect = false;
     _gyroAccum = 0.0;
+    // 【2026-12-21 差分直钉】重设基准这一刻，基准就是"最近真值"：
+    // 不清的话 yaw() 的 12° 监督钳位会在 400ms 内把这个新基准往旧真值上拽，
+    // 建基准/重参考那一下会被抵掉。
+    _truthYaw = y;
+    _truthMs = nowMs();
+    _lastExtMs = 0;          // 速率门的 dt 从下一帧重新起算
     _mwActive = false;
     _dispYawValid = false;
     // 航向基准刚被重设：历史里全是旧基准下的值，与新的陀螺链不同坐标系，
@@ -131,6 +137,36 @@ bool YawStabilizer::gyroYawAt(qint64 fixMs, double *outRad) const
     return true;
 }
 
+double YawStabilizer::yaw() const
+{
+    // ============================================================
+    // 【差分监督钳位 · 2026-12-21 用户确认"运行期一律相信差分"】
+    // 差分帧之间（10Hz，100ms 间隔）输出航向最多偏离最近一次被采信的差分真值
+    // 12°＝0.2s×63°/s（狗体转向物理上限）——真转也转不到更多，所以这一钳
+    // 不改变正常运动，只把上游故障挡在导航外面：
+    //   18:16 状态包内容冻结，陀螺死推 5s 把航向推走 −216°；
+    //   18:30 冻在 −25.14°/s 上推 1.8s，虚转 −45°；
+    //   18:30:36 raw 帧间一次 +99°（标"航向跳变抑制"）。
+    // 这三种都会在 100ms 内被下一差分帧钉回来，但中间那一拍足以让导航满舵反向。
+    // 差分断流 >400ms（真没有真值了）自动解除，交回 IMU 推算，不会锁死航向。
+    // 取在 yaw() 是因为它是喂导航/地图/上报的唯一出口，任何调用路径都逃不掉。
+    // 只在"外部真值接管"模式下生效：raw 透传模式（Pose/RawOdom）与
+    // 未开 ExternalYawRef 的旧行为必须保持原样，不能被钳。
+    // ============================================================
+    if (!_cfg.poseExternalYawRef || _truthMs <= 0)
+        return _yawCorrected;
+    const qint64 age = nowMs() - _truthMs;
+    if (age < 0 || age > 400)
+        return _yawCorrected;
+    const double lim = 12.0 / kRadToDeg;
+    const double dev = DogProtocol::radStd(_yawCorrected - _truthYaw);
+    if (dev > lim)
+        return DogProtocol::radStd(_truthYaw + lim);
+    if (dev < -lim)
+        return DogProtocol::radStd(_truthYaw - lim);
+    return _yawCorrected;
+}
+
 void YawStabilizer::applyExternalCorrection(double localYawRad, bool fastTurn)
 {
     // 不带时刻 → 用当前陀螺值比较（未做延迟对齐，等价旧行为）。
@@ -154,64 +190,17 @@ void YawStabilizer::applyExternalCorrection(double localYawRad, qint64 fixMs,
     }
 
     // ============================================================
-    // 【快转期冻结偏置】2026-11-27 18:22 现场（任务1 原地右转 118°）：
-    // 差分 yaw 在快转时是"延迟 1s+ 的台阶"——单帧从 115.6° 跳 166.9°、
-    // 再跳 -148.4°，每帧 51°。τ 被钉在 0.80s（在线估没采信，真实延迟约
-    // 1.2~1.3s），延迟对齐差 0.4~0.5s，50°/s 下就是 25° 的假残差。
-    //
-    // 逐帧按 gain 0.10 采信的结果：bias 在 20 秒内从 -0.00° 被拖到 -24.99°，
-    // 之后所有航向整体偏 25°，日志里三代 yaw 全部分离
-    // （稳定 59° / 陀螺 81° / raw 47°），导航满舵来回摆、turnJoy 一秒翻几次。
-    //
-    // 口径：快转期完全不动 bias（只按陀螺刷新输出）；直线段（yawRate <5°/s）
-    // 仍按 gain 0.10 正常收敛，陀螺自漂 2.6°/s 在 1~2 秒内被吃掉。
-    // 转弯通常 <2s，冻结期由陀螺积分承担，误差 <3°，比"偏 25°"好两个量级。
+    // 【差分直钉 · 2026-12-21 用户确认"差分稳定、运行期一律相信差分"】
+    // 结构上不再"只微调偏置、等它慢慢收敛"：每个差分帧都把输出钉到差分(t-τ)，
+    // 唯一的限制是物理速率门——狗体转向上限 63°/s（Nav/MaxTurnRate）乘帧间隔再加
+    // 10° 余量，单帧最多 60°。
+    //   差分相邻帧几十度地"整块跳"，不是假值，是接收机在追刚才的真转角；
+    //   按物理上限放行，2~3 帧（0.2~0.3s）就贴住真值，
+    //   不需要再"冻结偏置等它稳"，那一冻结就是这次"偏 20° 从不纠、走不直"的根。
+    // 只保留两道兜底（差分自己说谎时）：
+    //   ① |err| > 175° → 单帧丢弃，连续同号 3 帧才认（见下方 persist 判据）；
+    //   ② |err| < 1.5° → 视为噪声，不动偏置（否则航向跟着差分噪声抖，舵跟着抖）。
     // ============================================================
-    if (fastTurn)
-    {
-        static qint64 s_lastFastFreezeLogMs = 0;
-        const qint64 nowF = nowMs();
-        if ((nowF - s_lastFastFreezeLogMs) > 5000)
-        {
-            s_lastFastFreezeLogMs = nowF;
-            qInfo().noquote()
-                << QStringLiteral("[Pose] 快转期冻结差分航向偏置（当前偏置 %1°）："
-                                  "差分在转动时是延迟台阶，逐帧采信会把台阶当漂移")
-                       .arg(_extBias * kRadToDeg, 0, 'f', 1);
-        }
-        _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
-        return;
-    }
-
-    // ============================================================
-    // 【陀螺在转就冻结偏置 2026-11-30 18:07 现场】
-    // 上面那个 fastTurn 是用"差分航向的帧间变化率"判的，差分自己会整块跳，
-    // 这个判据于是时真时假。而现场证据很干净：
-    //   狗体 raw yaw 与陀螺链（陀螺yaw）逐帧一致（-23.27/13.74/44.96/90.87/147.38…），
-    //   狗真的在以 40~60°/s 转；而偏置被拽着走 62→63→-7→-89→-160→+23→+92，
-    //   每帧约 -(τ×转速)。也就是说：差分(t-τ) 与 陀螺(t-τ) 的对齐在转动时
-    //   根本不成立（差分角度那一趟的真实延迟与位置不同），残差里混的是
-    //   "τ 秒的真实转角"，被当成漂移整块吃进偏置 → 位姿航向偏 137° → PP 反向满舵 → 绕圈。
-    // 口径：只要陀螺自己在转（|gz|>5°/s），航向 100% 由陀螺链承担，偏置一动不动。
-    // 陀螺链本身准到 0.2°/s 级，转 2s 也只差 0.4°；直行段（|gz|<5°/s）再慢慢校漂移。
-    // ============================================================
-    if (std::fabs(_lastGzRad) > 5.0 / kRadToDeg)
-    {
-        static qint64 s_lastSpinFreezeLogMs = 0;
-        const qint64 nowS = nowMs();
-        if ((nowS - s_lastSpinFreezeLogMs) > 5000)
-        {
-            s_lastSpinFreezeLogMs = nowS;
-            qInfo().noquote()
-                << QStringLiteral("[Pose] 陀螺在转（%1°/s）冻结差分航向偏置（当前 %2°）："
-                                  "转动期的差分角与本帧不对齐，采信会把转角当漂移")
-                       .arg(_lastGzRad * kRadToDeg, 0, 'f', 1)
-                       .arg(_extBias * kRadToDeg, 0, 'f', 1);
-        }
-        _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
-        return;
-    }
-
     const double target = DogProtocol::radStd(localYawRad);
     // 【延迟对齐】拿差分帧时刻的陀螺航向做基准，而不是当前陀螺航向。
     // 取不到历史（刚启动/断线）时退回当前值，此时门限仍能兜住大残差。
@@ -220,6 +209,15 @@ void YawStabilizer::applyExternalCorrection(double localYawRad, qint64 fixMs,
     const double cur = DogProtocol::radStd((histOk ? gyroAtFix : _yawGyro) + _extBias);
     const double err = DogProtocol::radStd(target - cur);
     const double errAbs = std::fabs(err);
+    _lastExtErr = err;   // 诊断：钉之前的残差（见 lastExtErrDeg）
+
+    // 【已移除：两道"转动就冻结偏置"】2026-12-21 拆除，理由见函数开头的"差分直钉"。
+    // 原文保留在 git 历史（fastTurn 冻结 2026-11-27、|gyro|>5°/s 冻结 2026-11-30）：
+    // 那两条的前提是"差分航向的延迟远大于陀螺自漂"，靠冻结来挡延迟台阶。
+    // 现场实际情况相反——狗走路时腿足步态让 gyro_z 常年 17~62°/s，冻结成了常态，
+    // 差分纠偏整跑一次都进不来（局部残差恒 13~28°）；而差分相邻帧的几十度跳变
+    // 本来就是"接收机在追真转角"，用物理速率门放行即可，不需要冻结。
+    // 真转角/野值的兜底改由下面的 175° 门 + 连续同号 persist 判据承担。
 
     // 野值门限：差分与陀螺链差得离谱，只可能是差分野值或 τ 估错。
     // 实测这份日志里出现过差分 yaw 单帧跳 78°、坐标跳 613m 的情况，
@@ -241,8 +239,8 @@ void YawStabilizer::applyExternalCorrection(double localYawRad, qint64 fixMs,
         // 稳定yaw 与陀螺yaw 差到 26~48°，导航拿这个错航向算 headingErr ≈0 →
         // 不给舵 → 狗一路自转，直线走成半径约 1.8m 的大圆弧。
         //
-        // 所以连续 N 帧后认定是真实漂移，按正常速率（gain 0.10、单帧 ≤1.5°）
-        // 慢慢拉回，不一次性吃掉 err，避免野值变成朝向跳变。
+        // 所以连续 N 帧后认定是真实漂移，放行（2026-12-21 起按物理速率门 ≤60°/帧，
+        // 180° 的基准偏移约 0.6~1.1s 吃完），而不是永久丢弃。
         const int sgn = (err >= 0.0) ? 1 : -1;
         if (sgn == _extRejectSign)
             ++_extRejectSameN;
@@ -276,7 +274,7 @@ void YawStabilizer::applyExternalCorrection(double localYawRad, qint64 fixMs,
             _extLastLogMs = now2;
             qWarning().noquote()
                 << QStringLiteral("[Pose] 差分航向残差 %1° 连续 %2 帧同号超门限 %3°"
-                                  " → 判为真实漂移（非野值），按 1.5°/帧 拉回")
+                                  " → 判为真实漂移（非野值），按物理速率门（≤60°/帧）拉回")
                        .arg(err * kRadToDeg, 0, 'f', 1)
                        .arg(_extRejectSameN)
                        .arg(rejectRad * kRadToDeg, 0, 'f', 0);
@@ -301,15 +299,60 @@ void YawStabilizer::applyExternalCorrection(double localYawRad, qint64 fixMs,
     // 现场"乱绕圈"。物理上偏置只吸收陀螺漂移（实测 ≤3°/s，0.26s 一帧 ≈0.8°），
     // 真转弯由陀螺链自己跟、不经过这里。
     //
-    // maxStepRad：外部指定的单帧偏置吸收上限（rad）。
-    //   - 默认值 -1.0 → 用硬编码 2°/帧（≈32°/s @16Hz，只吸收漂移，不被自旋/差分跳变带飞）
-    //   - 需要快速收敛的场景可传更大值（如初始建参考时）
-    const double kDefaultMaxStep = 2.0 / kRadToDeg;
-    const double maxStep = (maxStepRad > 0.0) ? maxStepRad : kDefaultMaxStep;
-    double step = err;
-    if (step > maxStep) step = maxStep;
-    if (step < -maxStep) step = -maxStep;
-    _extBias = DogProtocol::radStd(_extBias + step);
+    // maxStepRad：外部指定的单帧偏置吸收上限（rad，默认 -1 = 不额外限制）。
+    // ============================================================
+    // 【物理速率门 · 2026-12-21 差分直钉】
+    // allow = 63°/s（狗体转向上限）× 本帧真实间隔 + 10°，单帧封顶 60°：
+    //   · 真转角（10Hz 差分 6.3°/帧、63°/s 满转）远小于 allow → 等于直钉，残差每帧归零；
+    //   · 接收机整块跳 50°/帧 会被压到 ~16°/帧，2~3 帧（0.2~0.3s）贴住，
+    //     不会像 gain=1 那样一帧把位姿拽飞 137°（那是 11-30 绕圈的起因）。
+    // 噪声死区 1.5°：差分 yaw 自身的量化/抖动不进偏置，否则舵跟着抖。
+    // ============================================================
+    const double kNoiseDeadbandRad = 1.5 / kRadToDeg;
+    double step = 0.0;
+    // 真值时刻先记下来：即使残差在死区内不动偏置，"最近差分真值"也要刷新，
+    // 否则 400ms 一到钳位就解除、IMU 又接管（见 yaw()）。
+    const qint64 nowE = nowMs();
+    _truthYaw = target;
+    _truthMs = nowE;
+    // dt 用"上一差分帧到现在"的真实间隔。死区内的帧也要刷新时刻：
+    // 否则只要残差长期落在 1.5° 死区里，_lastExtMs 就永不更新，
+    // 一旦来个真偏差 dt 已经很大 → 速率门形同虚设、一帧吃掉几十度。
+    const double dtE = (_lastExtMs > 0 && nowE > _lastExtMs)
+                           ? qMin(static_cast<double>(nowE - _lastExtMs) / 1000.0, 1.2)
+                           : 0.2;                       // 首帧按 200ms 算
+    _lastExtMs = nowE;
+    if (errAbs > kNoiseDeadbandRad)
+    {
+        const double allowDeg = qMin(kMaxTurnRateDeg * dtE + 10.0, 60.0);
+        double allow = allowDeg / kRadToDeg;
+        if (maxStepRad > 0.0)
+            allow = qMin(allow, maxStepRad);
+        step = err;
+        if (step > allow) step = allow;
+        if (step < -allow) step = -allow;
+        _extBias = DogProtocol::radStd(_extBias + step);
+
+        // 被速率门压住 = 差分这一帧"整块跳"超过物理可能：说明它是接收机在追真转角，
+        // 或者差分串了。打一条便于现场判读，不影响放行。
+        if (std::fabs(step) < std::fabs(err) - 1e-9)
+        {
+            if ((nowE - _extLastLogMs) > 3000)
+            {
+                _extLastLogMs = nowE;
+                qWarning().noquote()
+                    << QStringLiteral("[Pose] 差分航向单帧跳 %1°→按物理速率门限速 %2° 放行"
+                                      "（%3，陀螺 %4°/s）：%5")
+                           .arg(err * kRadToDeg, 0, 'f', 1)
+                           .arg(step * kRadToDeg, 0, 'f', 1)
+                           .arg(fastTurn ? QStringLiteral("差分快转")
+                                         : QStringLiteral("差分慢速"))
+                           .arg(_lastGzRad * kRadToDeg, 0, 'f', 1)
+                           .arg(fastTurn ? QStringLiteral("按真转角对待")
+                                         : QStringLiteral("差分与陀螺不一致，留意"));
+            }
+        }
+    }
     _yawCorrected = DogProtocol::radStd(_yawGyro + _extBias);
 }
 
@@ -480,6 +523,35 @@ void YawStabilizer::update(const DogOdom &odom, const DogImu &imu)
         const double dtTick = (_lastTickMs > 0 && now > _lastTickMs)
                                   ? static_cast<double>(now - _lastTickMs) / 1000.0 : 0.0;
         _lastTickMs = now;
+        // ============================================================
+        // 【重复帧死推上限 · 2026-12-21 18:16 / 18:30 现场】
+        // 上面"按真实节拍用陀螺推进"只在陀螺是真值的前提下成立。现场状态包里
+        // gyro_z 与 raw yaw 是同一帧的旧值：18:30:34.7~36.2 它冻在 −25.14°/s
+        // （狗实际没转，raw Δyaw=0.00），连推 1.8s 就把航向推掉 45°；
+        // 18:16:24.9~28.9 更狠，冻在 −43.10°/s 上推了 5s，航向虚增 −216°，
+        // 新帧回来一次跳 +99°，[Rtk] 航向对齐残差 183°，导航满舵画圈。
+        // 口径：两次新帧之间累计死推不超过 25°；到顶就停推、保持航向，
+        // 剩余真实转角由下一新帧的 raw 帧间差一次补齐（本来就是这个口径）。
+        // 25° ≈ 63°/s × 0.4s，正常 1Hz 刷新下永远到不了，只有冻结帧才会撞上。
+        // ============================================================
+        const double kDupReckMaxRad = 25.0 / kRadToDeg;
+        if (std::fabs(_gyroAccum) >= kDupReckMaxRad)
+        {
+            static qint64 s_lastReckCapLogMs = 0;
+            if ((now - s_lastReckCapLogMs) > 5000)
+            {
+                s_lastReckCapLogMs = now;
+                qWarning().noquote()
+                    << QStringLiteral("[Pose] 状态包内容冻结：陀螺已死推 %1°，达到上限 %2°，"
+                                      "停止推进并保持航向（等下一新帧用 raw 帧间差补齐）")
+                           .arg(_gyroAccum * kRadToDeg, 0, 'f', 0)
+                           .arg(kDupReckMaxRad * kRadToDeg, 0, 'f', 0);
+            }
+            _yawCorrected = _cfg.poseExternalYawRef
+                                ? DogProtocol::radStd(_yawGyro + _extBias)
+                                : _yawGyro;
+            return;
+        }
         if (dtTick > 1e-4 && dtTick < 0.30 && !_staticLocked)
         {
             double gz = gyroZ;

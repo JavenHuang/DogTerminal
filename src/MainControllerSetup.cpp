@@ -24,12 +24,29 @@
 #include "ServerLink/DetectionLink.h"
 #include "ServerLink/CalibPanel.h"
 #include "Convert/NmeaRtkSource.h"
+#include "DogLink/DogTypes.h"
+#include "DogLink/ZsibotDefs.h"
 
 // ① 链路：差分跟踪器 + 北向 MQ + 南向驱动 + 导航/姿态/稳定器/上报 + 目标检测
 void MainController::initLinks()
 {
     // 差分位姿跟踪器：依赖 cfg/地图变换/融合器/姿态快照，均在本对象生命周期内有效
     _rtk = new RtkPoseTracker(_cfg, _map, _fusion, _st);
+
+    // 【2026-12-17】把两条判据注入跟踪器（本类不反向依赖 MainController）：
+    //  ① 基准可用 = 定位解固定 + 双天线定向有效。12-17 两份日志里 8 次 1~4.4m 的
+    //     "重锚"全部发生在单点解帧上，把单点误差写成了地图基准。
+    //  ② 控制权在狗端 = functionMode 已知且不是 sdk（遥控/被接管）。这种时候
+    //     状态包的 vx 与 Δ 恒 0，终端会误判"狗没动"，把真实位移当野值重锚。
+    //     注意 functionMode 未识别(-1) 时按"在 SDK 手里"处理：那是字段没认出来，
+    //     不能据此判定遥控，否则狗端换个字段名就把整条判据关掉了。
+    _rtk->setFixGate([this]() { return rtkAnchorFixOk(nullptr); });
+    _rtk->setDogControlGate([this]() -> bool {
+        if (!_dog)
+            return false;
+        const DogFeedback &fb = _dog->feedback();
+        return fb.valid && fb.functionMode >= 0 && fb.functionMode != Zsibot::FM_SDK;
+    });
 
     // 串口 NMEA 差分源（[Rtk] Source=serial）：串口读 $KSXT/$GNGNSH → 经纬高按
     // CenterLat/Lon/Alt 换算成 x/y/z/yaw → 直接进同一个 RtkPoseTracker。
@@ -138,7 +155,7 @@ void MainController::initLinks()
 
     // 上报与诊断：只借用其它子对象，不拥有它们
     _report = new ReportService(_cfg, _mq, _map, *_yaw, *_rtk, _status, _dog, *_navigator,
-                                _controlAcquired, _velCtrlActive, _st);
+                                _controlAcquired, _velCtrlActive, _st, _rtkFixedNow);
     _printer = new StatePrinter(_cfg, _dog, _map, *_yaw, *_rtk, _st);
 
     _mq->configure(_cfg.mqHost, _cfg.mqPort, _cfg.mqVhost,

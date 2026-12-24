@@ -34,6 +34,7 @@ static constexpr qint64 kRtkRefFreshMs = 2000;
 #endif
 #include "ServerLink/DetectionLink.h"
 #include "ServerLink/CalibPanel.h"
+#include "Convert/NmeaRtkSource.h"   // rtkPosFixed 要读 KSXT 解状态
 
 namespace
 {
@@ -191,7 +192,20 @@ void MainController::onDogStateData()
         // 改为：位姿 = 差分速度积分（差分自己算出的 v，同源同尺度），
         // 每个差分帧再由"差分(t-τ) + v·τ"钉一次，两次之间不再有任何 odom 参与。
         // ============================================================
-        if (_cfg.posePosSourceDr && _cfg.rtkPosFollow && _rkVelValid && _vIntValid
+        // ============================================================
+        // 【差分速度必须"新鲜"才准用来外推 · 2026-12-17 现场】
+        // 17:23:20 差分掉固定 → 17:23:24 才恢复，这 4.5s 里位姿以 _rkVel 的
+        // 最后一帧值 1.45m/s 一路外推，累计 6.4m 幻影位移（狗实际只动了 0.4m，
+        // 狗端 odom 早已不动）。这批"幻影位姿"紧接着被断流重锚当成真值钉进
+        // 基准，之后差分跟随每帧只差 0.05m、永远回不去，服务端重发的 28 条
+        // 任务全被"首点距本机 >3m"拒掉。
+        // 根因：_rkVel 的过期判据写在 syncRtkFollow 里（每帧差分才跑），而
+        // 掉固定/断流时那段代码根本走不到。这里在"用"的地方加一道新鲜度闸门，
+        // 拿不到 600ms 内的速度就退回 odom（狗停了 odom 也不动，位姿就停住）。
+        // ============================================================
+        const bool rkVelFresh = _rkVelValid && _rkVelMs > 0
+                                && (t - _rkVelMs) <= 600;
+        if (_cfg.posePosSourceDr && _cfg.rtkPosFollow && rkVelFresh && _vIntValid
             && _map.hasReference())
         {
             double dt = static_cast<double>(t - _vIntMs) / 1000.0;
@@ -215,6 +229,11 @@ void MainController::onDogStateData()
             _dr.feed(odom.position[0], odom.position[1], vb, t);
             poseX = _dr.x();
             poseY = _dr.y();
+            // 退回 odom 链后把速度积分的基准跟上，免得"回来那一拍"按巨大的 dt
+            // 一脚补上断流期间的位移（v 已经不可信，补多少都是错的）
+            _vIntX = poseX;
+            _vIntY = poseY;
+            _vIntMs = t;
         }
         else
         {
@@ -411,6 +430,61 @@ bool MainController::rtkFixFresh(qint64 *ageMs) const
 }
 
 // ============================================================
+// 定位解门槛（差分是否"成功"）
+//
+// 和 rtkFixFresh 不是一件事：那个只问"帧还新不新"，本案问"这一帧是不是
+// 固定解"。现场 KSXT 里双天线定向和定位是两套解，常见 `posFix=1（单点）、
+// headFix=3（定向已固定）`：航向可用、位置却有米级漂移，拿它导航整段都会偏。
+//
+// 判据：[Rtk] FixMinState（默认 3=只认 RTK 固定；2=浮点也放行；0=关闭），
+//      且解状态帧本身要新鲜（超过 kRtkRefFreshMs 没更新即视为无效）。
+// 非串口源（MQ 的 la 通道）没有解状态字段，判据不适用，一律放行（与
+// rtkFixFresh 的"差分未启用"同口径）。
+// ============================================================
+bool MainController::rtkPosFixed(qint64 *ageMs) const
+{
+    if (!_cfg.rtkEnabled || _cfg.rtkFixMinState <= 0 || !_nmea)
+    {
+        if (ageMs) *ageMs = -1;
+        return true;
+    }
+    const qint64 ms = _nmea->fixStateMs();
+    const qint64 age = (ms > 0) ? (nowMs() - ms) : -1;
+    if (ageMs) *ageMs = age;
+    if (age < 0 || age > kRtkRefFreshMs)
+        return false;                      // 还没收到解状态 / 状态帧断流
+    return _nmea->posFixState() >= _cfg.rtkFixMinState;
+}
+
+// ============================================================
+// 基准可用性（比 rtkPosFixed 更严）
+//
+// 2026-12-17 现场两份日志的共同根因：差分掉到单点解时，位置偏 1~4.4m，
+// 而"建参考"和"重锚"两处都只判了"帧新不新 / 稳不稳"，没判"解是什么"：
+//   · 08:02:44 参考建立（此时 posFix=1 单点），8 帧散布 0.01m 判"很稳"→ 建了；
+//     08:02:50 固定解一到位置立刻跳 1.47m，误差被永久固化进地图基准。
+//   · 18:45:21 静止期"连续 8 帧停在偏移 4.41m 的新点 → 判接收机重解"，其实
+//     那 8 帧全是 posFix=1。
+// 稳定性 ≠ 正确性：单点解可以"稳定地错 1.5 米"。所以凡是"把差分当真值写进
+// 地图基准"的动作，都必须过这一关。
+// ============================================================
+bool MainController::rtkAnchorFixOk(qint64 *ageMs) const
+{
+    if (!rtkPosFixed(ageMs))
+        return false;
+    // 非串口源（MQ 的 la 通道）没有解状态字段，位置判据就够，判据不适用
+    if (!_cfg.rtkEnabled || _cfg.rtkFixMinState <= 0 || !_nmea)
+        return true;
+    // 双天线定向：0 无效 / 1 单点 / 2 浮点 / 3 固定。航向无效帧的 yaw 是 0.00，
+    // 拿它建参考会把整张地图转一个常量（12-17 日志里这类帧占 15%）。
+    // 门槛由 [Rtk] RefHeadFixMin 给（默认 2；置 0/1 表示不看定向，给现场留退路）。
+    const int hf = _nmea->headFixState();
+    if (_cfg.rtkRefHeadFixMin > 1 && hf >= 0 && hf < _cfg.rtkRefHeadFixMin)
+        return false;
+    return true;
+}
+
+// ============================================================
 // 启动自动标定：等差分"停稳且不漂"再建参考（替代人工 mapreset）
 //
 // 人工流程是"终端启动 → 摆好 → 等差分报几帧 → 下发 mapreset"，
@@ -461,6 +535,33 @@ bool MainController::tryAutoMapReset(double localX, double localY)
     if (frames == _autoCalibLastFrames)
         return false;              // 没有新帧，不重复采样
     _autoCalibLastFrames = frames;
+
+    // ============================================================
+    // 【参考必须建在固定解上 · 2026-12-17 现场】
+    // 原来只看"18 帧稳不稳"，实测踩坑：开机后 8~19 秒只有单点解，这段里差分
+    // 位置极稳（散布 0.01m）、航向极稳（极差 1.9°），判据全过 → 参考建在单点解
+    // 上，等固定解一到位置跳 1.47m，误差就此固化进地图基准，服务端按经纬度
+    // 下发的目标点整体偏 1.5m。稳定性 ≠ 正确性，这里补上"解是什么"。
+    // ============================================================
+    if (!rtkAnchorFixOk(nullptr))
+    {
+        // 只跳过这一帧、不整窗重开：窗口里已经采到的都是固定解，位置极差
+        // 判据（0.15m）挡得住"中间走了一段"。整窗重开在 30% 单点的现场
+        // 会让 18 帧永远凑不齐（单点说断就断 1~5s）。
+        static qint64 s_lastNotFixMs = 0;
+        if ((now - s_lastNotFixMs) > 5000)
+        {
+            s_lastNotFixMs = now;
+            qWarning().noquote() << QStringLiteral(
+                "[Map] 等固定解再建参考：当前定位解=%1 / 定向解=%2（需定位≥%3、定向≥%4）"
+                " —— 单点解建出来的参考会整体偏 1~4m，宁可等")
+                .arg(_nmea ? _nmea->posFixState() : -1)
+                .arg(_nmea ? _nmea->headFixState() : -1)
+                .arg(_cfg.rtkFixMinState)
+                .arg(_cfg.rtkRefHeadFixMin);
+        }
+        return false;
+    }
 
     static const int    kWinFrames    = 18;
     // 【稳定性判据 2.0° → 3.5°】现场 2026-11-27 16:27~16:32：狗静止时差分航向
@@ -591,7 +692,10 @@ bool MainController::resetMapReference(double localX, double localY, double loca
     // origin=(0,0)/零位=0 的假参考：那种参考会让地图整体偏一个常量，之后每帧
     // err 只有 0.x m 照样"钉得动"，偏移永远暴露不出来（实测固化 5.3m，表现就是总跑过头）。
     qint64 rtkAge = -1;
-    if (!rtkFixFresh(&rtkAge))
+    const bool fresh = rtkFixFresh(&rtkAge);
+    qint64 fixAge = -1;
+    const bool fixedOk = rtkAnchorFixOk(&fixAge);
+    if (!fresh || !fixedOk)
     {
         // 限流 5s：UIEDC 会连续下发 mapreset，差分断链时这条会每 20ms 刷一行，
         // 几分钟就把日志冲成几十 MB 的同一句话，真正的错误反而被埋掉。
@@ -600,12 +704,26 @@ bool MainController::resetMapReference(double localX, double localY, double loca
         if ((tNow - s_lastRejectMs) > 5000)
         {
             s_lastRejectMs = tNow;
-            qWarning().noquote()
-                << (rtkAge < 0
-                        ? QStringLiteral("[Map] 建参考被拒绝：差分帧一帧都还没收到——检查 LA 差分源是否在线、"
-                                         "MQ 主题 la 是否真的有数据（本条每 5s 最多一次）")
-                        : QStringLiteral("[Map] 建参考被拒绝：差分帧已 %1ms 未更新——先停车等差分恢复再 mapreset")
-                              .arg(rtkAge));
+            if (!fresh)
+            {
+                qWarning().noquote()
+                    << (rtkAge < 0
+                            ? QStringLiteral("[Map] 建参考被拒绝：差分帧一帧都还没收到——检查差分源是否在线")
+                            : QStringLiteral("[Map] 建参考被拒绝：差分帧已 %1ms 未更新——先停车等差分恢复再 mapreset")
+                                  .arg(rtkAge));
+            }
+            else
+            {
+                // 【2026-12-17】原来只判"帧新鲜"，单点解照样能建参考，误差 1.5m
+                // 直接固化进地图。现在非固定解一律不建。
+                qWarning().noquote() << QStringLiteral(
+                    "[Map] 建参考被拒绝：定位解=%1 / 定向解=%2，未达固定（需定位≥%3、定向≥%4）"
+                    "——单点解的位置误差 1~4m，建进去整张地图就偏这么多")
+                    .arg(_nmea ? _nmea->posFixState() : -1)
+                    .arg(_nmea ? _nmea->headFixState() : -1)
+                    .arg(_cfg.rtkFixMinState)
+                    .arg(_cfg.rtkRefHeadFixMin);
+            }
         }
         return false;
     }
@@ -855,6 +973,55 @@ void MainController::applyRtkAnchor(double ax, double ay, double mapX, double ma
 // 差分没更新时于格点内推进；差分落后期间不停车、不重建基准、不重标定。
 // ============================================================
 // ============================================================
+// 【绝对值对账 2026-12-17】
+// 把位姿一步钉到差分真值。与 applyRtkFollowTo 的正常路径（每帧最多 0.35m、
+// 摊到几十帧追平）不同，这里是"就地整体平移"。
+//
+// 只允许在两种时刻用：① 断流重锚那一帧 ② 掉固定/断流恢复、解除停车那一帧。
+// 前提都是"狗确实停着"——停车期间挪位姿不会变成实位移；狗在走的时候钉，
+// 等于把这几秒真实走过的路当成误差抹掉，位姿会倒退几米。
+// ============================================================
+bool MainController::dogStoppedForRtk() const
+{
+    // vx/yawRate 来自狗状态包（1Hz）。宁可多等一拍，不要拿 speed 判：
+    // 17:23 那次狗已停稳，状态包里 speed 仍是 1.45m/s（陈旧值），
+    // 用 speed 判会一直"在走"，对账永远不触发。
+    return _st.valid
+           && std::fabs(_st.vx) < 0.10
+           && std::fabs(_st.yawRate) < 0.20;      // rad/s ≈ 11.5°/s
+}
+
+bool MainController::pinPoseToRtk(double ax, double ay)
+{
+    if (!_map.isActive())
+        return false;
+
+    double lx = 0.0;
+    double ly = 0.0;
+    _map.toLocal(ax, ay, 0.0, &lx, &ly, nullptr);
+
+    _dr.reset(lx, ly);          // 死推算基准对齐真值
+    _st.x = lx;                 // 控制节拍读的是 _st，当场同步，不等下一包
+    _st.y = ly;
+    _vIntX = lx;                // 差分速度积分的基准同步到真值
+    _vIntY = ly;
+    _vIntMs = nowMs();
+    _vIntValid = true;
+    ++_anchorSeq;               // 真发生了一次差分修正 → 到点复核可据此结算
+
+    // 基准改成"这一个点 ↔ 这一个点"：之后 tx = 基准 + (差分增量)，行为一致
+    _rkBaseValid = true;
+    _rkBaseRtkX = ax;
+    _rkBaseRtkY = ay;
+    _rkBaseMapX = ax;
+    _rkBaseMapY = ay;
+    _rkFollowValid = true;
+    _rkFollowX = ax;
+    _rkFollowY = ay;
+    return true;
+}
+
+// ============================================================
 // 把位姿钉到差分推算位置：基准（平移）+ 差分位移
 // 返回 true 表示位姿真的被修正了（_st/_dr 已同步）
 // ============================================================
@@ -892,6 +1059,35 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
     if (_rkReanchorPending)
     {
         _rkReanchorPending = false;
+
+        // ============================================================
+        // 【断流重锚 · 绝对值对账 2026-12-17 现场】
+        // 老口径"位姿不动、基准前移"的前提是：断流那几秒的位移由里程计承担得住。
+        // 里程计一旦跑飞，重锚就把错位永久固化 —— 之后每帧 err 只剩 0.05m，
+        // 差分跟随永远回不去。
+        //
+        // 17:23 那次实证：差分掉固定 4.5s，位姿按最后一帧差分速度 1.45m/s
+        // 积出 6.4m 幻影位移（狗实际只滑了 0.4m，恢复后差分仍原地不动）；
+        // 重锚把这 6.4m 钉进基准，之后服务端重发的 28 条路径全被
+        // "首点距本机 >3m" 拒掉，狗一动不动站到收工。
+        //
+        // 现在：差分固定解 + 狗确实停着 + 偏差 > [Rtk] ReanchorSnapM（默认 1.0m，
+        // 远超格点量化 0.61m 与正常打滑）→ 位姿直接钉回差分。
+        // 狗还在走就不钉（会把真实位移抹掉），保持老口径并在日志里说明。
+        // ============================================================
+        const double gapM = std::hypot(ax - mx, ay - my);
+        if (_cfg.rtkReanchorSnapM > 0.0 && rtkPosFixed(nullptr)
+            && dogStoppedForRtk() && gapM > _cfg.rtkReanchorSnapM
+            && pinPoseToRtk(ax, ay))
+        {
+            qWarning().noquote()
+                << QStringLiteral("[Anchor] 断流重锚对账：位姿与差分差 %1m（>%2m 且狗已停稳）"
+                                  "→ 位姿直接钉回差分(%3, %4)，不保留里程计跑出来的位置")
+                       .arg(gapM, 0, 'f', 2).arg(_cfg.rtkReanchorSnapM, 0, 'f', 2)
+                       .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2);
+            return true;
+        }
+
         _rkBaseRtkX = ax;
         _rkBaseRtkY = ay;
         _rkBaseMapX = mx;
@@ -899,6 +1095,22 @@ bool MainController::applyRtkFollowTo(double ax, double ay, double odomDx, doubl
         _rkFollowValid = true;
         _rkFollowX = ax;
         _rkFollowY = ay;
+        if (gapM > _cfg.rtkReanchorSnapM)
+        {
+            static qint64 s_lastGapLogMs = 0;
+            const qint64 tNow = nowMs();
+            if (tNow - s_lastGapLogMs > 5000)
+            {
+                s_lastGapLogMs = tNow;
+                qWarning().noquote()
+                    << QStringLiteral("[Anchor] 断流重锚：位姿与差分差 %1m，但狗在动"
+                                      "（vx %2m/s · yawRate %3°/s）→ 保持位姿、基准前移，"
+                                      "由逐帧跟随收（停稳时改为一次性钉回）")
+                           .arg(gapM, 0, 'f', 2)
+                           .arg(_st.vx, 0, 'f', 2)
+                           .arg(_st.yawRate * kRadToDeg, 0, 'f', 1);
+            }
+        }
         return false;
     }
 
@@ -1109,25 +1321,42 @@ void MainController::syncRtkFollow()
     if (_rtk->takeStaticRebase())
         _rkReanchorPending = true;
 
-    // 同一帧（同一份差分坐标）重复调用直接跳过：
+    // 同一帧（同一份差分坐标+航向）重复调用直接跳过：
     // ① 串口 10Hz 与 MQ 通道可能各调一次；② 门控拒绝的帧 lastFix 不变但帧时刻变了。
     // 不跳过的话，位姿会被反复拽回同一个差分格点：odom 每拍走掉的增量都被
     // "err→1.5m/s 追平"吃掉，表现为位姿粘住不动、导航以为没到点而一路死走。
-    if (ax == _rkSyncedFixX && ay == _rkSyncedFixY)
+    //
+    // 【2026-12-21 差分直钉】判重必须把航向一起算进来：
+    // 原地转正时固定解往往整拍吐出同一格坐标（位置逐位相同），但航向在变；
+    // 只按位置判重会把"原地转正期间唯一的航向真值"整段跳过 → 对准环拿旧航向
+    // 满舵转、转完残差几十度。所以：
+    //   位置+航向都没变 → 整帧跳过（沿用原逻辑）；
+    //   只有位置没变、航向变了 → 只钉航向，然后直接返回，绝不进位置跟随分支
+    //      （进了就会退回到"位姿粘在格点上"的老问题）。
+    const bool samePos = (ax == _rkSyncedFixX) && (ay == _rkSyncedFixY);
+    const bool sameYaw = (ayaw == _rkSyncedFixYaw);
+    if (samePos && sameYaw)
         return;
+    const bool yawOnly = samePos && !sameYaw;
     _rkSyncedFixMs = fixMs;
     _rkSyncedFixX  = ax;
     _rkSyncedFixY  = ay;
+    _rkSyncedFixYaw = ayaw;
 
-    // 差分航向：带链路延迟（新硬件 1s 左右）的绝对真值，只用来"校准陀螺链的偏置"，
-    // 不能每帧赋给当前朝向。赋值等于把 t-τ 的角度搬到 t：狗以 55°/s 转向时，
-    // 误差就是 55×1.3≈71°；而陀螺链自漂只有约 2.6°/s，1.3s 才 3.4°。
-    // 帧间由 YawStabilizer 的陀螺积分桥接，这里只推进偏置。
+    // 差分航向：绝对真值，链路延迟 τ=Rtk/DelaySec（当前 0.15s）。
+    // 旧口径是"只用来校准陀螺链偏置，不能每帧赋给当前朝向"——那套在"转动就冻结"
+    // 的前提下或许成立，实际结果是整跑不校（见下）。
+    // 现在代价算清楚了：钉到 t-τ 的代价是 τ×ω，τ=0.15、55°/s 转向也就 8°；
+    // 而不钉的代价是残差长期 13~28° 没人纠（4.7m 段横着走 1.4m）。
+    // 8° 有界且转弯结束即归零，20° 无界且永不归零 —— 所以改成直钉。
+    // 帧间由 YawStabilizer 的陀螺积分桥接，并由"12° 监督钳位"兜住上游故障。
     //
-    // 【对准/旋转阶段完全冻结差分航向校准】
-    // 对准阶段狗在原地转，差分航向有 1s+ 延迟，此时校准偏置会把"真实转角"
-    // 当成"陀螺漂移"吃进去，偏置被拽偏几十度 → 航向错 → 满舵来回摆 → 对准失败。
-    // 陀螺链本身 0.2°/s 级精度，15s 对准只漂 3°，完全够用，不差这几秒的校准。
+    // 【2026-12-21 起：对差分航向"直钉"，不再冻结】
+    // 用户现场确认"差分数据稳定、运行期一律相信差分"，YawStabilizer 已改成
+    // 每帧钉到差分(t-τ)、只留 63°/s 的物理速率门 + 175° 野值门；
+    // 原先两层"转动就冻结"（fastTurn / |gyro|>5°/s）已拆除，
+    // 因为狗走路时 gyro_z 常年 17~62°/s，冻结等于整跑都不校（局部残差恒 13~28°）。
+    // 对准阶段现在也照常钉：对准环拿到的是真航向，残差才收敛得准。
     if (_cfg.rtkYawFollow && _map.hasReference())
     {
         const double mapYaw = DogProtocol::radStd(ayaw - _rtkYawZero);
@@ -1149,11 +1378,11 @@ void MainController::syncRtkFollow()
 
         const qint64 yawFixMs = nowY - static_cast<qint64>(_rtkDelaySec * 1000.0);
 
-        // 对准/旋转期的偏置保护由 YawStabilizer 内部两层机制负责：
-        //   1. fastTurn：差分航向变化 >5°/s → 冻结偏置
-        //   2. 陀螺在转：gyro z >5°/s → 冻结偏置
-        // 不需要在这里再加一层对准冻结——多加一层反而导致对准结束后航向
-        // 与差分不一致，狗以为朝对了实际歪着，越走越偏触发重新对准。
+        // 对准/旋转期的保护已全部由 YawStabilizer 内部承担（2026-12-21 差分直钉）：
+        //   速率门：单帧最多吃 63°/s×dt+10°（≤60°）的残差，2~3 帧贴住真值；
+        //   野值门：|err|>175° 单帧丢弃、连续同号 3 帧才认；
+        //   监督钳位：帧间输出最多偏离最近真值 12°，差分断流 >400ms 自动解除。
+        // 这里不再额外冻结，否则对准结束后航向与差分不一致、狗以为朝对了实际歪着。
         _yaw->applyExternalCorrection(localYaw, yawFixMs, fastTurn);
         _st.yaw = _yaw->yaw();
 
@@ -1175,19 +1404,44 @@ void MainController::syncRtkFollow()
         if (_rkYawAlignLogMs == 0 || (nowD - _rkYawAlignLogMs) >= 5000)
         {
             _rkYawAlignLogMs = nowD;
+            // 【口径修正 2026-12-21】原来只打"差分(t-τ)地图"和"当前航向"，
+            // 前者是地图系、后者是局部系，两者天生差一个固定旋转（这次 169.5°），
+            // 现场按这一行判读会误以为航向错了 170°。现在三个同口径量：
+            //   帧内残差 = 钉之前差分与陀螺链的差（每帧应该很小；持续 10° 以上就是
+            //              τ 偏小或差分噪声，能量化：τ 误差 ≈ 残差 ÷ 差分角速度）
+            //   局部残差 = 钉完之后还差多少（≈0 说明钉住了；大说明这帧被野值门拒了）
+            const double localResidualDeg =
+                DogProtocol::radStd(localYaw - _yaw->yaw()) * kRadToDeg;
             qInfo().noquote()
                 << QStringLiteral("[Rtk] 航向对齐：差分(t-τ)地图 %1° · τ=%2s · "
-                                  "帧龄 %3ms · 偏置 %4° · 当前航向 %5°")
+                                  "帧龄 %3ms · 偏置 %4° · 当前航向 %5° · "
+                                  "帧内残差 %6° · 局部残差 %7°")
                        .arg(mapYaw * kRadToDeg, 0, 'f', 1)
                        .arg(_rtkDelaySec, 0, 'f', 2)
                        .arg(nowD - nowY)
                        .arg(_yaw->externalBias() * kRadToDeg, 0, 'f', 2)
-                       .arg(_yaw->yaw() * kRadToDeg, 0, 'f', 1);
+                       .arg(_yaw->yaw() * kRadToDeg, 0, 'f', 1)
+                       .arg(_yaw->lastExtErrDeg(), 0, 'f', 1)
+                       .arg(localResidualDeg, 0, 'f', 1);
         }
     }
 
+    // 【2026-12-21 差分直钉】只有航向变了（原地转正）：航向已经钉完，位置没新信息，
+    // 绝不能进下面的位置跟随 —— 那会把位姿反复拽回同一个格点，表现是"位姿粘住"。
+    if (yawOnly)
+        return;
+
     // 位置跟随：仅在 PosFollow 且位姿走 dr 时生效（角度路径已在上面独立完成）
     if (!_cfg.rtkPosFollow || !_cfg.posePosSourceDr)
+        return;
+
+    // 【2026-12-17】位置跟随只吃固定解。单点解的位置偏 1~4m，而跟随是
+    // "每帧最多 0.35m" 慢慢拖 —— 拖起来一点都不像野值（日志里"差分跟随"
+    // 一直是 0.05~0.10m 的正常小步），几秒就能把位姿整体拖偏几米。
+    // 这一次切在源头：非固定解本拍不做位置跟随，位姿交给里程计（1% 量级）。
+    // 注意上面的航向校准不受影响：双天线定向单独有效时（posFix=1/headFix=3）
+    // 航向仍是可信的，没必要一起停。
+    if (!rtkPosFixed(nullptr))
         return;
 
     const qint64 nowFix = fixMs > 0 ? fixMs : nowMs();
@@ -1606,6 +1860,16 @@ void MainController::updateRtkGuard()
     if (!_rtkHold)
         return;
 
+    // 【2026-12-17】放行必须等"定位解回到固定"。原来只看"差分值连续 N 拍不变"，
+    // 而单点解停在错点上一样满足这条（这就是参考建在单点上的同款骗局）：
+    // 刚停两秒就带着 1~4m 的位置误差继续跑，等于白停。掉固定也走这条通道，
+    // 所以这条判据同时管住"断流恢复"和"掉固定恢复"。
+    if (!rtkPosFixed(nullptr))
+    {
+        _rkGuardGoodN = 0;
+        return;
+    }
+
     // 恢复判据：差分值连续 N 拍不变（稳定落在同一格）且帧新鲜
     const bool valueStable = std::fabs(ax - _rkGuardLastX) < 1e-6
                              && std::fabs(ay - _rkGuardLastY) < 1e-6;
@@ -1618,16 +1882,69 @@ void MainController::updateRtkGuard()
         return;
 
     // 位姿还落后于差分（跳格那次没钉）：趁机在原地一次性落地
+    // 【2026-12-17】这一下是"整体平移位姿"，必须用固定解：单点解稳定地停在
+    // 错点上同样满足上面"连续 N 拍不变"，钉进去就是 1~4m 的错误平移。
     const bool lagging = !_rkFollowValid
                          || std::fabs(ax - _rkFollowX) > 1e-6
                          || std::fabs(ay - _rkFollowY) > 1e-6;
-    if (lagging)
+
+    double mx = 0.0;
+    double my = 0.0;
+    _map.toMap(_st.x, _st.y, _st.yaw, &mx, &my, nullptr);
+    const double gapM = std::hypot(ax - mx, ay - my);
+    const bool bigGap = (_cfg.rtkReanchorSnapM > 0.0
+                         && gapM > _cfg.rtkReanchorSnapM);
+
+    // ============================================================
+    // 【放行前先确认"狗真停稳"】偏差米级时不能边走边慢修：0.35m/帧 追 6m
+    // 要 20 帧，这期间导航拿着错位姿算方位角，狗直接跑偏。
+    // 状态包只有 1Hz，"停稳"最多晚 1s 到 —— 那就先别放行，继续停车等一拍。
+    // 防卡死：最多等 3s（状态包本身异常时不至于一直不放行）。
+    // ============================================================
+    if (bigGap && !dogStoppedForRtk())
+    {
+        const qint64 tWait = nowMs();
+        if (_rkReleaseWaitMs == 0)
+            _rkReleaseWaitMs = tWait;
+        if ((tWait - _rkReleaseWaitMs) < 3000)
+        {
+            if (tWait - _rkHoldLogMs >= 2000)
+            {
+                _rkHoldLogMs = tWait;
+                qWarning().noquote()
+                    << QStringLiteral("[Rtk] 恢复对账：位姿与差分差 %1m，等狗体速度确认停稳"
+                                      "（vx %2m/s，已等 %3ms）后再钉位姿")
+                           .arg(gapM, 0, 'f', 2)
+                           .arg(_st.vx, 0, 'f', 2)
+                           .arg(tWait - _rkReleaseWaitMs);
+            }
+            return;              // 保持停车
+        }
+        qWarning().noquote()
+            << QStringLiteral("[Rtk] 恢复对账：等停稳超时 3s（vx %1m/s），位姿差 %2m，"
+                              "按逐帧跟随收")
+                   .arg(_st.vx, 0, 'f', 2).arg(gapM, 0, 'f', 2);
+    }
+    _rkReleaseWaitMs = 0;
+
+    if (bigGap && dogStoppedForRtk() && pinPoseToRtk(ax, ay))
+    {
+        qWarning().noquote()
+            << QStringLiteral("[Anchor] 恢复对账：位姿与差分差 %1m（>%2m，狗停稳）"
+                              "→ 直接钉回差分(%3, %4)，不再逐帧慢拖")
+                   .arg(gapM, 0, 'f', 2).arg(_cfg.rtkReanchorSnapM, 0, 'f', 2)
+                   .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2);
+    }
+    else if (lagging)
+    {
         applyRtkFollowTo(ax, ay);
+    }
 
     _rtkHold = false;
     _rkGuardGoodN = 0;
     qWarning().noquote()
-        << QStringLiteral("[Rtk] 差分已恢复（连续 %1 帧稳定，差分(%2, %3)）→ 继续执行当前任务")
+        << QStringLiteral("[Rtk] 差分已恢复/解已回到固定（连续 %1 帧稳定，差分(%2, %3)）"
+                          "→ 继续执行当前任务")
                .arg(_cfg.rtkGuardRecoverFrames)
                .arg(ax, 0, 'f', 2).arg(ay, 0, 'f', 2);
     _rkHoldLogMs = now;

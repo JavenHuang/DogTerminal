@@ -239,6 +239,15 @@ public:
         // 使实际前进方向对准路径。关掉它就回到"只管航向、不管实际走向"。
         bool   legCrabComp;
         double legCrabMaxRad;         // |β| 上限（默认 20°）
+        // 【2026-12-22 现场】直行段的航向反馈改用"航迹角"（0.35m 位移方向），
+        // 不再用被步态摆动带跑的体轴航向。四足 trot 时机身以 ~1Hz、±20~30° 摆，
+        // 差分航向是刚性装在天线上的，测到的就是这个摆动 —— 拿它闭环就是每秒
+        // 打一次满舵，视觉上就是"左右扭"。航迹角不受机身摆动影响，只反映真实走向。
+        // 关掉（StraightUseCourse=false）即回到旧的"体轴航向 + β 补偿"。
+        bool   straightUseCourse;
+        // 转正期间允许的最大位移（实测：一次 125° 原地转正会平移 0.8~0.9m，
+        // 是腿足打滑 + 起转前进量叠加出来的"画弧"）。超过它就不再给前进量。
+        double alignMaxDriftM;
         double legNearSlowM;          // 距当前航点多远开始收油（默认 2.0m）
         double legNearSpeedMps;       // 收油后的速度（默认 0.5m/s）
         // ---- 边走边转（2026-12-04）----
@@ -329,6 +338,8 @@ public:
             , legCteIntMaxRad(2.0 * 3.14159265358979323846 / 180.0)
             , legCrabComp(true)
             , legCrabMaxRad(20.0 * 3.14159265358979323846 / 180.0)
+            , straightUseCourse(true)
+            , alignMaxDriftM(0.35)
             , legNearSlowM(2.0)
             , legNearSpeedMps(0.5)
             , moveTurnStopRad(35.0 * 3.14159265358979323846 / 180.0)
@@ -359,9 +370,18 @@ public:
     void startRotate(quint32 taskId, double currentYaw, double angleRad, bool absolute,
                      double maxTurnRate, double toleranceRad, qint64 timeoutMs);
     void cancel();  // 取消当前任务（发 MR_FAILED + stopRequested，硬停车）
+    // 带原因中止当前任务：一条 MR_FAILED（原因原样带进反馈），然后硬停车。
+    // 与 cancel() 的区别只在 message —— 现场要看"为什么停"（差分掉固定、狗失联…）。
+    void abortWithReason(const QString &reason);
     bool isActive() const { return _phase != Phase_Idle; }
     bool isPathMode() const { return _pathMode; }
     bool isRotationActive() const { return _phase == Phase_Rotate; }
+    // 【2026-12-21 18:58 现场 · task2150159655】
+    // 纯旋转任务不改 _targetX/_targetY，它俩还留着上一段路径/补段的末点。
+    // 到点复核拿"残留目标 vs 当前位姿"算残差 → 凭空 7.22m → 把一次
+    // "旋转 1.62° 已到位"的成功任务报成 MR_FAILED，服务端按未到点重规划。
+    // 复核只对位置任务成立，旋转任务用这个标志跳过。
+    bool lastWasRotate() const { return _lastWasRotate; }
     // 软到达：已发过一次 MR_ARRIVED，仍在前进等下一个任务。
     // 抢占这种任务时不再补发 MR_CANCELLED，避免同一任务出现两次结束事件。
     bool isSoftArrived() const { return _phase == Phase_SoftArrived; }
@@ -383,6 +403,17 @@ public:
     // 但到达/结束时上报的必须是新 taskId，否则新任务永远没有结束事件，
     // 服务端 anyTaskPending 会一直判"在忙"。
     void setTaskId(quint32 id) { _taskId = id; }
+    // ============================================================
+    // 【航向不可信 → 限速 · 2026-12-21 现场】
+    // 17:49 task5：差分航向与里程计航向的绝对差从 0.1° 一夜之间变成
+    // 37.3→57.5→58.8°，狗的内环按错航向跑，直行段自己甩 -57°/s，
+    // 2 秒横距 0.65→2.71m 撞上障碍物。RtkPoseTracker 现在会把
+    // "差分与里程计航向相差 >20° 持续 ≥1s" 报成本标志，导航侧只做一件事：
+    // 把现实速度压到 0.5m/s（转向照旧），给它留出发现偏差的时间窗。
+    // 不清任务、不打断对准——降速是可逆的，停车不是。
+    // ============================================================
+    void setYawSuspect(bool on);
+    bool yawSuspect() const { return _yawSuspect; }
     // 当前任务的局部坐标目标（到点复核要用它反算地图残差）
     double targetLocalX() const { return _targetX; }
     double targetLocalY() const { return _targetY; }
@@ -453,11 +484,12 @@ private:
     double _targetY;
     double _maxSpeed;
     double _arriveRadius;
-    // 【到位逼近】2026-12-09 17:25 现场：末端一律停在 0.40m 半径上（日志剩 0.399/0.398/
-    // 0.336m），服务端（到达半径 1.00m）却继续每 1s 重发"当前位置→同一末点"，
-    // 狗就卡在离点 0.4m 的地方原地扭。这里把"停车上报"的真正半径单独拉出来：
-    // 进 0.40m 只表示该收油，继续以 creep 贴到 _arriveStopRadius 内才停车上报，
-    // 贴着点站住，服务端才会推进下一段。逼近阶段最多 2000ms，超时按现状上报。
+    // 【停车并上报的真正半径】2026-12-09 17:25 现场：末端一律停在 0.40m 半径上
+    // （日志剩 0.399/0.398/0.336m），服务端（到达半径 1.00m）却继续每 1s 重发
+    // "当前位置→同一末点"，狗卡在离点 0.4m 的地方原地扭。
+    // 2026-12-10 口径：服务端判点 1m、终端钳到 0.30m，就在 0.30m 停车、静稳后上报，
+    // 所以本值默认等于 _arriveRadius（到即停）；只有显式配置成更小时才走
+    // "进环先收油、再 creep 贴点"的两段式，贴点阶段最多 2000ms，超时按现状上报。
     double _arriveStopRadius;
     qint64 _approachMs;
     qint64 _timeoutMs;
@@ -526,6 +558,9 @@ private:
     qint64 _simpleAlignMs = 0;       // 本次对准起始时刻
     bool _simpleAlignLogged = false;
     double _simpleRateF = 0.0;           // rad/s，顺时针为正（优先用差分航向算，退回状态包陀螺）
+    // 本次对准累计转过的角度（rad）。用于"转了 200° 还偏着"的硬止损：
+    // 19:08 现场出现过对准阶段绕目标连转多圈、15s 超时后重新计时继续转。
+    double _simpleAlignAccumRad = 0.0;
     // 前瞻专用的慢滤波转速（0.60s）：快滤波会把 1Hz 步态摆动放大成 ±10° 假前瞻
     double _legRateLead = 0.0;
     // 本段到末点的最近距离（过点判定：最近 ≤1m 又远离 → 判到达）
@@ -535,6 +570,16 @@ private:
     double _trkRefX = 0.0;
     double _trkRefY = 0.0;
     qint64 _trkRefMs = 0;
+    // 【2026-12-22】航迹角（0.35m 位移方向）——直行反馈用它，不用体轴航向
+    // 【2026-12-23】单样本不做反馈量：0.35m@1.35m/s 只有 0.26s，落在步态蛇形
+    // （波长≈1m、机身 ±30°/s）以内，单样本方向 ±18°；改成 α=0.25 环回 EMA，
+    // 等效窗口 ≈1.4m / 滞后 ≈0.5s，样本噪声降到 ±5°（同日 `行进校核` 1.3m 尺度实测）。
+    double _legCourse = 0.0;
+    bool   _legCourseValid = false;
+    qint64 _legCourseMs = 0;
+    // 【2026-12-23】直行舵量斜坡：上一帧真正发出去的 turn（joy）。舵量响应必须慢过
+    // 一个步态周期，否则控制器会与机身摆动同相，越修越扭。
+    double _simpleTrOut = 0.0;
     int    _legPassFixN = 0;             // 本段"越过末点后回点"的纠偏次数（只允许 1 次）
     // 到点停稳确认：进半径先停车，等位姿静下来再上报完成
     qint64 _arriveHoldMs = 0;
@@ -555,6 +600,9 @@ private:
     qint64 _simpleAlignDoneMs = 0;       // 上次转正完成时刻（停车重转冷却）
     qint64 _simpleKickMs = 0;            // 转不动的"起转"节流
     qint64 _simpleAlignBeginMs = 0;      // 本次对准的累计起点（20s 硬止损用）
+    double _alignStartX = 0.0;           // 本次对准起点（局部系，结束时报平移量）
+    double _alignStartY = 0.0;
+    bool   _alignStartValid = false;
     // 本段方向（局部系，进入段时锁定）
     double _legHeading = 0.0;
     // 偏航角 β = 实测航迹角 − 体轴航向。狗体步态左右不对称、天线与体轴不平行、
@@ -609,6 +657,16 @@ private:
     // 防跑飞：起始距离 + 持续计时（方向判反时无此保护会满速跑出几十米）
     double _startDist = 0.0;
     qint64 _escapeSinceMs = 0;
+    // 航向不可信限速（由 setYawSuspect 置位，见上面的说明）
+    bool   _yawSuspect = false;
+    // 横距硬门：偏离段线 >1.5m 且剩余 >2m 持续 1s → 停车重起对准。
+    // 2026-12-21 17:49 task5：横距 0.65→2.50→2.71m 一路涨，SimpleLeg 只把
+    // 横距折成 ≤12° 的航向偏置（2.5m/14.4m=10.6° 连限幅都没到），没有任何
+    // 硬门，狗就这么斜着跑进障碍物。计时 + 次数上限防止来回打转。
+    qint64 _latGuardSinceMs = 0;
+    int    _latGuardFixN = 0;
+    // 上一条任务是不是纯旋转（决定 MainController 要不要做位置到点复核）
+    bool   _lastWasRotate = false;
     // 最近一次"失败硬停车"的时刻与末点（局部坐标），供 abortCooldown 判重发
     qint64 _abortMs = 0;
     QPointF _abortGoal;
@@ -623,6 +681,7 @@ private:
     bool _joyGainInit = false;   // 首次启动时用 JoyLinearScale 作初值
     double _lastFwdJoy = 0.0;  // 上一帧实际下发的归一化前进量（用于反算）
     qint64 _satWarnMs = 0;     // 速度饱和告警限流（ms）
+    qint64 _satCondMs = 0;     // 速度饱和条件起始时刻（连续 1.5s 才报，滤换档/起步瞬态）
     // 转向指令斜率限制状态：上一帧下发的转向量。用于抑制指令阶跃导致的极限环。
     double _lastTurnJoy = 0.0;
     bool _lastTurnJoyValid = false;

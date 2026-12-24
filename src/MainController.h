@@ -97,6 +97,9 @@ private:
     void dispatchMessage(quint16 msgType, const QByteArray &body);
 
     void cancelActiveTask(DogProtocol::MoveResult result, const QString &reason) override;
+    // 运行中掉固定解：硬停车 + 一条带原因的 MR_FAILED + 打日志（结果由 Navigator 的
+    // finished 信号统一上报，这里不重复发反馈）。
+    void abortTaskForRtkLoss(const QString &reason);
     void enterVelocityMode() override;
     void exitVelocityMode(bool sendZero) override;
     void beginControlAcquire() override;
@@ -110,6 +113,18 @@ private:
     quint64 _rtcmMsgs;     // MQ(rtcm) 收到的 RTCM 条数
     quint64 _rtcmBytes;    // 累计写进串口的字节数
     quint64 _rtcmFail;     // 写串口失败次数（串口没开/缓冲满）
+
+    // ---- RTCM 下行字节体检（只读，[Rtk] RtcmAudit=1）----
+    // 目的唯一：回答"我们收到并写给接收机的字节，本身是不是好的"。
+    // 不参与任何决策，不缓存转发内容，不改变写串口时序（先写，后体检）。
+    QByteArray _rtcmAuditBuf;  // 跨 MQ 消息接帧用：一帧可能被拆到两条消息里
+    quint64 _rtcmFrameGood = 0;    // CRC24Q 通过的帧
+    quint64 _rtcmFrameBad = 0;     // CRC24Q 不通过的帧（真出问题才不为 0）
+    quint64 _rtcmJunkBytes = 0;    // 帧外字节：历元分隔符、混进来的 NMEA 等
+    quint64 _rtcmNmeaSent = 0;     // 帧外字节中以 '$' 开头的句子数（源混 NMEA 的证据）
+    quint64 _rtcmBadShown = 0;     // 已打印过 hex 的坏帧条数（节流）
+    qint64  _rtcmBadLogMs = 0;     // 上一次"坏帧告警"的时刻（节流）
+    void auditRtcm(const QByteArray &data);
     CalibPanel *_panel;    // 差分/标定状态面板（[Rtk] Enabled=true 时创建）
     QString _panelKey;
     DogClientBase *_dog;   // 具体实现由 [Dog] Driver 决定（udp / sdk）
@@ -188,6 +203,10 @@ private:
     qint64 _rkSyncedFixMs = 0;
     double _rkSyncedFixX = 1e9;
     double _rkSyncedFixY = 1e9;
+    // 【2026-12-21 差分直钉】判重必须把航向一起算：原地转正时位置几乎不动
+    // （固定解常常整拍吐出同一格坐标），但航向在变；只按位置判重会把
+    // "原地转正期间唯一的航向真值"整段跳过 → 对准环拿旧航向满舵转。
+    double _rkSyncedFixYaw = 1e9;   // 初值 1e9 = 首帧一定不等、一定处理
 
     // 【断流重锚】差分断流超过阈值时，下一帧带回的是"整段累积位移"而不是漂移。
     // 实测本机日志：最大间隔 1558ms，随后单帧 1.82m / 2.85m（1.5×1.9m/s）。
@@ -241,6 +260,9 @@ private:
     double _rkGuardLastY = 0.0;
     qint64 _rkGuardLastChangeMs = 0; // 差分值上次变化的时刻（算物理允许步长）
     int    _rkGuardGoodN = 0;        // 恢复判据：连续稳定帧数
+    // 恢复时"等狗体速度确认停稳"的起点（0=没在等）。偏差米级时要先确认狗真停稳
+    // 才能把位姿钉回差分；状态包 1Hz，停稳最多晚 1s 到。防卡死：最多等 3s。
+    qint64 _rkReleaseWaitMs = 0;
     qint64 _rkLagHoldMs = 0;         // 上次"偏差主动停车"的时刻（防连环停）
     qint64 _rkHoldLogMs = 0;         // 停车/恢复日志限流
     bool   _rkGuardSeen = false;
@@ -251,6 +273,13 @@ private:
     // （pose(t) = RTK(t-τ) + [odom(t) - odom(t-τ)]）。τ 未知/为 0 时传 0，
     // 行为与旧版一致。
     bool applyRtkFollowTo(double ax, double ay, double odomDx = 0.0, double odomDy = 0.0);
+    // 【绝对值对账 2026-12-17】把位姿一步钉到差分真值（不是 0.35m/帧慢慢拖）。
+    // 只在"差分固定解 + 狗确实停着 + 偏差 > ReanchorSnapM"时用：
+    // 断流重锚、掉固定/断流恢复这两个时刻。狗在走时绝不调用（会把真实位移抹掉）。
+    bool pinPoseToRtk(double ax, double ay);
+    // 判"狗确实停着"：用狗体 vx + yawRate，**不用 _st.speed** ——
+    // 现场状态包里的 speed 会停在掉解前那一帧（实测停了还是 1.45m/s）。
+    bool dogStoppedForRtk() const;
     // 每收到一帧差分（已被跳变门控接受）调用一次
     void syncRtkFollow();
     // 取消某任务"待发布的到点复核结果"：新任务抢占时调用，
@@ -293,6 +322,17 @@ private:
     qint64 _linkLostSinceMs = 0;
     DogProtocol::TerminalStatus _status;
 
+    // 最近一拍"定位解是否达到可移动门槛"（控制节拍 20Hz 刷新）。
+    // 两个用途：① 上报 DogState.calibrated（与固定解绑定，服务端据此决定要不要下发任务）；
+    //         ② 运行中掉固定的判定，不需要每拍再查一遍差分帧。
+    bool _rtkFixedNow = false;
+    // 连续不达标的起点（0=当前达标）。用于 [Rtk] LossStopMs 去抖：
+    // 固定↔浮点单帧抖动不停车，连续掉超过该时长才停。
+    qint64 _rtkUnfixedSinceMs = 0;
+    // 掉固定后"停车等解恢复"的起点（0=没在等）。超过 [Rtk] LossAbortMs 才判 FAILED。
+    // 【2026-12-17】掉固定不再立刻中止任务：停车等，解回到固定后原地钉位姿续跑。
+    qint64 _rtkLossHoldMs = 0;
+
     // 里程计坐标系跳变检测：狗端 odom 重置（遥控接管/模式切换）时平移地图参考保持连续
     void compensateOdomJump(const DogOdom &odom);
     // 重建地图参考（尺度从 YawStabilizer 取，参考变更后仍沿用）
@@ -301,6 +341,12 @@ private:
     // 标定只做一次：成功即 _autoCalibDone=true，之后 Router 拒收一切重标定
     bool mapReferenceLocked() const override { return _autoCalibDone; }
     bool rtkFixFresh(qint64 *ageMs) const override;
+    // 定位解是否达到"可移动"门槛（KSXT 定位解状态 ≥ [Rtk] FixMinState，默认只认固定解）
+    bool rtkPosFixed(qint64 *ageMs) const override;
+    // 差分"能不能当基准用"（比 rtkPosFixed 更严）：定位解固定 + 双天线定向有效。
+    // 建地图参考、静止期判"接收机重解"、跳变门限 3 帧放行 这三处都必须过它 ——
+    // 单点解的位置误差 1~4m，一旦被当基准写进地图，服务端按经纬度下发的点整体偏。
+    bool rtkAnchorFixOk(qint64 *ageMs) const;
     // 启动自动标定：等差分"停稳且不漂"再建参考，替代人工 mapreset。
     // 返回 true 表示本次调用完成了标定（调用方据此打一条日志）。
     bool tryAutoMapReset(double localX, double localY);

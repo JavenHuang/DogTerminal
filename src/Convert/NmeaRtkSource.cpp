@@ -205,9 +205,10 @@ QString NmeaRtkSource::describe() const
         .arg(_cfg.rtkNmeaHeadingNorth ? QStringLiteral("北0") : QStringLiteral("东0"))
         // 语义以代码为准：NmeaYSign<0 → y = -ySouth（北正）；>0 → y = ySouth（南正）
         .arg(_cfg.rtkNmeaYSign < 0 ? QStringLiteral("北正(-n)") : QStringLiteral("南正(+n)"))
-        .arg(_cfg.rtkNmeaLog >= 2 ? QStringLiteral("KSXT+GNSH")
-                                  : (_cfg.rtkNmeaLog >= 1 ? QStringLiteral("KSXT")
-                                                          : QStringLiteral("关")));
+        .arg(_cfg.rtkNmeaLog >= 3 ? QStringLiteral("原句(每帧)")
+                                  : (_cfg.rtkNmeaLog >= 2 ? QStringLiteral("KSXT+GNSH")
+                                                          : (_cfg.rtkNmeaLog >= 1 ? QStringLiteral("KSXT")
+                                                                                  : QStringLiteral("关"))));
 }
 
 bool NmeaRtkSource::start()
@@ -416,6 +417,21 @@ void NmeaRtkSource::handleLine(const QByteArray &line)
     if (!line.startsWith('$'))
         return;                            // 半行/噪声，直接丢
 
+    // 【现场 2026-12-18】接收机把输入口收到的 NMEA（源头混在 RTCM 流里的 $GNRMC）
+    // 加了一个 "command," 前缀，原样透传到输出口：$command,GNRMC,...
+    // 前缀插在 "$" 和句子名之间，而校验和是按原文算的 —— 这类句子必然 100% 校验失败。
+    // 实测 1Hz、每轮 300~380 条，如果继续计入 _badChecksum 会把真正的坏帧淹没，
+    // 所以单独计数（日志里的"回显"列），并保留接收机改坏句子的证据。
+    if (line.startsWith("$command,"))
+    {
+        if (_cmdEcho == 0)
+            qInfo().noquote()
+                << QStringLiteral("[Nmea] 接收机透传 $command 句子（已知噪声，单独计数不再计入校验错）：%1")
+                       .arg(QString::fromLatin1(line.left(60).toPercentEncoding()));
+        ++_cmdEcho;
+        return;
+    }
+
     QByteArray payload;
     if (!checksumOk(line, &payload))
     {
@@ -435,9 +451,35 @@ void NmeaRtkSource::handleLine(const QByteArray &line)
         qInfo().noquote() << QStringLiteral("[Nmea] 首帧原样: %1").arg(QString::fromLocal8Bit(line));
     }
 
+    // 原始整句回显。
+    //   NmeaLog=raw(3)：每帧原样输出（含校验和、含 GSV/GGA 等全部句子），
+    //     不节流、不做任何字段加工 —— 给人自己看或自己拿脚本解析。
+    //   其它取值：按 RawLogSec（默认 10s）只回显 KSXT/GNSH，方便对照字段位置。
     const QList<QByteArray> f = payload.split(',');
     if (f.isEmpty())
         return;
+    if (_cfg.rtkNmeaLog >= 3)
+    {
+        qInfo().noquote() << QStringLiteral("[NmeaRaw] %1").arg(QString::fromLocal8Bit(line));
+    }
+    else if (_cfg.rtkRawLogSec > 0 && _firstLines >= 3)
+    {
+        qint64 *lastMs = nullptr;
+        if (f.at(0).endsWith("KSXT"))
+            lastMs = &_lastRawLogMs;
+        else if (f.at(0).endsWith("GNSH") || f.at(0).endsWith("GNS"))
+            lastMs = &_lastRawGnshMs;
+        if (lastMs)
+        {
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            if (*lastMs == 0 || (nowMs - *lastMs) >= qint64(_cfg.rtkRawLogSec) * 1000)
+            {
+                *lastMs = nowMs;
+                qInfo().noquote() << QStringLiteral("[NmeaRaw] %1")
+                                         .arg(QString::fromLocal8Bit(line));
+            }
+        }
+    }
     if (f.at(0).endsWith("KSXT"))
         parseKsxt(f);
     else if (f.at(0).endsWith("GNSH") || f.at(0).endsWith("GNS"))
@@ -485,7 +527,8 @@ void NmeaRtkSource::parseGnsh(const QList<QByteArray> &f)
     nmeaTimeToSec(f.at(1), &sec);
     _gSecOfDay = sec;
 
-    if (_cfg.rtkNmeaLog >= 2)
+    // == 2（ksxt/all 之外）：raw 模式只要原句，不再叠加字段视图
+    if (_cfg.rtkNmeaLog == 2)
     {
         const qint64 dtMs = (_lastGFrameMs > 0) ? (_gMs - _lastGFrameMs) : -1;
         _lastGFrameMs = _gMs;
@@ -554,6 +597,44 @@ void NmeaRtkSource::parseKsxt(const QList<QByteArray> &f)
     _hasKsxt = true;
     _lastPoseMs = _kMs;
 
+    // ---------- KSXT 解状态（差分是否成功） ----------
+    // 字段布局（0 基，与 KSXT 常见定义一致）：
+    //   f[5]=方位角  f[6]=俯仰  f[7]=速度角  f[8]=速度(km/h)  f[9]=横滚
+    //   f[10]=定位解状态  f[11]=定向解状态  f[12]=定向星数  f[13]=定位星数
+    // 只在数值落在 0~3 时采用，避免不同固件字段错位时把噪声当状态。
+    if (f.size() >= 14)
+    {
+        bool okPos = false, okHead = false;
+        const int pos = f.at(10).trimmed().toInt(&okPos);
+        const int head = f.at(11).trimmed().toInt(&okHead);
+        const int oldPos = _posFixState;
+        if (okPos && pos >= 0 && pos <= 3)
+        {
+            _posFixState = pos;
+            _fixStateMs = _kMs;
+        }
+        if (okHead && head >= 0 && head <= 3)
+            _headFixState = head;
+        _headSats = f.at(12).trimmed().toInt();
+        _posSats = f.at(13).trimmed().toInt();
+
+        // 状态变化只打一条：现场最关心的是"RTCM 到了没（1→2/3）""双天线锁了没"。
+        if (_posFixState != oldPos)
+        {
+            ++_fixChangeN;
+            if (_posFixState >= 2)
+                qInfo().noquote() << QStringLiteral(
+                    "[Nmea] 定位解进入 RTK %1：状态=%2 星数=%3")
+                    .arg(_posFixState == 3 ? QStringLiteral("固定")
+                                           : QStringLiteral("浮点"))
+                    .arg(_posFixState).arg(_posSats);
+            else
+                qWarning().noquote() << QStringLiteral(
+                    "[Nmea] 定位解降级：状态=%1（0 未定位 / 1 单点，移动类任务会被拒绝）")
+                    .arg(_posFixState);
+        }
+    }
+
     emitPose();
 }
 
@@ -619,14 +700,16 @@ void NmeaRtkSource::emitPose()
     if (onPose)
         onPose(cmd);
 
-    // 原始帧日志（[Rtk] NmeaLog>=1）：一行一帧，可直接导进 Excel 算频率/精度/延迟
-    if (_cfg.rtkNmeaLog >= 1)
+    // 原始帧日志（[Rtk] NmeaLog=1/2）：一行一帧，可直接导进 Excel 算频率/精度/延迟
+    // raw(3) 模式不打这里：那种模式只要未加工的原句。
+    if (_cfg.rtkNmeaLog >= 1 && _cfg.rtkNmeaLog <= 2)
     {
         const qint64 dtMs = (_lastKFrameMs > 0) ? (_kMs - _lastKFrameMs) : -1;
         _lastKFrameMs = _kMs;
         qInfo().noquote()
             << QStringLiteral("[NmeaF] %1 lat=%2 lon=%3 alt=%4 e=%5 y=%6 u=%7 "
-                              "yawRaw=%8 yawMap=%9 fix=%10 sats=%11 hdop=%12 sep=%13")
+                              "yawRaw=%8 yawMap=%9 fix=%10 sats=%11 hdop=%12 sep=%13 "
+                              "posFix=%14 headFix=%15")
                    .arg(framePrefix("KSXT", _kMs, _kSecOfDay, dtMs))
                    .arg(_kLat, 0, 'f', 7).arg(_kLon, 0, 'f', 7).arg(_kAlt, 0, 'f', 3)
                    .arg(e, 0, 'f', 3).arg(ySouth, 0, 'f', 3).arg(u, 0, 'f', 3)
@@ -634,7 +717,9 @@ void NmeaRtkSource::emitPose()
                    .arg(_gFix.isEmpty() ? QStringLiteral("--") : QString::fromLatin1(_gFix))
                    .arg(_gSats)
                    .arg(_gHdop >= 0.0 ? QString::number(_gHdop, 'f', 2) : QStringLiteral("--"))
-                   .arg(_lastSepM >= 0.0 ? QString::number(_lastSepM, 'f', 2) : QStringLiteral("--"));
+                   .arg(_lastSepM >= 0.0 ? QString::number(_lastSepM, 'f', 2) : QStringLiteral("--"))
+                   // 0 未定位 / 1 单点 / 2 RTK 浮点 / 3 RTK 固定（-1 表示这帧没带）
+                   .arg(_posFixState).arg(_headFixState);
     }
 
     logStats(_kMs);
@@ -707,9 +792,10 @@ void NmeaRtkSource::logStats(qint64 now)
     }
 
     qInfo().noquote()
-        << QStringLiteral("[Nmea] %1 行/%2 校验错/%3 字段错/%4 帧  sep=%5m")
+        << QStringLiteral("[Nmea] %1 行/%2 校验错/%3 回显/%4 字段错/%5 帧  sep=%6m")
                .arg(_lines)
                .arg(_badChecksum)
+               .arg(_cmdEcho)
                .arg(_badFields)
                .arg(_poses)
                .arg(sep >= 0.0 ? QString::number(sep, 'f', 2) : QStringLiteral("--"));

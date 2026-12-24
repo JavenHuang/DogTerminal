@@ -113,6 +113,7 @@ void MainController::onNavFinished(quint32 taskId, DogProtocol::MoveResult resul
     }
 
     if (_cfg.navArriveVerify && result == DogProtocol::MR_ARRIVED
+        && !_navigator->lastWasRotate()
         && !_avHold && (_avFixLeft > 0 || _avTaskId != taskId))
     {
         // 补段配额按"任务"计：只有换了 taskId 才重置（必须在覆盖 _avTaskId 之前判定）。
@@ -196,14 +197,16 @@ void MainController::maybeFinishArriveVerify(qint64 nowMs)
                    .arg(_cfg.navArriveMaxFix - _avFixLeft)
                    .arg(_cfg.navArriveFixRadiusM, 0, 'f', 2)
                    .arg(_avFixLeft);
-        // 修正段用小速度：到达半径只有 0.1m，按巡航速度冲进去必然过冲、
+        // 修正段用小速度：到达半径只有 0.18m，按巡航速度冲进去必然过冲、
         // 再反向找点，来回蹭几次就把复核窗口耗掉。0.35m/s 时单帧位移 1.7cm。
+        // 【2026-12-11】半径 0.10→0.18、超时 30s→60s：0.10m 比定位精度还小，
+        // 19:08 那次补段绕圈 30s 仍剩 0.267m，直接超时失败。
         // 【注意】MaxLinearSpeed 现在可为 0（= 不钳、按服务端值），不能直接拿来取 min，
         // 否则 0 会让补段速度变 0、狗原地卡死。只在配置为正时才参与取小。
         const double cfgCap = _navigator->params().maxLinearSpeed;
         const double fixSpeed = (cfgCap > 0.0) ? qMin(cfgCap, 0.35) : 0.35;
         _navigator->start(_avTaskId, tx, ty, fixSpeed,
-                          _cfg.navArriveFixRadiusM, 30000);
+                          _cfg.navArriveFixRadiusM, 60000);
         return;
     }
 
@@ -272,6 +275,102 @@ void MainController::onControlTick()
     // 差分异常守门先跑：断流/坐标跳动时先停车，20Hz 节拍里判，不依赖差分帧到达
     updateRtkGuard();
 
+    // ---- 定位解门槛：每拍刷新一次（只读差分状态成员，开销可忽略）----
+    // ① 供 DogState.calibrated 上报（见 ReportService::buildDogState）
+    // ② 供下面的"运行中掉固定"判定；fixAge = 解状态帧多久没更新
+    qint64 fixAge = -1;
+    _rtkFixedNow = rtkPosFixed(&fixAge);
+
+    // ---- 运行中掉固定解：就地停车等解恢复（2026-12-17 起不再中止任务）----
+    // 为什么必须停：定位解一旦退回单点/浮点，位置误差是米级，继续拿它闭环
+    // 等于闭着眼走，到点判定也跟着错（服务端按同一份错位置判到达，看着"到点"
+    // 实际偏 1~2m）。掉固定期间宁可停着等。
+    //
+    // 与"断流"共用同一条停车通道（_rtkHold）：解回到固定后 updateRtkGuard
+    // 原地把位姿钉到差分再放行，同一个任务接着跑，剩余距离不丢。
+    // 只有停满 [Rtk] LossAbortMs（默认 180s）还回不来才判失败。
+    // 去抖：连续不达标超过 Rtk/LossStopMs（默认 500ms）才停，躲开单帧抖动。
+    const bool fixFrameLost = (fixAge < 0)
+                              || (fixAge > static_cast<qint64>(_cfg.rtkGuardStaleMs));
+    // 停车等待通道是否可用：释放条件写在 updateRtkGuard 里，而它开头就按这三个
+    // 开关早退。开关关了却还置 _rtkHold，没人负责放行 → 狗永远零速。
+    // 这种情况退回老口径（直接中止任务）。
+    const bool canHoldLoss = _cfg.rtkGuardStop && _cfg.rtkPosFollow
+                             && _cfg.posePosSourceDr;
+    if (_navigator->isActive() || _velCtrlActive)
+    {
+        if (_rtkFixedNow || fixFrameLost)
+        {
+            _rtkUnfixedSinceMs = 0;              // 达标 / 断流暂挂：都不算"掉解"
+            _rtkLossHoldMs = 0;                  // 解回来了：清"等了多久"的计时
+        }
+        else if (_rtkUnfixedSinceMs == 0)
+        {
+            _rtkUnfixedSinceMs = nowMs();
+        }
+        else if ((nowMs() - _rtkUnfixedSinceMs) >= _cfg.rtkLossStopMs)
+        {
+            // ============================================================
+            // 【2026-12-17】掉固定不再直接判任务失败，改成和"断流"同一条路：
+            // 置 _rtkHold → NavBridge 只发零速、不推进导航；解回到固定后由
+            // updateRtkGuard 原地把位姿钉到差分、再清 _rtkHold，同一个任务从
+            // 停下这一点接着跑（导航内部的剩余距离保留，不用服务端重发）。
+            //
+            // 为什么改：原来这里直接 abortTaskForRtkLoss → MR_FAILED 把整条
+            // 路径报废。现场表现是"差分恢复了狗也不动"，服务端重发又被
+            // "首点距本机 >3m" 拒掉（那一轮位姿在断流里跑飞了 6.4m），狗就
+            // 一直站到收工。停着等最多损失几秒，报废整条路径的代价大得多。
+            // 兜底：停满 [Rtk] LossAbortMs（默认 180s）还回不来才 FAILED ——
+            // 那时基本只能人工介入，再等也没意义。
+            // ============================================================
+            if (!canHoldLoss)
+            {
+                // 停车通道不可用：退回"就地停车 + 中止任务"，等业务侧重发
+                const QString why = QStringLiteral(
+                    "差分定位解丢失（定位解状态 < %1，解状态帧 %2ms 前更新），就地停车中止任务")
+                    .arg(_cfg.rtkFixMinState).arg(fixAge);
+                _rtkUnfixedSinceMs = 0;
+                abortTaskForRtkLoss(why);
+                _report->update();
+                return;
+            }
+
+            if (_rtkLossHoldMs == 0)
+            {
+                _rtkLossHoldMs = nowMs();
+                if (!_rtkHold)
+                {
+                    _rtkHold = true;
+                    _rtkHoldWhy = QStringLiteral("定位解不足（解状态帧 %1ms 前更新）").arg(fixAge);
+                    qWarning().noquote()
+                        << QStringLiteral("[Rtk] 定位解掉固定（解状态帧 %1ms 前更新，需定位解≥%2）"
+                                          "→ 先停车等解恢复，恢复后自动继续当前任务；"
+                                          "停满 %3s 仍不恢复才判失败")
+                               .arg(fixAge).arg(_cfg.rtkFixMinState)
+                               .arg(_cfg.rtkLossAbortMs / 1000);
+                }
+            }
+            else if (_cfg.rtkLossAbortMs > 0
+                     && (nowMs() - _rtkLossHoldMs) >= _cfg.rtkLossAbortMs)
+            {
+                const QString why = QStringLiteral(
+                    "差分定位解丢失（定位解状态 < %1，已停 %2s 未恢复），就地停车中止任务")
+                    .arg(_cfg.rtkFixMinState)
+                    .arg((nowMs() - _rtkLossHoldMs) / 1000);
+                _rtkUnfixedSinceMs = 0;
+                _rtkLossHoldMs = 0;
+                abortTaskForRtkLoss(why);
+                _report->update();
+                return;
+            }
+        }
+    }
+    else
+    {
+        _rtkUnfixedSinceMs = 0;                  // 空闲时不累计，只在跑任务时管
+        _rtkLossHoldMs = 0;
+    }
+
     // 硬失联判定：只有"狗状态包停推超过 Nav/DogSilenceLostMs"才取消任务。
     // 差分断流不算失联——那种情况只是暂时没有可信位姿，NavBridge 会停输出，
     // 等差分回来同一个任务从原地继续（取消任务等于把整条路径报废）。
@@ -296,6 +395,36 @@ void MainController::onControlTick()
     }
 
     _nav->tick();
+}
+
+void MainController::abortTaskForRtkLoss(const QString &reason)
+{
+    qWarning().noquote() << QStringLiteral("[Main] 差分掉固定，中止在跑任务：%1").arg(reason);
+    if (_navigator->isActive())
+    {
+        // 一条 MR_FAILED（原因原样带出去）：Navigator 的 finished 信号走
+        // onNavFinished → publishTaskResult，这里不要再补发，否则同一 taskId 两条终态。
+        _navigator->abortWithReason(reason);
+    }
+    if (_velCtrlActive)
+    {
+        // 速度直控没有 taskId：退出直控（零速且节拍不再续发摇杆量），单独回一条原因。
+        _nav->exitVelocityMode(true);
+        _report->publishFeedback(0, DogProtocol::MR_FAILED, reason);
+    }
+    _dog->sendZeroRemote();
+    // 【2026-12-17 现场】差分速度也当场作废：位姿是按"差分速度积分"推进的，
+    // 掉固定后这个速度就没人更新了，继续用它外推等于闭着眼往前走（那次
+    // 4.5s 里按 1.45m/s 推出 6.4m 幻影位移，之后整张图都错）。
+    _rkVelValid = false;
+    _rkVelX = 0.0;
+    _rkVelY = 0.0;
+    // 必须一起清停车通道：不清的话 NavBridge 会一直只发零速，下一条任务也走不动
+    _rtkHold = false;
+    _rtkHoldWhy.clear();
+    qInfo().noquote()
+        << QStringLiteral("[Main] 已停车（定位解持续不达标，已超过 %1s 等待上限），任务按失败处理，需重新下发")
+               .arg(_cfg.rtkLossAbortMs / 1000);
 }
 
 void MainController::updateNavigatorFromCache()

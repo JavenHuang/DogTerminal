@@ -55,6 +55,24 @@ bool RtkJumpGate::accept(double &cx, double &cy, double yawRad, qint64 recvMs,
     {
         if (dJump > maxJump)
         {
+            // 【2026-12-17 现场】非固定解的位置本身就有 1~4m 误差，
+            // "连续 3 帧都超门限"既不是真位移、也不是接收机重解，而是单点解
+            // 在同一个错点上待着。这种帧一律丢，基准原地不动（下一帧固定解
+            // 一到自然就对上了），绝不"放行并前移基准"。
+            const bool fixOk = (!_fixGate || _fixGate());
+            if (!fixOk)
+            {
+                _serialRejectRun = 0;
+                if ((recvMs > 0) && (recvMs - _notFixLogMs > 3000))
+                {
+                    _notFixLogMs = recvMs;
+                    qWarning().noquote()
+                        << QStringLiteral("[Rtk] 差分帧间位移 %1m 超门限，但当前不是固定解："
+                                          "丢本帧、基准不动（单点解米级误差不能当基准）")
+                               .arg(dJump, 0, 'f', 2);
+                }
+                return false;
+            }
             ++_serialRejectRun;
             if (_serialRejectRun < 3)
             {

@@ -98,6 +98,29 @@ CommandRouter::CommandRouter(const TerminalConfig &cfg, Navigator &navigator,
     _bootMs = QDateTime::currentMSecsSinceEpoch();
 }
 
+// ============================================================
+// 差分定位解门槛：不达 [Rtk] FixMinState（默认只认固定解）就拒绝任务。
+//
+// 为什么单独一道：现场 KSXT 里"定向已固定、定位还是单点"很常见（RTCM 没
+// 喂进来时位置只能单点），此时航向可用、位置却有米级漂移，拿它走路径整段
+// 都会偏。帧新鲜（rtkFixFresh）不等于解好，两道闸各管一件事。
+// ============================================================
+bool CommandRouter::rtkFixGate(const QString &what, quint32 taskId)
+{
+    qint64 age = -1;
+    if (_host.rtkPosFixed(&age))
+        return true;
+
+    const QString why = (age < 0)
+        ? QStringLiteral("差分定位未就绪（还没收到 KSXT 解状态），不能执行%1").arg(what)
+        : QStringLiteral("差分未固定（定位解状态不达标，状态帧 %1ms 前更新），不能执行%2")
+              .arg(age).arg(what);
+    qWarning().noquote() << QStringLiteral("[Main] 拒绝 task%1：%2").arg(taskId).arg(why);
+    _report.publishFeedback(taskId, DogProtocol::MR_REJECTED, why);
+    _report.update();
+    return false;
+}
+
 void CommandRouter::handleAttitudeCmd(const QByteArray &body)
 {
     QDataStream in(body);
@@ -221,6 +244,11 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
             return;
         }
     }
+    // ---- 差分定位解闸门（单点移动）----
+    // 位置必须已是 RTK 固定解（[Rtk] FixMinState 可放宽到浮点），否则整段偏。
+    if (!rtkFixGate(QStringLiteral("单点移动"), cmd.taskId))
+        return;
+
     // ---- 差分角度口径（不做"朝东校验"）----
     // 差分给的是绝对航向：0=正东、顺时针 0~360（90=南、270=北），与地图系同轴，
     // 因此地图角 = 差分角（零位恒 0，见 MainController::resetMapReference）。
@@ -245,8 +273,8 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
     double arriveRadius = (cmd.arriveRadius > 0.0)
                               ? cmd.arriveRadius
                               : _navigator.params().arriveRadiusDefault;
-    // 服务端常下发 1.00m，会把终端 0.4 的默认盖掉，导致每次停在离末点 1m。
-    // 按 Nav/ArriveRadiusMax 钳位（默认 0.5），服务端要更细可给 0.4~0.5。
+    // 服务端常下发 1.00m，会把终端默认值盖掉，导致每次停在离末点 1m。
+    // 按 Nav/ArriveRadiusMax 钳位（现场配 0.30），服务端要更细可给 0.2~0.3。
     const double arriveMax = _cfg.navParams.arriveRadiusMax;
     // 【2026-12-04 改回钳位】服务端固定下发 1.00m，而位姿还要按链路延迟做
     // v·τ 外推 —— 12-04 17:42 现场：真值离终点还有 2.41m，终端已经报
@@ -255,10 +283,19 @@ void CommandRouter::handleMoveCmd(const QByteArray &body)
     // 不改 UIEDC，最多在日志里提示。
     if (arriveMax > 0.0 && arriveRadius > arriveMax)
     {
-        qWarning().noquote()
-            << QStringLiteral("[Nav] 服务端到达半径 %1m > 终端上限 %2m：按 %2m 执行"
-                              "（否则会提前 1m 停车，路径误差直接吃掉整个预算）")
-                   .arg(arriveRadius, 0, 'f', 2).arg(arriveMax, 0, 'f', 2);
+        // 【2026-12-17】服务端固定发 1.00m、终端按上限 0.30m 执行，这是"更严"，
+        // 不是故障：服务端半径只当上限用，落点 0.33~0.40m 在它 1m 口径内还有余量。
+        // 原来每发一条任务就 W 一次，把真问题埋掉了 —— 降成 I 级、60s 一次。
+        static qint64 s_lastClampLogMs = 0;
+        const qint64 tNow = QDateTime::currentMSecsSinceEpoch();
+        if ((tNow - s_lastClampLogMs) > 60000)
+        {
+            s_lastClampLogMs = tNow;
+            qInfo().noquote()
+                << QStringLiteral("[Nav] 服务端到达半径 %1m，终端按上限 %2m 执行"
+                                  "（更严，不影响服务端 1m 口径验收）")
+                       .arg(arriveRadius, 0, 'f', 2).arg(arriveMax, 0, 'f', 2);
+        }
         arriveRadius = arriveMax;
     }
 
@@ -466,6 +503,10 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
             return;
         }
     }
+    // ---- 差分定位解闸门（整段路径）----
+    if (!rtkFixGate(QStringLiteral("整段路径"), cmd.taskId))
+        return;
+
     // 速度：服务端下发多少就执行多少（Nav/MaxLinearSpeed=0 时完全不钳，
     // 非 0 时仍作为安全上限；理由与 handleMoveCmd 同段注释一致）
     double maxSpeed = (cmd.maxSpeed > 0.0) ? cmd.maxSpeed
@@ -478,8 +519,8 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
     double arriveRadius = (cmd.arriveRadius > 0.0)
                               ? cmd.arriveRadius
                               : _navigator.params().arriveRadiusDefault;
-    // 服务端常下发 1.00m，会把终端 0.4 的默认盖掉，导致每次停在离末点 1m。
-    // 按 Nav/ArriveRadiusMax 钳位（默认 0.5），服务端要更细可给 0.4~0.5。
+    // 服务端常下发 1.00m，会把终端默认值盖掉，导致每次停在离末点 1m。
+    // 按 Nav/ArriveRadiusMax 钳位（现场配 0.30），服务端要更细可给 0.2~0.3。
     const double arriveMax = _cfg.navParams.arriveRadiusMax;
     // 【2026-12-04 改回钳位】服务端固定下发 1.00m，而位姿还要按链路延迟做
     // v·τ 外推 —— 12-04 17:42 现场：真值离终点还有 2.41m，终端已经报
@@ -488,10 +529,19 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
     // 不改 UIEDC，最多在日志里提示。
     if (arriveMax > 0.0 && arriveRadius > arriveMax)
     {
-        qWarning().noquote()
-            << QStringLiteral("[Nav] 服务端到达半径 %1m > 终端上限 %2m：按 %2m 执行"
-                              "（否则会提前 1m 停车，路径误差直接吃掉整个预算）")
-                   .arg(arriveRadius, 0, 'f', 2).arg(arriveMax, 0, 'f', 2);
+        // 【2026-12-17】服务端固定发 1.00m、终端按上限 0.30m 执行，这是"更严"，
+        // 不是故障：服务端半径只当上限用，落点 0.33~0.40m 在它 1m 口径内还有余量。
+        // 原来每发一条任务就 W 一次，把真问题埋掉了 —— 降成 I 级、60s 一次。
+        static qint64 s_lastClampLogMs = 0;
+        const qint64 tNow = QDateTime::currentMSecsSinceEpoch();
+        if ((tNow - s_lastClampLogMs) > 60000)
+        {
+            s_lastClampLogMs = tNow;
+            qInfo().noquote()
+                << QStringLiteral("[Nav] 服务端到达半径 %1m，终端按上限 %2m 执行"
+                                  "（更严，不影响服务端 1m 口径验收）")
+                       .arg(arriveRadius, 0, 'f', 2).arg(arriveMax, 0, 'f', 2);
+        }
         arriveRadius = arriveMax;
     }
 
@@ -589,7 +639,18 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
     {
         const double leadD = std::hypot(localPts.first().x() - _st.x,
                                         localPts.first().y() - _st.y);
-        if (leadD > 3.0)
+        // 【阈值 3.0m → 8.0m · 2026-12-21 19:00 现场"连续两次不走了"】
+        // 12-08 那条 21.4m 是参考系/上报口径错乱，必须拒（十几米量级）；
+        // 但 3m 这个门槛把"狗自己走出来的 3~5m 真实偏移"也一起拒了，后果是死锁：
+        //   18:57:21 task4 硬停后狗停在离路径首点 3.0~5.5m 处，
+        //     服务端每 0.5s 重发同一条路径 → task5..task49 连续 45 次全被拒，
+        //     25s 内狗一步没动，直到 MQ 505 把链路拽断；
+        //   18:59:37 task53 硬停后同样卡在 3.1m，
+        //     task54..task153 连续 100 次全被拒，一直站到用户 Ctrl-C（49s）。
+        // 3~8m 时正确的动作不是拒绝，而是"先回到路径起点"——路径首点本来就是
+        // 合法目标，SimpleLeg 会先原地对准再走，横距/航向都由段线自己收敛。
+        // 所以：>8m 仍判服务端过期（拒绝重发）；3~8m 接受并打一条 I 日志留档。
+        if (leadD > 8.0)
         {
             qWarning().noquote()
                 << QStringLiteral("[Main] 拒绝路径 task%1：首点(%2, %3) 距本机位姿 %4m "
@@ -603,6 +664,14 @@ void CommandRouter::handleMovePathCmd(const QByteArray &body)
                                         .arg(leadD, 0, 'f', 1));
             _report.update();
             return;
+        }
+        if (leadD > 3.0)
+        {
+            qInfo().noquote()
+                << QStringLiteral("[Main] 路径 task%1 首点距本机 %2m（>3m 但在 8m 内）："
+                                  "按路径起点先回切，不拒绝")
+                       .arg(cmd.taskId)
+                       .arg(leadD, 0, 'f', 1);
         }
     }
 
@@ -767,6 +836,12 @@ void CommandRouter::handleRotateCmd(const QByteArray &body, bool absolute)
         _report.publishFeedback(cmd.taskId, DogProtocol::MR_REJECTED, QStringLiteral("IMU尚未生效"));
         return;
     }
+
+    // ---- 差分定位解闸门（旋转）----
+    // 绝对旋转要把服务端地图 yaw 换算成局部 yaw，换算用的是差分航向；
+    // 定位解不达标时位置/航向基准都不可信，转出来的朝向也是错的。
+    if (!rtkFixGate(QStringLiteral("转向"), cmd.taskId))
+        return;
 
     // 【标定配套"朝东旋转"】见 CommandRouter.h：标定面板的第 ③ 步是
     // "绝对旋转到地图 yaw=0°"（现场 17:23:35 task 2149102312，地图yaw=0.00°）。
@@ -1105,6 +1180,18 @@ void CommandRouter::handleVelocityCmd(const QByteArray &body)
         const QString reason = QStringLiteral("狗未就绪，忽略速度直控");
         rejectVelocityCmd(reason);
         return;
+    }
+
+    // ---- 差分定位解闸门（速度直控）----
+    // 直控靠差分位置闭环，定位解不达标（单点/未定位）时位置有米级漂移，
+    // 先别动；沿用速度通道的节流，避免 10~50Hz 连发刷日志。
+    {
+        qint64 fixAge = -1;
+        if (!_host.rtkPosFixed(&fixAge))
+        {
+            rejectVelocityCmd(QStringLiteral("差分未固定，忽略速度直控"));
+            return;
+        }
     }
 
     // 机体系速度 → 归一化遥控量

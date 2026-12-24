@@ -64,6 +64,17 @@ public:
         return true;
     }
 
+    // ---------- KSXT 解状态（差分是否成功） ----------
+    // KSXT 第 11/12 位（0 基 10/11）：定位解状态、定向解状态。
+    //   0=未定位/未定向  1=单点  2=RTK 浮点  3=RTK 固定  （-1=还没收到该字段）
+    // 双天线定向（航向）与定位（位置）是两套解：现场日志里常见"定向已固定、
+    // 定位仍是单点"（RTCM 没喂进来时位置只能单点，米级漂移），所以必须分开看，
+    // 移动类任务只认定位状态。
+    int posFixState() const { return _posFixState; }      // 定位解状态
+    int headFixState() const { return _headFixState; }    // 定向解状态
+    int posFixSats() const { return _posSats; }           // 定位天线参与解算星数
+    qint64 fixStateMs() const { return _fixStateMs; }     // 解状态最后更新时间（本机 ms）
+
 private:
     void onActivated();
     void readAvailable();
@@ -104,6 +115,13 @@ private:
     // 首帧算出的 lag 就当基线，之后报 dlag=lag−基线。
     mutable double _clockBaseLagMs = 1e9;
     int    _yawInvalid = 0;          // KSXT 航向无效(0.00)累计帧数，用于日志与恢复提示
+    // KSXT 解状态（-1 = 该帧没带这个字段，还没收到过）
+    int    _posFixState = -1;        // 定位解状态：0 未定位 / 1 单点 / 2 浮点 / 3 固定
+    int    _headFixState = -1;       // 定向解状态：同上
+    int    _posSats = 0;             // 定位天线参与解算星数
+    int    _headSats = 0;            // 定向天线参与解算星数
+    qint64 _fixStateMs = 0;          // 解状态最后更新时刻（本机 ms）
+    int    _fixChangeN = 0;          // 解状态变化计数（日志提示用）
     bool   _dirInit = false;         // 行进方向校核：上一秒位移基准
     int    _dirTick = 0;             // 行进方向校核：10 帧 = 1 s
     double _dirE = 0.0;              // 行进方向校核：基准点 e
@@ -111,9 +129,16 @@ private:
 
     qint64 _lastPoseMs = 0;
     qint64 _lastStatMs = 0;
+    qint64 _lastRawLogMs = 0;        // 原始整句回显：KSXT 上次打印时刻
+    qint64 _lastRawGnshMs = 0;       // 原始整句回显：GNSH 上次打印时刻
     qint64 _lastReopenLogMs = 0;
     quint64 _lines = 0;
     quint64 _badChecksum = 0;
+    // 接收机"命令前缀透传"句子的计数（现场 2026-12-18 查清）：
+    // 接收机把输入口收到的 NMEA（源头混在 RTCM 里的 $GNRMC）加上 "command," 前缀
+    // 原样吐到输出口，前缀插在 "$" 与句子名之间而校验和按原文算，必然校验失败。
+    // 这是已知噪声，不是线路误码，所以单独计数、不混进 _badChecksum。
+    quint64 _cmdEcho = 0;
     quint64 _badFields = 0;
     quint64 _poses = 0;
     quint64 _gnshOnly = 0;
