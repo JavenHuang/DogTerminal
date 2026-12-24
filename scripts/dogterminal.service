@@ -1,0 +1,25 @@
+# DogTerminal 上板自启单元（Jetson / Ubuntu）
+# 安装：sudo cp scripts/dogterminal.service /etc/systemd/system/
+#       sudo systemctl daemon-reload && sudo systemctl enable --now dogterminal
+# 日志：journalctl -u dogterminal -f
+
+[Unit]
+Description=DogTerminal (quadruped nav terminal)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nvidia
+WorkingDirectory=/home/nvidia/SYBH/DogTerminal/Bin/release
+ExecStart=/home/nvidia/SYBH/DogTerminal/Bin/release/dogterminal
+Restart=always
+RestartSec=3
+StartLimitIntervalSec=0
+KillSignal=SIGTERM
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
